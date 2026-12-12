@@ -1,0 +1,8 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+sqlalchemy>=2.0,<2.2
+psycopg[binary]>=3.2
+pymysql==1.1.1
+requests==2.32.3
+cryptography==44.0.0
+paramiko>=3.4

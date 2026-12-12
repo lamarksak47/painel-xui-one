@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AlpSync — Administrador</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=20261212-logo"><link rel="icon" type="image/png" sizes="64x64" href="/static/favicon.png?v=20261212-logo">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/shared.css?v=20261212-logo">
+</head>
+<body>
+<div id="view-login"><div class="wrap"><div class="card form-card">
+  <a class="brand" href="/"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync Admin</a>
+  <h2>Administrador do sistema</h2>
+  <form id="login-form">
+    <label>E-mail</label><input id="login-email" type="email" required autocomplete="email" placeholder="seu@email.com">
+    <label>Senha</label><input id="login-pass" type="password" required autocomplete="current-password">
+    <div class="err" id="login-error"></div>
+    <div class="ok-msg" id="login-msg"></div>
+    <button class="btn" style="width:100%">Entrar</button>
+  </form>
+  <p class="muted"><a href="#" onclick="showAuthView('forgot');return false">Esqueci minha senha</a></p>
+</div></div></div>
+
+<div id="view-forgot" class="hidden"><div class="wrap"><div class="card form-card">
+  <a class="brand" href="/"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync Admin</a>
+  <h2>Recuperar senha do administrador</h2>
+  <p class="muted">Informe o e-mail cadastrado do administrador e enviamos um link para redefinir a senha.</p>
+  <form id="forgot-form">
+    <label>E-mail</label><input id="forgot-email" type="email" required autocomplete="email">
+    <div class="ok-msg" id="forgot-msg"></div>
+    <div class="err" id="forgot-error"></div>
+    <button class="btn" style="width:100%">Enviar link de redefinição</button>
+  </form>
+  <p class="muted"><a href="#" onclick="showAuthView('login');return false">Voltar para o login</a></p>
+</div></div></div>
+
+<div id="view-reset" class="hidden"><div class="wrap"><div class="card form-card">
+  <a class="brand" href="/"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync Admin</a>
+  <h2>Redefinir senha do administrador</h2>
+  <form id="reset-form">
+    <label>Nova senha (mínimo 10 caracteres)</label>
+    <input id="reset-pass" type="password" required minlength="10" autocomplete="new-password">
+    <label>Repita a nova senha</label>
+    <input id="reset-pass2" type="password" required minlength="10" autocomplete="new-password">
+    <div class="ok-msg" id="reset-msg"></div>
+    <div class="err" id="reset-error"></div>
+    <button class="btn" style="width:100%">Salvar nova senha</button>
+  </form>
+  <p class="muted"><a href="#" onclick="showAuthView('login');return false">Voltar para o login</a></p>
+</div></div></div>
+
+<div id="view-app" class="hidden"><div class="layout">
+  <aside class="side">
+    <a class="brand" href="/"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync</a>
+    <p class="muted" style="font-size:13px">Administrador · <span id="admin-name"></span></p>
+    <button class="nav-item active" data-view="dashboard">Dashboard</button>
+    <button class="nav-item" data-view="accounts">Clientes</button>
+    <button class="nav-item" data-view="panels">Painéis</button>
+    <button class="nav-item" data-view="payments">Vendas e pagamentos</button>
+    <button class="nav-item" data-view="plans">Planos</button>
+    <button class="nav-item" data-view="integrations">Integrações</button>
+    <button class="nav-item" data-view="profile">Minha conta</button>
+    <button class="nav-item" data-view="messages">Mensagens e auditoria</button>
+    <button class="btn secondary small" id="logout-btn" style="margin-top:16px">Sair</button>
+  </aside>
+  <main class="content">
+    <div class="ok-msg" id="admin-msg"></div>
+
+    <section id="sec-dashboard"><h2>Dashboard</h2>
+      <div class="stats" id="dash-stats"></div>
+      <h3>Próximos vencimentos</h3>
+      <div class="card table-wrap"><table><thead><tr><th>Painel</th><th>Cliente</th><th>Plano</th><th>Vence em</th><th>Status</th></tr></thead>
+      <tbody id="dash-upcoming"></tbody></table></div>
+    </section>
+
+    <section id="sec-accounts" class="hidden"><h2>Clientes</h2>
+      <input id="accounts-q" placeholder="Buscar por nome ou e-mail" style="max-width:360px">
+      <div class="card table-wrap"><table><thead><tr><th>Nome</th><th>E-mail</th><th>WhatsApp</th><th>Painéis</th><th>Desde</th></tr></thead>
+      <tbody id="accounts-body"></tbody></table></div>
+    </section>
+
+    <section id="sec-panels" class="hidden"><h2>Painéis</h2>
+      <div class="row" style="justify-content:space-between;margin-bottom:16px">
+        <p class="muted" style="margin:0">Crie um painel promocional avulso, sem plano e sem cobrança pelo sistema, com vencimento definido.</p>
+        <button type="button" class="btn small" id="panel-create-open">Criar painel avulso</button>
+      </div>
+      <div class="card table-wrap"><table><thead><tr><th>Endereço</th><th>Cliente</th><th>Plano</th><th>Vencimento</th><th>Status</th><th>Ações</th></tr></thead>
+      <tbody id="panels-body"></tbody></table></div>
+      <div id="panel-create-modal" class="hidden" style="position:fixed;inset:0;background:rgba(4,8,13,.72);z-index:50;display:grid;place-items:center;padding:20px">
+        <div class="card" style="width:min(560px,100%);max-height:90vh;overflow:auto">
+          <h3>Criar painel avulso</h3>
+          <p class="muted">Painel promocional <b>sem plano</b> e sem pagamento no sistema. O acerto do pacote é feito por fora; aqui você só define o cliente e o vencimento.</p>
+          <form id="panel-create-form">
+            <label>Cliente</label>
+            <select id="panel-create-account"></select>
+            <label>Endereço (opcional)</label>
+            <div class="row" style="flex-wrap:nowrap">
+              <input id="panel-create-code" maxlength="32"
+                     pattern="[a-z0-9]([a-z0-9-]{1,30}[a-z0-9])"
+                     title="Use de 3 a 32 caracteres: letras minúsculas, números e hífen, sem começar ou terminar com hífen."
+                     placeholder="Em branco gera um código aleatório"
+                     autocomplete="off" style="margin-bottom:4px">
+              <span class="muted">.alpsync.xyz</span>
+            </div>
+            <p class="muted">Deixe em branco para gerar o endereço automaticamente.</p>
+            <label>Vencimento</label>
+            <input id="panel-create-expires" type="date" required>
+            <div class="row" style="margin:8px 0 14px">
+              <button type="button" class="btn secondary small panel-create-days" data-days="30">30 dias</button>
+              <button type="button" class="btn secondary small panel-create-days" data-days="90">90 dias</button>
+              <button type="button" class="btn secondary small panel-create-days" data-days="180">180 dias</button>
+              <button type="button" class="btn secondary small panel-create-days" data-days="365">365 dias</button>
+            </div>
+            <div class="err" id="panel-create-error"></div>
+            <div class="row">
+              <button class="btn small" id="panel-create-save">Criar painel</button>
+              <button type="button" class="btn secondary small" id="panel-create-cancel">Cancelar</button>
+            </div>
+          </form>
+          <div id="panel-create-success" class="hidden">
+            <p><b>Painel avulso criado.</b> Passe estes dados ao cliente:</p>
+            <p>Endereço: <a id="panel-create-url" href="#" target="_blank" rel="noopener"></a><br>
+            Usuário: <b id="panel-create-username"></b><br>
+            Senha temporária: <b id="panel-create-password"></b><br>
+            Vencimento: <b id="panel-create-expiry"></b></p>
+            <p class="muted">Anote ou copie agora: a senha temporária é mostrada uma única vez. O cliente pode redefinir a senha na área dele.</p>
+            <div class="row">
+              <button type="button" class="btn small" id="panel-create-copy">Copiar dados</button>
+              <button type="button" class="btn secondary small" id="panel-create-close">Fechar</button>
+              <span class="muted" id="panel-create-copied"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="panel-edit-modal" class="hidden" style="position:fixed;inset:0;background:rgba(4,8,13,.72);z-index:50;display:grid;place-items:center;padding:20px">
+        <div class="card" style="width:min(560px,100%);max-height:90vh;overflow:auto">
+          <h3>Editar painel</h3>
+          <form id="panel-edit-form">
+            <input type="hidden" id="panel-edit-id">
+            <label>Endereço</label>
+            <div class="row" style="flex-wrap:nowrap">
+              <input id="panel-edit-code" required minlength="3" maxlength="32"
+                     pattern="[a-z0-9]([a-z0-9-]{1,30}[a-z0-9])"
+                     title="Use de 3 a 32 caracteres: letras minúsculas, números e hífen, sem começar ou terminar com hífen."
+                     autocomplete="off" style="margin-bottom:4px">
+              <span class="muted">.alpsync.xyz</span>
+            </div>
+            <p class="muted">Só letras minúsculas, números e hífen.</p>
+            <p id="panel-edit-code-warning" class="hidden" style="color:var(--amber)"></p>
+            <label>Cliente</label>
+            <select id="panel-edit-account"></select>
+            <label>Plano</label>
+            <select id="panel-edit-plan"></select>
+            <div class="err" id="panel-edit-error"></div>
+            <div class="row">
+              <button class="btn small" id="panel-edit-save">Salvar</button>
+              <button type="button" class="btn secondary small" id="panel-edit-cancel">Cancelar</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <section id="sec-payments" class="hidden"><h2>Vendas e pagamentos</h2>
+      <p class="muted">Nesta fase a confirmação é manual: ao confirmar, o painel é criado/liberado ou renovado na hora. Na fase do Mercado Pago, o webhook confirma sozinho.</p>
+      <div class="card table-wrap"><table><thead><tr><th>Data</th><th>Cliente</th><th>Tipo</th><th>Plano</th><th>Painel</th><th>Valor</th><th>Status</th><th>Ações</th></tr></thead>
+      <tbody id="payments-body"></tbody></table></div>
+    </section>
+
+    <section id="sec-plans" class="hidden"><h2>Planos</h2>
+      <p class="muted">Plano ativo aparece na hora no site de vendas. Preço e período valem para novas compras e renovações.</p>
+      <div class="card" style="max-width:560px"><h3 id="plan-form-title">Novo plano</h3>
+        <form id="plan-form">
+          <input type="hidden" id="plan-id">
+          <label>Nome</label><input id="plan-name" required placeholder="Ex.: Mensal">
+          <label>Preço (R$)</label><input id="plan-price" required inputmode="decimal" placeholder="49,90">
+          <label>Período (dias)</label><input id="plan-period" required inputmode="numeric" placeholder="30">
+          <label>Ordem no site</label><input id="plan-order" inputmode="numeric" value="0">
+          <label class="row" style="gap:8px"><input type="checkbox" id="plan-active" checked style="width:auto;margin:0"> Ativo (à venda)</label>
+          <div class="err" id="plan-error"></div>
+          <div class="row"><button class="btn small">Salvar plano</button>
+          <button type="button" class="btn secondary small" onclick="resetPlanForm()">Limpar</button></div>
+        </form>
+      </div>
+      <div class="card table-wrap" style="margin-top:16px"><table><thead><tr><th>Nome</th><th>Preço</th><th>Período</th><th>Ativo</th><th>Ações</th></tr></thead>
+      <tbody id="plans-body"></tbody></table></div>
+    </section>
+
+    <section id="sec-integrations" class="hidden"><h2>Integrações</h2>
+      <form id="settings-form">
+        <div class="card" id="card-mp" style="margin-bottom:16px"><h3>Mercado Pago (Pix)</h3>
+          <label>Access Token</label><input id="set-mp-token" type="password" placeholder="Deixe em branco para manter o atual">
+          <p class="muted" id="mp-token-state"></p>
+          <label>Public Key</label><input id="set-mp-public" type="password" placeholder="Deixe em branco para manter a atual">
+          <p class="muted" id="mp-public-state"></p>
+          <label class="row" style="gap:8px"><input type="checkbox" id="set-mp-force-pix" checked style="width:auto;margin:0"> Forçar somente Pix</label>
+          <label>Segredo do webhook (opcional)</label><input id="set-mp-webhook-secret" type="password" placeholder="Opcional — deixe em branco para manter o atual">
+          <p class="muted" id="mp-webhook-state"></p>
+          <label>Validade da cobrança Pix (minutos, 30 a 43200)</label>
+          <input id="set-mp-pix-minutes" type="number" min="30" max="43200" step="1" placeholder="30">
+          <p class="muted">Endereço do webhook para cadastrar na aplicação do Mercado Pago:
+            <code>https://alpsync.xyz/webhooks/mercadopago</code></p>
+          <div class="row"><button class="btn small" id="mp-save-btn" type="button">Salvar</button>
+            <button class="btn secondary small" id="mp-test-btn" type="button">Testar conexão</button>
+            <span class="muted" id="mp-save-result"></span>
+            <span class="muted" id="mp-test-result"></span>
+            <span class="hidden" id="mp-dirty" style="color:var(--amber)">Alterações não salvas — clique em Salvar antes de testar.</span></div>
+        </div>
+        <div class="card" id="card-evo" style="margin-bottom:16px"><h3>WhatsApp — Evolution API</h3>
+          <p class="muted">Use um número dedicado, conectado na Evolution API pela leitura do QR Code.
+            Com URL, instância e API key salvos, o sistema envia sozinho: boas-vindas (sem senha),
+            cobrança Pix (QR + copia e cola), renovação e avisos de vencimento.
+            Sem essa configuração, as mensagens ficam na fila.</p>
+          <label>URL da Evolution API</label><input id="set-evo-url" placeholder="http://localhost:8080">
+          <label>Instância</label><input id="set-evo-instance">
+          <label>API key</label><input id="set-evo-key" type="password" placeholder="Deixe em branco para manter a atual">
+          <p class="muted" id="evo-key-state"></p>
+          <label class="row" style="gap:8px"><input type="checkbox" id="set-whats-enabled" checked style="width:auto;margin:0"> Envio de WhatsApp ligado</label>
+          <label>Intervalo entre envios (segundos, anti-bloqueio)</label>
+          <input id="set-evo-delay" type="number" min="0" max="60" step="1" placeholder="2">
+          <label>Limite de envios por dia (0 = sem limite)</label>
+          <input id="set-evo-daily" type="number" min="0" max="10000" step="1" placeholder="200">
+          <div class="row"><button class="btn small" id="evo-save-btn" type="button">Salvar</button>
+            <button class="btn secondary small" id="evo-test-btn" type="button">Testar conexão</button>
+            <span class="muted" id="evo-save-result"></span>
+            <span class="muted" id="evo-test-result"></span>
+            <span class="hidden" id="evo-dirty" style="color:var(--amber)">Alterações não salvas — clique em Salvar antes de testar.</span></div>
+          <label>Enviar mensagem de teste para (DDD + número)</label>
+          <div class="row"><input id="evo-test-number" inputmode="tel" placeholder="(11) 99999-9999" style="max-width:240px">
+            <button class="btn secondary small" id="evo-test-msg-btn" type="button">Enviar teste</button>
+            <span class="muted" id="evo-test-msg-result"></span></div>
+          <p class="muted">Clique em Salvar neste card antes de testar: os testes usam a configuração já salva.</p>
+          <div class="row"><button class="btn secondary small" id="evo-qrcode-btn" type="button">Conectar / mostrar QR Code</button>
+            <button class="btn secondary small" id="evo-status-btn" type="button">Ver estado</button>
+            <button class="btn secondary small" id="evo-process-btn" type="button">Enviar pendentes agora</button>
+            <span class="muted" id="evo-status-result"></span></div>
+          <div id="evo-qrcode-box" class="hidden" style="margin-top:10px">
+            <img id="evo-qrcode-img" alt="QR Code de pareamento do WhatsApp" style="width:240px;height:240px;background:#fff;padding:8px;border-radius:8px">
+            <p class="muted" id="evo-qrcode-msg"></p>
+            <p class="muted" id="evo-qrcode-refresh"></p>
+          </div>
+        </div>
+        <div class="card" id="card-whatsapp-messages" style="margin-bottom:16px"><h3>Mensagens automáticas do WhatsApp</h3>
+          <p class="muted">Marcadores disponíveis: <code id="whats-placeholders"></code>.
+            A senha do painel nunca vai por WhatsApp.</p>
+          <div id="whats-templates"></div>
+          <h4>Avisos de vencimento</h4>
+          <div id="warning-schedule" class="row"></div>
+          <div class="row"><button class="btn small" id="whats-messages-save-btn" type="button">Salvar</button>
+            <span class="muted" id="whats-messages-save-result"></span>
+            <span class="hidden" id="whats-messages-dirty" style="color:var(--amber)">Alterações não salvas — clique em Salvar neste card.</span></div>
+        </div>
+        <div class="card" id="card-email" style="margin-bottom:16px"><h3>E-mail (SMTP)</h3>
+          <p class="muted">Envio transacional por SMTP padrão: funciona com servidor próprio ou
+            serviço de envio (Amazon SES, Gmail/Google Workspace etc.) só mudando a configuração.
+            Com o SMTP salvo, o sistema envia sozinho: confirmação de conta, compra confirmada,
+            cobrança Pix (QR + copia e cola), renovação, avisos de vencimento, redefinição de senha
+            do cliente e do administrador.
+            Sem essa configuração, os e-mails ficam na fila. A senha do painel nunca vai por e-mail.</p>
+          <label class="row" style="gap:8px"><input type="checkbox" id="set-email-enabled" checked style="width:auto;margin:0"> Envio de e-mail ligado</label>
+          <label>Servidor SMTP</label><input id="set-smtp-host" placeholder="Ex.: email-smtp.sa-east-1.amazonaws.com">
+          <label>Porta</label><input id="set-smtp-port" type="number" min="1" max="65535" step="1" placeholder="587">
+          <label>Segurança</label>
+          <select id="set-smtp-security">
+            <option value="starttls">STARTTLS (porta 587)</option>
+            <option value="ssl">SSL/TLS direto (porta 465)</option>
+            <option value="none">Sem criptografia (só rede interna)</option>
+          </select>
+          <label>Usuário</label><input id="set-smtp-user" autocomplete="off">
+          <label>Senha</label><input id="set-smtp-pass" type="password" placeholder="Deixe em branco para manter a atual" autocomplete="new-password">
+          <p class="muted" id="smtp-pass-state"></p>
+          <label>Nome do remetente</label><input id="set-smtp-from-name" placeholder="AlpSync">
+          <label>E-mail do remetente</label><input id="set-smtp-from" type="email" placeholder="nao-responda@alpsync.xyz">
+          <div class="row"><button class="btn small" id="email-save-btn" type="button">Salvar</button>
+            <span class="muted" id="email-save-result"></span>
+            <span class="hidden" id="email-dirty" style="color:var(--amber)">Alterações não salvas — clique em Salvar neste card antes de testar.</span></div>
+          <label>Enviar e-mail de teste para</label>
+          <div class="row"><input id="email-test-to" type="email" placeholder="voce@exemplo.com" style="max-width:280px">
+            <button class="btn secondary small" id="email-test-btn" type="button">Enviar teste</button>
+            <span class="muted" id="email-test-result"></span></div>
+          <p class="muted">Clique em Salvar neste card antes de testar: o teste usa a configuração já salva.</p>
+          <div class="row"><button class="btn secondary small" id="email-status-btn" type="button">Ver estado</button>
+            <button class="btn secondary small" id="email-process-btn" type="button">Enviar pendentes agora</button>
+            <span class="muted" id="email-status-result"></span></div>
+        </div>
+        <div class="card" id="card-email-templates" style="margin-bottom:16px"><h3>Modelos dos e-mails automáticos</h3>
+          <p class="muted">Marcadores disponíveis: <code id="email-placeholders"></code>.
+            O corpo vira texto puro e HTML na identidade do painel; o QR do Pix entra como imagem.</p>
+          <div id="email-templates"></div>
+          <div class="row"><button class="btn small" id="email-templates-save-btn" type="button">Salvar</button>
+            <span class="muted" id="email-templates-save-result"></span>
+            <span class="hidden" id="email-templates-dirty" style="color:var(--amber)">Alterações não salvas — clique em Salvar neste card.</span></div>
+        </div>
+        <div class="card" id="card-support" style="margin-bottom:16px"><h3>Suporte</h3>
+          <label>WhatsApp de suporte</label><input id="set-support-whats">
+          <label>E-mail de suporte</label><input id="set-support-email">
+          <div class="row"><button class="btn small" id="support-save-btn" type="button">Salvar</button>
+            <span class="muted" id="support-save-result"></span>
+            <span class="hidden" id="support-dirty" style="color:var(--amber)">Alterações não salvas — clique em Salvar neste card.</span></div>
+        </div>
+      </form>
+    </section>
+
+    <section id="sec-profile" class="hidden"><h2>Minha conta de administrador</h2>
+      <div class="card" style="max-width:560px">
+        <p class="muted" id="profile-state"></p>
+        <form id="profile-email-form">
+          <label>E-mail do administrador</label>
+          <input id="profile-email" type="email" required autocomplete="email" placeholder="seu@email.com">
+          <p class="muted">É com esse e-mail que você entra no administrador e recupera a senha se esquecer.</p>
+          <label>Senha atual (para confirmar)</label>
+          <input id="profile-pass" type="password" required autocomplete="current-password">
+          <div class="err" id="profile-error"></div>
+          <button class="btn small">Salvar e-mail</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="sec-messages" class="hidden"><h2>Mensagens e auditoria</h2>
+      <h3>Mensagens (WhatsApp/e-mail)</h3>
+      <div class="card table-wrap"><table><thead><tr><th>Data</th><th>Canal</th><th>Marco</th><th>Destino</th><th>Status</th><th>Detalhe</th></tr></thead>
+      <tbody id="messages-body"></tbody></table></div>
+      <h3>Auditoria</h3>
+      <div class="card table-wrap"><table><thead><tr><th>Data</th><th>Quem</th><th>Ação</th><th>Detalhe</th></tr></thead>
+      <tbody id="audit-body"></tbody></table></div>
+    </section>
+  </main>
+</div></div>
+<script src="/static/admin/app.js?v=20261212-painel-avulso"></script>
+</body>
+</html>

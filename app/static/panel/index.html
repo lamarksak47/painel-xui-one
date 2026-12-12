@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Painel XUI One — AlpSync</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=20261212-logo"><link rel="icon" type="image/png" sizes="64x64" href="/static/favicon.png?v=20261212-logo">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/panel/style.css?v=20261212-logo">
+</head>
+<body>
+<div id="login-view" class="hidden">
+  <div class="login-card">
+    <span class="login-lock" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>
+    <div class="brand"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true"><div><b>Painel XUI One</b><span>AlpSync — Sincronizador de VODs</span></div></div>
+    <div id="login-box">
+    <h1>Acesso ao painel</h1>
+    <p>Entre com usuário e senha para abrir o sincronizador. Sem login, o painel não fica aberto para quem descobrir o endereço da máquina.</p>
+    <form id="login-form">
+      <label for="login-user">Usuário</label>
+      <input id="login-user" autocomplete="username" required>
+      <label for="login-pass">Senha</label>
+      <input id="login-pass" type="password" autocomplete="current-password" required>
+      <div class="ok-msg hidden" id="login-ok"></div>
+      <div class="err-msg" id="login-error"></div>
+      <button class="btn block" type="submit">Entrar</button>
+      <button class="login-link" type="button" id="forgot-link">Esqueci minha senha</button>
+    </form>
+    </div>
+    <div id="recovery-box" class="hidden">
+      <h1 class="recovery-title">Recuperar a senha do painel</h1>
+      <p>Informe o e-mail da conta dona deste painel. Se ele conferir, enviamos um código de 6 dígitos para você digitar na etapa seguinte, junto com a nova senha.</p>
+      <form id="recovery-request-form">
+        <label for="recovery-email">E-mail do dono do painel</label>
+        <input id="recovery-email" type="email" autocomplete="email" required>
+        <div class="err-msg" id="recovery-request-error"></div>
+        <button class="btn block" type="submit">Enviar código</button>
+      </form>
+      <div class="ok-msg hidden" id="recovery-request-ok"></div>
+      <form id="recovery-reset-form" class="hidden">
+        <label for="recovery-code">Código recebido por e-mail</label>
+        <input id="recovery-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" required>
+        <label for="recovery-pass">Nova senha</label>
+        <input id="recovery-pass" type="password" autocomplete="new-password" minlength="8" required>
+        <label for="recovery-pass2">Confirme a nova senha</label>
+        <input id="recovery-pass2" type="password" autocomplete="new-password" minlength="8" required>
+        <div class="err-msg" id="recovery-reset-error"></div>
+        <button class="btn block" type="submit">Trocar a senha</button>
+      </form>
+      <button class="login-link" type="button" id="recovery-back">Voltar para o login</button>
+    </div>
+    <ul class="login-security">
+      <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg><span>Senha guardada com hash no servidor, sem senha em texto puro.</span></li>
+      <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg><span>Sessão com expiração e botão Sair para bloquear o painel na hora.</span></li>
+      <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg><span>Bloqueio temporário após várias tentativas erradas de senha.</span></li>
+    </ul>
+  </div>
+</div>
+
+<div id="app-view" class="hidden">
+  <aside>
+    <div class="brand"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true"><div><b>Painel XUI One</b><span>AlpSync</span></div></div>
+    <div class="seal" id="conn-seal">Painel completo do XUI One<br><b id="seal-target">XUI One — conectar na Conexão</b></div>
+    <div class="nav-section">Conexão</div>
+    <button class="nav-item" data-view="conexao"><span class="dot"></span>Conexão</button>
+    <button class="nav-item" data-view="servidores"><span class="dot"></span>Servidores</button>
+    <div class="nav-section">Sincronia</div>
+    <button class="nav-item" data-view="filmes"><span class="dot"></span>Filmes</button>
+    <button class="nav-item" data-view="series"><span class="dot"></span>Séries</button>
+    <button class="nav-item" data-view="canais"><span class="dot"></span>Canais</button>
+    <button class="nav-item" data-view="montar"><span class="dot"></span>Montar canais</button>
+    <div class="nav-section">Ferramentas</div>
+    <button class="nav-item" data-view="epg"><span class="dot"></span>EPG</button>
+    <button class="nav-item" data-view="links"><span class="dot"></span>Trocar links das fontes</button>
+    <button class="nav-item" data-view="credenciais"><span class="dot"></span>Usuário/senha das fontes</button>
+    <button class="nav-item" data-view="capas"><span class="dot"></span>Trocar capas</button>
+    <button class="nav-item" data-view="organizar"><span class="dot"></span>Organizar categorias</button>
+    <button class="nav-item" data-view="jogos"><span class="dot"></span>Jogos do dia</button>
+    <button class="nav-item" data-view="renomear"><span class="dot"></span>Renomear em massa</button>
+    <button class="nav-item" data-view="backup"><span class="dot"></span>Backup de canal</button>
+    <div class="nav-section">Acompanhamento</div>
+    <button class="nav-item" data-view="log"><span class="dot"></span>Log</button>
+    <button class="nav-item" data-view="relatorio"><span class="dot"></span>Relatório</button>
+    <div class="user-box">
+      <button class="btn secondary" id="logout-btn" style="margin-top:8px">Sair e bloquear</button>
+    </div>
+  </aside>
+  <main>
+    <div class="session-bar"><div class="session-info"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg><span>Acesso protegido <span class="who">· <span id="me-label"></span></span></span></div></div>
+    <div id="main"></div>
+  </main>
+</div>
+<script src="/static/panel/app.js?v=20261212-jogos-servidores"></script>
+</body>
+</html>

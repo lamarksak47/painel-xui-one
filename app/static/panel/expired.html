@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Painel vencido — AlpSync</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=20261212-logo"><link rel="icon" type="image/png" sizes="64x64" href="/static/favicon.png?v=20261212-logo">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/shared.css?v=20261212-logo">
+</head>
+<body>
+<div class="wrap"><div class="card form-card" style="text-align:center">
+  <a class="brand" href="#" data-root-link style="justify-content:center"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync</a>
+  <h2>Este painel venceu</h2>
+  <p class="muted">O acesso às funções está bloqueado, mas suas configurações estão guardadas. Renove na sua área do cliente e o painel volta a funcionar na hora, do jeito que estava.</p>
+  <a class="btn" style="display:inline-block;text-decoration:none" href="#" data-root-link>Renovar na área do cliente</a>
+</div></div>
+<script>
+document.querySelectorAll('[data-root-link]').forEach(a => {
+  const parts = location.hostname.split('.');
+  a.href = location.protocol + '//' + (parts.length > 2 ? parts.slice(1).join('.') : location.hostname) + (location.port ? ':' + location.port : '') + '/';
+});
+</script>
+</body>
+</html>

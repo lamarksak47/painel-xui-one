@@ -1,0 +1,22 @@
+[Unit]
+Description=AlpSync SaaS (site, admin e painéis dos clientes)
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/alpsync-saas
+EnvironmentFile=/opt/alpsync-saas/.env
+ExecStart=/opt/alpsync-saas/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8010 --workers 2
+Restart=always
+RestartSec=3
+User=alpsync
+
+[Install]
+WantedBy=multi-user.target
+
+# Observações:
+# - 2 workers como o painel atual. O agendador roda nos dois; as travas
+#   por painel/data (auto_sync_last_*, last_auto, lock de arquivo dos
+#   Jogos do dia e unique dos avisos) evitam execução duplicada.
+# - A fila de sincronias (ALPSYNC_MAX_CONCURRENT_SYNCS) é por processo:
+#   com 2 workers, o teto efetivo é 2x o valor. Ajustar ao dimensionar.
