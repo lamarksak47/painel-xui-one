@@ -20,12 +20,20 @@ from urllib.parse import urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
-from . import config, models
-from .panel.jogos import (DEFAULT_SPORTS, SPORT_LABELS, clean_server_ids,
-                          clean_sports, jogos_apply, jogos_clear,
-                          jogos_preview, jogos_servers)
+from . import config, models, premiere_epg, services
+from .panel import backup_telegram as backup_tg
+from .panel import canal_jogos as canal_jg
+from .panel.jogos import (DEFAULT_SPORTS, LEAGUES, SPORT_LABELS,
+                          clean_leagues, clean_server_ids, clean_sports,
+                          jogos_apply, jogos_clear, jogos_preview,
+                          jogos_servers)
+from .panel.linkcheck import domain_delete, domain_preview, run_link_check
+from .panel.lines_cleanup import (lines_preview, lines_stats,
+                                  run_lines_cleanup)
+from .panel.resellers_cleanup import (resellers_preview, resellers_stats,
+                                      run_resellers_cleanup)
 from .panel.m3u import fetch_m3u, parse_m3u  # noqa: F401
 from .panel.normalize import normalize, normalize_channel
 from .panel.sync import report_text, run_sync
@@ -46,6 +54,242 @@ db = _TenantDBProxy()
 # clientes sincronizando ao mesmo tempo não travam a máquina; os jobs
 # excedentes aguardam na fila com status "running".
 SYNC_SEMAPHORE = threading.BoundedSemaphore(config.MAX_CONCURRENT_SYNCS)
+
+# ---- Proteção entre funções pesadas do mesmo painel ----
+# Sincronia, TMDB, EPG, links, backup, Jogos do dia etc. fazem muitas
+# requisições ao XUI do cliente; rodar duas ao mesmo tempo sobrecarrega
+# a nossa máquina e o servidor dele (pode derrubar o Nginx dele). Ao
+# iniciar uma função pesada com outra rodando NESTE painel, a tela
+# mostra um aviso e o cliente escolhe: OK, continuar mesmo assim, ou
+# Cancelar (nada inicia). Sem confirmação explícita no corpo
+# (confirm_heavy=true), o backend responde 409 estruturado dizendo
+# qual função está rodando. Duplicado do mesmo tipo continua recusado
+# direto, como sempre foi. Navegação/leitura nunca é bloqueada.
+_HEAVY_LABELS = {
+    "movie": "sincronia de filmes",
+    "series": "sincronia de séries",
+    "channel": "sincronia de canais",
+    "tmdb-movie": "correção TMDB de filmes",
+    "tmdb-series": "correção TMDB de séries",
+    "linkcheck-channel": "verificação de links de canais",
+    "linkcheck-movie": "verificação de links de filmes",
+    "linkcheck-series": "verificação de links de séries",
+    "backup-telegram": "backup pelo Telegram",
+    "epg-apply": "aplicação de EPG",
+    "epg-import": "importação de EPG",
+    "jogos-apply": "criação dos Jogos do dia",
+    "jogos-clear": "limpeza dos Jogos do dia",
+    "canal-jogos": "geração do canal de jogos",
+    "montar-preview": "leitura das listas para montar canais",
+    "montar-apply": "montagem de canais",
+    "backup-canal-preview": "leitura da lista de backup de canal",
+    "backup-canal-apply": "aplicação de backup de canal",
+    "domain-delete": "apagar por domínio",
+    "bulk-domain": "troca de domínio em massa",
+    "credentials": "troca de usuário/senha das fontes",
+    "rename-apply": "renomeação em massa",
+    "covers-apply": "troca de capas",
+    "categories-order": "organização de categorias",
+    "m3u-read": "leitura da lista M3U",
+    "lines-cleanup": "limpeza de linhas",
+    "resellers-cleanup": "limpeza de revendas",
+}
+
+
+def _heavy_label(kind):
+    return _HEAVY_LABELS.get(kind, f"função pesada ({kind})")
+
+
+def _running_heavy_jobs():
+    try:
+        return db.running_jobs()
+    except Exception:
+        return []
+
+
+def _guard_heavy(body, starting_label, hard_kinds=(), hard_message=None):
+    """Trava entre funções pesadas do painel.
+
+    hard_kinds: tipos que continuam recusados direto (duplicado do
+    mesmo tipo). Outra função rodando: sem confirm_heavy no corpo,
+    409 estruturado para a tela mostrar o aviso OK/Cancelar; com a
+    confirmação do cliente, registra no log e deixa iniciar."""
+    running = _running_heavy_jobs()
+    hard = [j for j in running if j["kind"] in hard_kinds]
+    if hard:
+        raise HTTPException(
+            409, hard_message or
+            f"Já existe {_heavy_label(hard[0]['kind'])} em andamento. "
+            "Aguarde terminar ou aborte a atual antes de iniciar outra.")
+    others = [j for j in running if j["kind"] not in hard_kinds]
+    if not others:
+        return []
+    labels = []
+    for j in others:
+        label = _heavy_label(j["kind"])
+        if label not in labels:
+            labels.append(label)
+    if not (body or {}).get("confirm_heavy"):
+        raise HTTPException(409, {
+            "code": "heavy_running",
+            "message": (
+                f"Já tem {labels[0]} em andamento neste painel. "
+                "Não é ideal iniciar outra função pesada até ela "
+                "terminar: duas ao mesmo tempo fazem muitas "
+                "requisições e podem sobrecarregar o seu servidor "
+                "XUI. Quer continuar mesmo assim?"),
+            "running": [{"kind": j["kind"], "job_id": j["id"],
+                         "label": _heavy_label(j["kind"])}
+                        for j in others],
+            "starting": starting_label,
+        })
+    db.log(f"{starting_label.capitalize()} iniciada com confirmação do "
+           f"cliente mesmo com {', '.join(labels)} em andamento.")
+    return others
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def _heavy_operation(kind):
+    """Registra uma função pesada síncrona (EPG, Jogos, montar etc.)
+    como job em andamento enquanto ela executa, para as outras
+    funções enxergarem a trava — inclusive no outro worker."""
+    job_id = f"{kind}-{secrets.token_hex(4)}"
+    db.save_job(job_id, kind, "", "running",
+                {"job_id": job_id, "kind": kind, "status": "running",
+                 "total": 0, "processed": 0, "log": [], "details": []})
+    try:
+        yield job_id
+    except Exception:
+        try:
+            db.save_job(job_id, kind, "", "error",
+                        {"job_id": job_id, "kind": kind,
+                         "status": "error", "total": 0, "processed": 0,
+                         "log": [], "details": []})
+        except Exception:
+            pass
+        raise
+    db.save_job(job_id, kind, "", "done",
+                {"job_id": job_id, "kind": kind, "status": "done",
+                 "total": 0, "processed": 0, "log": [], "details": []})
+
+
+def _wait_heavy_clear(exclude_job_id=None, label="função automática",
+                      timeout_s=4 * 3600):
+    """Automática que cai em cima de outra função pesada espera a vez
+    (com registro no log), sem empilhar. Só espera jobs que começaram
+    antes dela — duas automáticas ao mesmo tempo não travam uma na
+    outra. Devolve False se estourar o tempo máximo de espera."""
+    own_started = None
+    if exclude_job_id:
+        own = db.get_job(exclude_job_id)
+        own_started = (own or {}).get("started_at")
+    deadline = time.time() + timeout_s
+    waited = False
+    while True:
+        others = [j for j in _running_heavy_jobs()
+                  if j["id"] != exclude_job_id
+                  and (not own_started
+                       or (j.get("started_at") or "") <= own_started)]
+        if not others:
+            if waited:
+                db.log(f"{label.capitalize()}: caminho livre, "
+                       "começando agora.")
+            return True
+        if not waited:
+            labels = ", ".join(sorted({_heavy_label(j["kind"])
+                                       for j in others}))
+            db.log(f"{label.capitalize()} aguardando {labels} "
+                   "terminar para não sobrecarregar o servidor.",
+                   level="warning")
+            waited = True
+        if time.time() >= deadline:
+            db.log(f"{label.capitalize()} pulada: outra função pesada "
+                   "não terminou a tempo.", level="warning")
+            return False
+        time.sleep(20)
+
+
+def _heavy_endpoint(kind):
+    """Decorator das funções pesadas síncronas (EPG, Jogos, montar,
+    apagar por domínio etc.): aplica a trava entre funções e registra
+    a execução como job em andamento enquanto ela roda."""
+    from functools import wraps
+
+    def deco(fn):
+        @wraps(fn)
+        async def wrapper(req, *args, **kwargs):
+            try:
+                body = await req.json()
+            except Exception:
+                body = {}
+            _guard_heavy(body, _heavy_label(kind), hard_kinds=(kind,))
+            with _heavy_operation(kind):
+                return await fn(req, *args, **kwargs)
+        return wrapper
+    return deco
+
+
+# ---- Conflito de horário das funções automáticas ----
+# Regra abrangente do Alan: duas automáticas do mesmo painel não
+# podem ficar no mesmo horário. TODA função automática com horário
+# entra na lista abaixo e chama _check_auto_conflict ao salvar —
+# função automática nova só precisa ser registrada aqui para já
+# nascer coberta pela regra (ver app/panel/auto_schedule.py).
+_AUTO_SYNC_LABELS = {"movie": "a sincronia automática de filmes",
+                     "series": "a sincronia automática de séries",
+                     "channel": "a sincronia automática de canais"}
+
+
+def _auto_schedule_entries():
+    """Horários automáticos salvos deste painel (todas as funções)."""
+    entries = []
+    for kind, label in _AUTO_SYNC_LABELS.items():
+        raw = db.get_setting(f"auto_sync_{kind}")
+        try:
+            cfg = json.loads(raw) if raw else {}
+        except Exception:
+            cfg = {}
+        entries.append({"key": f"auto-sync-{kind}", "label": label,
+                        "time": cfg.get("time") or "03:00",
+                        "weekday": -1,
+                        "enabled": bool(cfg.get("enabled"))})
+    jogos = _jogos_config()
+    entries.append({"key": "jogos-auto",
+                    "label": "os Jogos do dia automáticos",
+                    "time": jogos["auto_time"], "weekday": -1,
+                    "enabled": jogos["auto_enabled"]})
+    backup = backup_tg.load_config(db, DATA_DIR)
+    entries.append({"key": "backup-telegram-auto",
+                    "label": "o backup automático pelo Telegram",
+                    "time": backup["auto_time"],
+                    "weekday": backup["auto_weekday"],
+                    "enabled": backup["auto_enabled"]})
+    for canal in canal_jg.load_configs(db):
+        entries.append({
+            "key": f"canal-jogos-auto:{canal['id']}",
+            "label": ("o canal de jogos automático "
+                      f"({canal['channel_name']})"),
+            "time": canal["auto_time"], "weekday": -1,
+            "enabled": canal["auto_enabled"]})
+    return entries
+
+
+def _check_auto_conflict(key, label, time, weekday=-1, enabled=True):
+    """Recusa salvar automática em horário já ocupado por outra
+    função deste painel, nomeando a função e sugerindo horário
+    livre. Desligada não ocupa; o próprio horário continua livre
+    para a própria função."""
+    if not enabled:
+        return
+    from .panel.auto_schedule import conflict_message
+    message = conflict_message(_auto_schedule_entries(), key, label,
+                               time, weekday)
+    if message:
+        raise HTTPException(400, message)
+
 
 # Bloqueio temporário de login por painel+usuário (5 erros = 30 s).
 _LOGIN_FAILS = {}
@@ -548,6 +792,7 @@ async def save_sync_config(req: Request, user=Depends(require_user)):
 
 
 @router.post("/api/m3u/read")
+@_heavy_endpoint("m3u-read")
 async def m3u_read(req: Request, user=Depends(require_user)):
     body = await req.json()
     url = (body.get("url") or "").strip()
@@ -752,6 +997,7 @@ async def sync_kind(kind: str, req: Request, user=Depends(require_user)):
         # Séries via API: os episódios são buscados dentro do worker.
         if not url:
             raise HTTPException(400, "Informe o link da lista para sincronizar via API.")
+        _guard_heavy(body, _heavy_label(kind), hard_kinds=(kind,))
         job_id = _start_sync_job(kind, bouquet, mappings, selected, source="api", url=url,
                                  adult_map=adult, adult_bouquet=adult_bouquet, mode=mode)
         if not job_id:
@@ -794,6 +1040,7 @@ async def sync_kind(kind: str, req: Request, user=Depends(require_user)):
         notify_sync_finished(db, DATA_DIR, summary, background=True)
         return {**summary, "target": tkind}
 
+    _guard_heavy(body, _heavy_label(kind), hard_kinds=(kind,))
     job_id = _start_sync_job(kind, bouquet, mappings, selected, source=source, url=url,
                              adult_map=adult, adult_bouquet=adult_bouquet, mode=mode)
     if not job_id:
@@ -809,9 +1056,16 @@ _sync_lock = threading.Lock()
 
 def _running_job(kind):
     """Job em andamento desse tipo, se houver (evita duas sincronias do
-    mesmo tipo ao mesmo tempo)."""
+    mesmo tipo ao mesmo tempo). Consulta direta no banco: olhar só os
+    últimos jobs deixava um job longo "sumir" quando outros jobs
+    entravam na frente, e a tela achava que ele tinha parado."""
     try:
-        for _j in db.latest_jobs(10):
+        job = db.running_job(kind)
+        return job["id"] if job else None
+    except Exception:
+        pass
+    try:
+        for _j in db.latest_jobs(50):
             if _j["kind"] == kind and _j["status"] == "running":
                 return _j["id"]
     except Exception:
@@ -820,7 +1074,8 @@ def _running_job(kind):
 
 
 def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
-                    adult_map=None, adult_bouquet=None, mode="update"):
+                    adult_map=None, adult_bouquet=None, mode="update",
+                    automatic=False):
     """Inicia uma sincronia em segundo plano e devolve o job_id.
     source="m3u": usa o snapshot da última leitura. source="api": busca
     os itens na API do provedor dentro do worker (séries: episódios).
@@ -844,6 +1099,19 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
     def _worker():
         CURRENT_PANEL_ID.set(panel_id)
         summary = None
+        if automatic and not _wait_heavy_clear(
+                exclude_job_id=job_id,
+                label=f"sincronia automática de "
+                      f"{ {'movie': 'filmes', 'series': 'séries', 'channel': 'canais'}[kind] }"):
+            summary = {"job_id": job_id, "kind": kind,
+                       "bouquet": bouquet, "status": "aborted",
+                       "total": 0, "processed": 0, "inserted": 0,
+                       "updated": 0, "skipped": 0,
+                       "details": ["Sincronia automática pulada: outra "
+                                   "função pesada não terminou a "
+                                   "tempo."]}
+            db.save_job(job_id, kind, bouquet, "aborted", summary)
+            return
         SYNC_SEMAPHORE.acquire()
         try:
             if source == "api":
@@ -905,6 +1173,8 @@ async def save_auto_sync(req: Request, user=Depends(require_user)):
     if not _re.match(r"^([01]\d|2[0-3]):[0-5]\d$", time):
         raise HTTPException(400, "Horário inválido. Use HH:MM (ex.: 03:00).")
     cfg = {"enabled": bool(body.get("enabled")), "time": time}
+    _check_auto_conflict(f"auto-sync-{kind}", _AUTO_SYNC_LABELS[kind],
+                         time, enabled=cfg["enabled"])
     db.set_setting(f"auto_sync_{kind}", json.dumps(cfg))
     db.log(f"Sincronia automática ({kind}): {'ligada às ' + time if cfg['enabled'] else 'desligada'}")
     return {"ok": True, "config": cfg}
@@ -956,6 +1226,7 @@ async def tool_epg_check(user=Depends(require_user)):
 
 
 @router.post("/api/tools/epg/apply")
+@_heavy_endpoint("epg-apply")
 async def tool_epg_apply(req: Request, user=Depends(require_user)):
     """Passo 2 — Aplicar EPG: grava o guia nos canais sem EPG que têm
     guia correspondente. Canais sem guia não são alterados."""
@@ -973,6 +1244,121 @@ async def tool_epg_apply(req: Request, user=Depends(require_user)):
     return result
 
 
+@router.post("/api/tools/epg/import")
+@_heavy_endpoint("epg-import")
+async def tool_epg_import(req: Request, user=Depends(require_user)):
+    """Importar EPG: cadastra no XUI as fontes AlpSync EPG 1 e AlpSync EPG 2
+    com o link da grade na source (o XUI baixa e atualiza no cron
+    dele) e preenche os guias na hora, sem tocar na fonte que o
+    cliente já tem. Depois, Verificar/Aplicar enxergam os guias."""
+    target, kind = get_target()
+    if kind != "xui":
+        raise HTTPException(400, "Conecte o painel ao XUI One para importar o EPG.")
+    if services.get_plain_setting("premiere_epg_enabled") == "0":
+        raise HTTPException(400, "A fonte externa de EPG está desligada pelo administrador do sistema.")
+    guides = premiere_epg.external_guides(force=True)
+    before = target.epg_check()
+    try:
+        result = target.epg_import_external(guides)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível importar o EPG: {_sanitize(exc)}")
+    after = target.epg_check()
+    totals = lambda c: {k: c[k] for k in ("total", "with_epg", "without_epg",
+                                          "with_guide", "without_guide",
+                                          "guides_total", "guides_with_data")}
+    db.log(f"Fontes AlpSync EPG 1 e AlpSync EPG 2 cadastradas no XUI "
+           f"({result['channels_imported']} canais de guia e "
+           f"{result['programmes_imported']} programas preenchidos na hora; "
+           f"antes {before['with_guide']} canais sem EPG com guia, "
+           f"depois {after['with_guide']})")
+    return {"ok": True, **result, "before": totals(before),
+            "after": totals(after)}
+
+
+def _tmdb_kind(body):
+    kind = (body or {}).get("kind")
+    if kind not in ("movie", "series"):
+        raise HTTPException(400, "Tipo inválido (movie ou series).")
+    return kind
+
+
+@router.post("/api/tools/tmdb/check")
+async def tool_tmdb_check(req: Request, user=Depends(require_user)):
+    """Correção TMDB — verificar: totais e quantos filmes/séries (e
+    episódios) estão sem TMDB/capa/metadados. Só leitura."""
+    kind = _tmdb_kind(await req.json())
+    target, tkind = get_target()
+    if tkind != "xui":
+        raise HTTPException(400, "Conecte o painel ao XUI One para verificar o TMDB.")
+    from .panel.tmdb_fix import tmdb_check
+    try:
+        return tmdb_check(target, kind)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível verificar: {_sanitize(exc)}")
+
+
+@router.post("/api/tools/tmdb/fix")
+async def tool_tmdb_fix(req: Request, user=Depends(require_user)):
+    """Correção TMDB — corrigir em segundo plano (job com progresso,
+    log, aborto e relatório, igual às sincronias)."""
+    kind = _tmdb_kind(await req.json())
+    target, tkind = get_target()
+    if tkind != "xui":
+        raise HTTPException(400, "Conecte o painel ao XUI One para corrigir o TMDB.")
+    try:
+        key, _lang = target.get_tmdb_key()
+    except Exception:
+        key = ""
+    if not key:
+        raise HTTPException(
+            400, "Não há chave TMDB configurada no XUI One. Configure a "
+                 "chave TMDB nas configurações do XUI e tente de novo.")
+    # Uma correção por vez, e nunca junto com a sincronia do mesmo tipo
+    # (as duas escrevem nos mesmos registros). Outra função pesada
+    # rodando: aviso com OK/Cancelar (trava entre funções).
+    _guard_heavy(
+        await req.json(), _heavy_label(f"tmdb-{kind}"),
+        hard_kinds=("tmdb-movie", "tmdb-series", kind),
+        hard_message="Já existe uma correção TMDB ou sincronia desse "
+                     "tipo em andamento. Aguarde terminar ou aborte a "
+                     "atual.")
+    job_id = f"tmdb-{kind}-{secrets.token_hex(4)}"
+    db.save_job(job_id, f"tmdb-{kind}", "", "running",
+                {"job_id": job_id, "kind": f"tmdb-{kind}",
+                 "content_kind": kind, "status": "running", "total": 0,
+                 "processed": 0, "corrected": 0, "not_found": 0,
+                 "errors": 0, "log": [], "details": []})
+    panel_id = CURRENT_PANEL_ID.get()
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        SYNC_SEMAPHORE.acquire()
+        try:
+            from .panel.tmdb_fix import run_tmdb_fix
+            tgt, _ = get_target()
+            run_tmdb_fix(db, tgt, kind, job_id=job_id)
+        except Exception as exc:  # noqa: BLE001
+            db.log(f"Correção TMDB ({kind}) ERRO: {_sanitize(exc)}",
+                   level="error", job_id=job_id)
+            try:
+                db.save_job(job_id, f"tmdb-{kind}", "", "error",
+                            {"job_id": job_id, "kind": f"tmdb-{kind}",
+                             "content_kind": kind, "status": "error",
+                             "total": 0, "processed": 0, "corrected": 0,
+                             "not_found": 0, "errors": 1,
+                             "details": [f"Erro na correção TMDB: "
+                                         f"{_sanitize(exc)}"]})
+            except Exception:
+                pass
+        finally:
+            SYNC_SEMAPHORE.release()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"job_id": job_id, "status": "running", "kind": kind}
+
+
 @router.post("/api/tools/links")
 async def tool_links(req: Request, user=Depends(require_user)):
     body = await req.json()
@@ -984,6 +1370,7 @@ async def tool_links(req: Request, user=Depends(require_user)):
 
 
 @router.post("/api/tools/links/bulk-domain")
+@_heavy_endpoint("bulk-domain")
 async def tool_bulk_domain(req: Request, user=Depends(require_user)):
     body = await req.json()
     frm, to = body.get("from_domain", ""), body.get("to_domain", "")
@@ -998,7 +1385,267 @@ async def tool_bulk_domain(req: Request, user=Depends(require_user)):
     return {"ok": True, "changed": changed}
 
 
+@router.post("/api/tools/linkcheck/start")
+async def tool_linkcheck_start(req: Request, user=Depends(require_user)):
+    """Verificação de links mortos: job em segundo plano (somente
+    leitura no XUI), com progresso salvo para a tela acompanhar."""
+    body = await req.json()
+    kind = body.get("kind")
+    if kind not in ("channel", "movie", "series"):
+        raise HTTPException(400, "Tipo inválido (channel, movie ou series).")
+    category = (body.get("category") or "").strip()
+    _guard_heavy(body, _heavy_label(f"linkcheck-{kind}"),
+                 hard_kinds=(f"linkcheck-{kind}",),
+                 hard_message="Já existe uma verificação de links desse "
+                              "tipo em andamento. Aguarde terminar ou "
+                              "aborte a atual.")
+    target, _ = get_target()
+    job_id = f"linkcheck-{kind}-{secrets.token_hex(4)}"
+    db.save_job(job_id, f"linkcheck-{kind}", category, "running",
+                {"tool": "linkcheck", "job_id": job_id,
+                 "kind": f"linkcheck-{kind}", "check_kind": kind,
+                 "category": category, "status": "running",
+                 "total": 0, "processed": 0, "counts": {}, "log": [],
+                 "problems": []})
+    panel_id = CURRENT_PANEL_ID.get()
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        try:
+            run_link_check(db, target, kind, category, job_id)
+        except Exception as exc:  # noqa: BLE001
+            db.log(f"Verificação de links ERRO: {_sanitize(exc)}",
+                   level="error", job_id=job_id)
+            try:
+                db.save_job(job_id, f"linkcheck-{kind}", category, "error",
+                            {"tool": "linkcheck", "job_id": job_id,
+                             "kind": f"linkcheck-{kind}",
+                             "check_kind": kind, "category": category,
+                             "status": "error", "total": 0, "processed": 0,
+                             "counts": {}, "log": [], "problems": [],
+                             "report_text": f"Erro na verificação: {_sanitize(exc)}"})
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"job_id": job_id, "status": "running", "kind": kind}
+
+
+@router.post("/api/tools/linkcheck/domain/preview")
+async def tool_domain_preview(req: Request, user=Depends(require_user)):
+    """Prévia do apagar por domínio: quantos itens/links casam, sem
+    apagar nada e sem expor credencial dos links."""
+    body = await req.json()
+    kind = body.get("kind")
+    if kind not in ("channel", "movie", "series"):
+        raise HTTPException(400, "Tipo inválido (channel, movie ou series).")
+    target, _ = get_target()
+    try:
+        return domain_preview(target, kind, body.get("prefix", ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.post("/api/tools/linkcheck/domain/delete")
+@_heavy_endpoint("domain-delete")
+async def tool_domain_delete(req: Request, user=Depends(require_user)):
+    """Apagar por domínio (destrutivo; a tela confirma forte antes).
+    mode="links": só os links do domínio; mode="items": item inteiro."""
+    body = await req.json()
+    kind = body.get("kind")
+    if kind not in ("channel", "movie", "series"):
+        raise HTTPException(400, "Tipo inválido (channel, movie ou series).")
+    target, _ = get_target()
+    try:
+        return {"ok": True, **domain_delete(db, target, kind,
+                                            body.get("prefix", ""),
+                                            body.get("mode", "links"))}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível apagar: {_sanitize(exc)}")
+
+
+def _lines_target():
+    target, tkind = get_target()
+    if tkind != "xui":
+        raise HTTPException(400, "Conecte o painel ao XUI One para ver "
+                                 "as linhas.")
+    return target
+
+
+@router.post("/api/tools/lines/stats")
+async def tool_lines_stats(req: Request, user=Depends(require_user)):
+    """Limpeza de linhas — classificação: ativas, desativadas,
+    vencidas, testes ativos e testes desativados/vencidos.
+    Somente leitura."""
+    target = _lines_target()
+    try:
+        return lines_stats(target)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível ler as linhas: "
+                                 f"{_sanitize(exc)}")
+
+
+@router.post("/api/tools/lines/preview")
+async def tool_lines_preview(req: Request, user=Depends(require_user)):
+    """Prévia da limpeza por critério: quantas linhas sairiam e
+    exemplos. Não apaga nada; linha ativa/válida nunca entra."""
+    body = await req.json()
+    target = _lines_target()
+    try:
+        return lines_preview(target, body.get("criterion"),
+                             body.get("days", 365))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível verificar: "
+                                 f"{_sanitize(exc)}")
+
+
+@router.post("/api/tools/lines/delete")
+async def tool_lines_delete(req: Request, user=Depends(require_user)):
+    """Limpeza de linhas (destrutivo; a tela confirma forte antes,
+    com os números da prévia). Roda em segundo plano, em lotes, com
+    progresso salvo para a tela acompanhar."""
+    body = await req.json()
+    criterion = body.get("criterion")
+    days = body.get("days", 365)
+    target = _lines_target()
+    from .panel.lines_cleanup import validate_criterion
+    try:
+        criterion, days = validate_criterion(criterion, days)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    _guard_heavy(body, _heavy_label("lines-cleanup"),
+                 hard_kinds=("lines-cleanup", "resellers-cleanup"),
+                 hard_message="Já existe uma limpeza em andamento. "
+                              "Aguarde terminar ou aborte a atual.")
+    job_id = f"lines-cleanup-{secrets.token_hex(4)}"
+    db.save_job(job_id, "lines-cleanup", criterion, "running",
+                {"tool": "lines_cleanup", "job_id": job_id,
+                 "kind": "lines-cleanup", "criterion": criterion,
+                 "days": days, "status": "running", "total": 0,
+                 "processed": 0, "deleted": 0, "log": [], "details": []})
+    panel_id = CURRENT_PANEL_ID.get()
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        try:
+            tgt, _ = get_target()
+            run_lines_cleanup(db, tgt, criterion, days, job_id)
+        except Exception as exc:  # noqa: BLE001
+            db.log(f"Limpeza de linhas ERRO: {_sanitize(exc)}",
+                   level="error", job_id=job_id)
+            try:
+                db.save_job(job_id, "lines-cleanup", criterion, "error",
+                            {"tool": "lines_cleanup", "job_id": job_id,
+                             "kind": "lines-cleanup",
+                             "criterion": criterion, "days": days,
+                             "status": "error", "total": 0, "processed": 0,
+                             "deleted": 0, "log": [],
+                             "details": [f"Erro na limpeza de linhas: "
+                                         f"{_sanitize(exc)}"],
+                             "report_text": "Erro na limpeza de linhas: "
+                                            f"{_sanitize(exc)}"})
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"job_id": job_id, "status": "running",
+            "criterion": criterion, "days": days}
+
+
+@router.post("/api/tools/resellers/stats")
+async def tool_resellers_stats(req: Request, user=Depends(require_user)):
+    """Limpeza de revendas — classificação: ativas, desativadas e
+    bloqueadas (administradores fora, protegidos). Somente leitura."""
+    target = _lines_target()
+    try:
+        return resellers_stats(target)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível ler as revendas: "
+                                 f"{_sanitize(exc)}")
+
+
+@router.post("/api/tools/resellers/preview")
+async def tool_resellers_preview(req: Request,
+                                 user=Depends(require_user)):
+    """Prévia da limpeza por critério: quantas revendas sairiam, o
+    que acontece com linhas/sub-revendas/créditos e exemplos. Não
+    apaga nada; revenda ativa e administrador nunca entram."""
+    body = await req.json()
+    target = _lines_target()
+    try:
+        return resellers_preview(target, body.get("criterion"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível verificar: "
+                                 f"{_sanitize(exc)}")
+
+
+@router.post("/api/tools/resellers/delete")
+async def tool_resellers_delete(req: Request,
+                                user=Depends(require_user)):
+    """Limpeza de revendas (destrutivo; a tela confirma forte antes,
+    com os números da prévia). Roda em segundo plano, em lotes, com
+    progresso salvo para a tela acompanhar."""
+    body = await req.json()
+    criterion = body.get("criterion")
+    target = _lines_target()
+    from .panel.resellers_cleanup import validate_criterion
+    try:
+        criterion = validate_criterion(criterion)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    _guard_heavy(body, _heavy_label("resellers-cleanup"),
+                 hard_kinds=("resellers-cleanup", "lines-cleanup"),
+                 hard_message="Já existe uma limpeza em andamento. "
+                              "Aguarde terminar ou aborte a atual.")
+    job_id = f"resellers-cleanup-{secrets.token_hex(4)}"
+    db.save_job(job_id, "resellers-cleanup", criterion, "running",
+                {"tool": "resellers_cleanup", "job_id": job_id,
+                 "kind": "resellers-cleanup", "criterion": criterion,
+                 "status": "running", "total": 0, "processed": 0,
+                 "deleted": 0, "log": [], "details": []})
+    panel_id = CURRENT_PANEL_ID.get()
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        try:
+            tgt, _ = get_target()
+            run_resellers_cleanup(db, tgt, criterion, job_id)
+        except Exception as exc:  # noqa: BLE001
+            db.log(f"Limpeza de revendas ERRO: {_sanitize(exc)}",
+                   level="error", job_id=job_id)
+            try:
+                db.save_job(job_id, "resellers-cleanup", criterion,
+                            "error",
+                            {"tool": "resellers_cleanup",
+                             "job_id": job_id,
+                             "kind": "resellers-cleanup",
+                             "criterion": criterion, "status": "error",
+                             "total": 0, "processed": 0, "deleted": 0,
+                             "log": [],
+                             "details": ["Erro na limpeza de revendas: "
+                                         f"{_sanitize(exc)}"],
+                             "report_text": "Erro na limpeza de "
+                                            f"revendas: {_sanitize(exc)}"})
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"job_id": job_id, "status": "running",
+            "criterion": criterion}
+
+
 @router.post("/api/tools/credentials")
+@_heavy_endpoint("credentials")
 async def tool_credentials(req: Request, user=Depends(require_user)):
     body = await req.json()
     old_u, old_p = body.get("old_user", ""), body.get("old_password", "")
@@ -1043,6 +1690,7 @@ async def tool_rename_preview(req: Request, user=Depends(require_user)):
 
 
 @router.post("/api/tools/rename/apply")
+@_heavy_endpoint("rename-apply")
 async def tool_rename_apply(req: Request, user=Depends(require_user)):
     body = await req.json()
     target, _ = get_target()
@@ -1058,6 +1706,7 @@ async def tool_rename_apply(req: Request, user=Depends(require_user)):
 
 
 @router.post("/api/tools/covers/apply")
+@_heavy_endpoint("covers-apply")
 async def tool_covers(req: Request, user=Depends(require_user)):
     body = await req.json()
     icon = body.get("icon", "").strip()
@@ -1082,6 +1731,7 @@ def tool_categories(kind: str, user=Depends(require_user)):
 
 
 @router.post("/api/tools/categories/order")
+@_heavy_endpoint("categories-order")
 async def tool_categories_order(req: Request, user=Depends(require_user)):
     """Organizar categorias: grava a ordem nova em
     streams_categories.cat_order. body: {kind, ids: [id, id, ...]}."""
@@ -1147,6 +1797,8 @@ def _jogos_config():
             "sports": clean_sports(cfg.get("sports")) if cfg.get("sports")
                       else list(DEFAULT_SPORTS),
             "servers": clean_server_ids(cfg.get("servers")),
+            # Sem escolha salva (configuração antiga): todas as ligas.
+            "leagues": clean_leagues(cfg.get("leagues")),
             "auto_enabled": bool(cfg.get("auto_enabled")),
             "auto_time": _jogos_valid_time(cfg.get("auto_time")),
             "last_auto": _jogos_last_auto(cfg.get("last_auto"))}
@@ -1154,7 +1806,7 @@ def _jogos_config():
 
 def _jogos_save_cfg(bouquet, cover, sports, auto_enabled=None,
                     auto_time=None, last_auto=_JOGOS_KEEP,
-                    servers=_JOGOS_KEEP):
+                    servers=_JOGOS_KEEP, leagues=_JOGOS_KEEP):
     """Salva a configuração inteira sem apagar os campos que não foram
     informados — em especial o automático, a última execução e os
     servidores escolhidos, que a aplicação manual não deve zerar."""
@@ -1163,6 +1815,8 @@ def _jogos_save_cfg(bouquet, cover, sports, auto_enabled=None,
            "sports": clean_sports(sports),
            "servers": (current["servers"] if servers is _JOGOS_KEEP
                        else clean_server_ids(servers)),
+           "leagues": (current["leagues"] if leagues is _JOGOS_KEEP
+                       else clean_leagues(leagues)),
            "auto_enabled": (current["auto_enabled"] if auto_enabled is None
                             else bool(auto_enabled)),
            "auto_time": (current["auto_time"] if auto_time is None
@@ -1180,9 +1834,11 @@ def _jogos_target():
     return target
 
 
+
 @router.get("/api/tools/jogos/config")
 def tool_jogos_config(user=Depends(require_user)):
-    return {"config": _jogos_config()}
+    return {"config": _jogos_config(),
+            "league_options": [{"key": k, "label": v} for k, v in LEAGUES]}
 
 
 @router.get("/api/tools/jogos/servers")
@@ -1214,10 +1870,19 @@ async def tool_jogos_save_config(req: Request, user=Depends(require_user)):
         if not body.get("sports"):
             raise HTTPException(400, "Marque ao menos um esporte antes de ligar o automático.")
     before = _jogos_config()
+    if auto_enabled is not None or auto_time is not None:
+        _check_auto_conflict(
+            "jogos-auto", "os Jogos do dia automáticos",
+            _jogos_valid_time(auto_time) if auto_time is not None
+            else before["auto_time"],
+            enabled=(before["auto_enabled"] if auto_enabled is None
+                     else bool(auto_enabled)))
     cfg = _jogos_save_cfg(bouquet, cover, body.get("sports"),
                           auto_enabled=auto_enabled, auto_time=auto_time,
                           servers=(body.get("servers")
-                                   if "servers" in body else _JOGOS_KEEP))
+                                   if "servers" in body else _JOGOS_KEEP),
+                          leagues=(body.get("leagues")
+                                   if "leagues" in body else _JOGOS_KEEP))
     if (cfg["auto_enabled"], cfg["auto_time"]) != (
             before["auto_enabled"], before["auto_time"]):
         db.log("Jogos do dia automático: "
@@ -1228,7 +1893,7 @@ async def tool_jogos_save_config(req: Request, user=Depends(require_user)):
 
 @router.post("/api/tools/jogos/preview")
 async def tool_jogos_preview(req: Request, user=Depends(require_user)):
-    """Prévia somente leitura dos jogos de hoje detectados no EPG,
+    """Prévia somente leitura dos jogos de hoje da API de jogos,
     só dos esportes selecionados. body: {sports: [...]} (opcional;
     sem body usa a seleção salva, padrão só futebol)."""
     try:
@@ -1238,15 +1903,19 @@ async def tool_jogos_preview(req: Request, user=Depends(require_user)):
     sports = body.get("sports") or _jogos_config()["sports"]
     server_ids = (body.get("servers") if "servers" in body
                   else _jogos_config()["servers"])
+    leagues = (body.get("leagues") if "leagues" in body
+               else _jogos_config()["leagues"])
     target = _jogos_target()
     try:
-        result = jogos_preview(target, sports=sports, server_ids=server_ids)
+        result = jogos_preview(target, sports=sports, server_ids=server_ids,
+                               leagues=leagues)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, f"Não foi possível buscar os jogos do dia: {exc}")
     return {**result, "config": _jogos_config()}
 
 
 @router.post("/api/tools/jogos/apply")
+@_heavy_endpoint("jogos-apply")
 async def tool_jogos_apply(req: Request, user=Depends(require_user)):
     """Cria a categoria de jogos do dia com cópias renomeadas dos canais
     e coloca as cópias no buquê escolhido. body: {bouquet, cover_url}."""
@@ -1262,15 +1931,19 @@ async def tool_jogos_apply(req: Request, user=Depends(require_user)):
     sports = body.get("sports") or _jogos_config()["sports"]
     server_ids = (body.get("servers") if "servers" in body
                   else _jogos_config()["servers"])
+    leagues = (body.get("leagues") if "leagues" in body
+               else _jogos_config()["leagues"])
     try:
         result = jogos_apply(target, bouquet, cover_url=cover,
                              limit=int(limit) if limit else None,
-                             sports=sports, server_ids=server_ids)
+                             sports=sports, server_ids=server_ids,
+                             leagues=leagues)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, f"Não foi possível criar os jogos do dia: {exc}")
-    _jogos_save_cfg(bouquet, cover, sports, servers=server_ids)
+    _jogos_save_cfg(bouquet, cover, sports, servers=server_ids,
+                    leagues=leagues)
     server_names = ", ".join(s["name"] for s in result.get("servers", []))
     db.log(f"Jogos do dia: {result['created']} jogos criados na categoria "
            f"{result['category_name']} (buquê {bouquet}, esportes: "
@@ -1282,7 +1955,8 @@ async def tool_jogos_apply(req: Request, user=Depends(require_user)):
 
 
 @router.post("/api/tools/jogos/clear")
-async def tool_jogos_clear(user=Depends(require_user)):
+@_heavy_endpoint("jogos-clear")
+async def tool_jogos_clear(req: Request, user=Depends(require_user)):
     """Remove só as cópias criadas pela ferramenta Jogos do dia."""
     target = _jogos_target()
     try:
@@ -1332,7 +2006,8 @@ def _run_jogos_auto(now=None, force=False):
             result = jogos_apply(target, cfg["bouquet"],
                                  cover_url=cfg["cover_url"],
                                  sports=cfg["sports"], allow_empty=True,
-                                 server_ids=cfg["servers"])
+                                 server_ids=cfg["servers"],
+                                 leagues=cfg["leagues"])
         except Exception as exc:  # noqa: BLE001
             message = _sanitize(getattr(exc, "detail", exc))
             _jogos_save_cfg(
@@ -1377,7 +2052,8 @@ def _maybe_start_jogos_auto(now=None):
 
         def _run():
             CURRENT_PANEL_ID.set(panel_id)
-            _run_jogos_auto(now)
+            if _wait_heavy_clear(label="Jogos do dia automático"):
+                _run_jogos_auto(now)
 
         thread = threading.Thread(target=_run, daemon=True)
         _JOGOS_AUTO_THREADS[panel_id] = thread
@@ -1385,7 +2061,655 @@ def _maybe_start_jogos_auto(now=None):
     return True
 
 
+# ---------------- Canal de jogos (programação em vídeo) ----------------
+_CANAL_JOGOS_WAITING = set()
+_CANAL_JOGOS_WAIT_LOCK = threading.Lock()
+
+
+def _latest_canal_jogos_job(config_id=None):
+    try:
+        for job in db.latest_jobs(30):
+            if job["kind"] == "canal-jogos":
+                try:
+                    _summary = json.loads(job["summary"] or "{}")
+                except Exception:
+                    _summary = {}
+                # Job antigo sem config_id é da configuração principal.
+                if config_id and _summary.get(
+                        "config_id", "principal") != config_id:
+                    continue
+                try:
+                    summary = json.loads(job["summary"] or "{}")
+                except Exception:
+                    summary = {}
+                return {**job, "summary_parsed": summary}
+    except Exception:
+        pass
+    return None
+
+
+@router.get("/api/tools/canal-jogos/config")
+def tool_canal_jogos_config(user=Depends(require_user)):
+    # Garante os tokens gravados (endereço estável de cada vídeo).
+    configs = canal_jg.save_configs(db, canal_jg.load_configs(db))
+    cfg = configs[0]
+    return {"config": canal_jg.public_config(cfg),
+            "configs": [{**canal_jg.public_config(c),
+                         "video_ready": os.path.exists(
+                             canal_jg.video_path(DATA_DIR, c["token"]))}
+                        for c in configs],
+            "league_options": [{"key": k, "label": v} for k, v in LEAGUES],
+            "latest_job": _latest_canal_jogos_job(cfg["id"]),
+            "video_ready": os.path.exists(
+                canal_jg.video_path(DATA_DIR, cfg["token"]))}
+
+
+@router.post("/api/tools/canal-jogos/config")
+async def tool_canal_jogos_save(req: Request, user=Depends(require_user)):
+    body = await req.json()
+    if body.get("create"):
+        current = canal_jg.clean_config({
+            "id": canal_jg.new_config_id(db),
+            "channel_name": body.get("channel_name") or "⚽ NOVO CANAL",
+            "category": body.get("category") or "",
+            "bouquet": body.get("bouquet") or "",
+            "sports": body.get("sports") or ["futebol"]})
+    elif body.get("id"):
+        current = canal_jg.load_config(db, str(body["id"]))
+        if current is None:
+            raise HTTPException(404, "Configuração de canal não encontrada.")
+    else:
+        current = canal_jg.load_config(db)
+    auto_time = body.get("auto_time")
+    if auto_time is not None and canal_jg.valid_time(auto_time, "") == "":
+        raise HTTPException(400, "Horário inválido. Use HH:MM (ex.: 06:30).")
+    cfg = canal_jg.clean_config({
+        **current,
+        "channel_name": body.get("channel_name", current["channel_name"]),
+        "category": body.get("category", current["category"]),
+        "bouquet": body.get("bouquet", current["bouquet"]),
+        "sports": body.get("sports", current["sports"]),
+        "leagues": body.get("leagues", current.get("leagues")),
+        "servers": body.get("servers", current.get("servers")),
+        "auto_enabled": body.get("auto_enabled", current["auto_enabled"]),
+        "auto_time": auto_time if auto_time is not None
+                     else current["auto_time"],
+        "banner_seconds": body.get("banner_seconds",
+                                   current["banner_seconds"]),
+        "music_enabled": body.get("music_enabled",
+                                  current["music_enabled"]),
+        "music_volume": body.get("music_volume", current["music_volume"]),
+    })
+    if cfg["auto_enabled"] and not cfg["bouquet"]:
+        raise HTTPException(
+            400, "Escolha o buquê antes de ligar o automático.")
+    _check_auto_conflict(f"canal-jogos-auto:{cfg['id']}",
+                         "o canal de jogos automático "
+                         f"({cfg['channel_name']})",
+                         cfg["auto_time"], enabled=cfg["auto_enabled"])
+    cfg = canal_jg.save_config(db, cfg)
+    if (cfg["auto_enabled"], cfg["auto_time"]) != (
+            current["auto_enabled"], current["auto_time"]):
+        db.log("Canal de jogos automático: "
+               + (f"ligado — todo dia às {cfg['auto_time']} (Brasília) "
+                  "ele gera o vídeo com a programação e atualiza o canal."
+                  if cfg["auto_enabled"] else "desligado."))
+    return {"ok": True, "config": canal_jg.public_config(cfg),
+            "configs": [canal_jg.public_config(c)
+                        for c in canal_jg.load_configs(db)]}
+
+
+@router.post("/api/tools/canal-jogos/delete")
+async def tool_canal_jogos_delete(req: Request,
+                                  user=Depends(require_user)):
+    """Remove uma configuração de canal (o canal já criado no XUI e
+    o vídeo ficam como estão; a última configuração não sai)."""
+    body = await req.json()
+    config_id = str(body.get("id") or "")
+    kept = canal_jg.delete_config(db, config_id)
+    if kept is None:
+        raise HTTPException(
+            400, "Não foi possível excluir: é a única configuração "
+                 "ou ela não existe.")
+    db.log(f"Canal de jogos: configuração {config_id} excluída "
+           "(canal e vídeo no XUI ficaram como estavam).")
+    return {"ok": True,
+            "configs": [canal_jg.public_config(c) for c in kept]}
+
+
+def _start_canal_jogos_job(automatic=False, now=None, config_id=None):
+    """Inicia a geração do canal de jogos em segundo plano: busca os
+    jogos do dia, gera o vídeo, hospeda no nosso servidor e cria/
+    atualiza o canal no XUI. Devolve job_id, ou None se já houver
+    uma geração em andamento / automático fora do horário."""
+    now = now or datetime.now(ZoneInfo("America/Sao_Paulo"))
+    panel_id = CURRENT_PANEL_ID.get()
+    panel_code = CURRENT_PANEL_CODE.get()
+    os.makedirs(DATA_DIR, exist_ok=True)
+    lock_path = os.path.join(
+        DATA_DIR, f"canal-jogos-{panel_id}-{config_id or 'auto'}.lock")
+    with open(lock_path, "a+") as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        cfg = canal_jg.load_config(db, config_id)
+        if cfg is None:
+            raise ValueError("Configuração de canal não encontrada.")
+        if automatic and not canal_jg.schedule_due(cfg, now):
+            return None
+        if _running_job("canal-jogos"):
+            return None
+        if not cfg["bouquet"]:
+            raise ValueError(
+                "Escolha o buquê onde o canal de jogos vai entrar.")
+        target, target_kind = get_target()
+        if target_kind != "xui":
+            raise ValueError(
+                "Conecte o painel ao XUI One para gerar o canal de jogos.")
+        job_id = f"canal-jogos-{secrets.token_hex(4)}"
+        summary = {"tool": "canal_jogos", "job_id": job_id,
+                   "kind": "canal-jogos", "status": "running",
+                   "config_id": cfg["id"],
+                   "config_name": cfg["channel_name"],
+                   "phase": "buscando",
+                   "phase_label": "Buscando os jogos de hoje…",
+                   "automatic": bool(automatic), "percent": 5,
+                   "games": 0, "duration_seconds": 0,
+                   "video_url": canal_jg.video_url(cfg),
+                   "log": [], "details": []}
+        db.save_job(job_id, "canal-jogos", cfg["bouquet"], "running", summary)
+        cfg["last_run"] = {"date": now.strftime("%Y-%m-%d"),
+                           "time": now.strftime("%H:%M"),
+                           "status": "running", "games": 0,
+                           "duration_seconds": 0, "message": "",
+                           "automatic": bool(automatic)}
+        canal_jg.save_config(db, cfg)
+
+    def _update(phase, label, percent, **extra):
+        summary.update(phase=phase, phase_label=label, percent=percent,
+                       **extra)
+        db.save_job(job_id, "canal-jogos", cfg["bouquet"],
+                    summary["status"], summary)
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        CURRENT_PANEL_CODE.set(panel_code)
+        generated = os.path.join(
+            canal_jg.video_dir(DATA_DIR),
+            f"{cfg['token']}.novo-{job_id}.mp4")
+        try:
+            preview = jogos_preview(
+                target, sports=cfg["sports"],
+                leagues=cfg.get("leagues"))
+            games = preview["games"]
+            summary["games"] = len(games)
+            summary["log"].append(
+                f"{len(games)} jogos encontrados hoje "
+                f"({preview['date']}).")
+            _update("gerando",
+                    f"Gerando o vídeo com {len(games)} jogos…", 25)
+            if db.abort_requested(job_id):
+                raise canal_jg.VideoAborted("Geração abortada.")
+            def _video_progress(label, done, total):
+                percent = 25 + int(20 * done / total) if total else 25
+                _update("gerando", label, percent)
+            result = canal_jg.generate_video(
+                games, cfg, generated,
+                abort_cb=lambda: db.abort_requested(job_id),
+                badge_cache_dir=canal_jg.badge_library_dir(DATA_DIR),
+                progress_cb=_video_progress)
+            summary["duration_seconds"] = result["duration_seconds"]
+            summary["log"].append(
+                f"Vídeo gerado: {result['duration_seconds']}s, "
+                f"{result['size_bytes'] / 1024 / 1024:.1f} MB.")
+            _update("publicando", "Publicando o vídeo e atualizando "
+                                  "o canal no XUI…", 85)
+            canal_jg.rotate_video(DATA_DIR, cfg["token"], generated)
+            channel = canal_jg.upsert_channel(
+                target, cfg, canal_jg.video_url(cfg))
+            cfg["channel_id"] = channel["channel_id"]
+            cfg["last_run"] = {"date": now.strftime("%Y-%m-%d"),
+                               "time": now.strftime("%H:%M"),
+                               "status": "done", "games": len(games),
+                               "duration_seconds":
+                                   result["duration_seconds"],
+                               "message": "", "automatic": bool(automatic)}
+            canal_jg.save_config(db, cfg)
+            action = "criado" if channel["created"] else "atualizado"
+            server_names = ", ".join(
+                s["name"] for s in channel.get("servers") or [])
+            detail = (f"Canal {cfg['channel_name']} {action} na categoria "
+                      f"{channel['category']} (buquê {channel['bouquet']})"
+                      + (f", rodando em: {server_names}" if server_names
+                         else "")
+                      + f" com {len(games)} jogos de hoje — vídeo de "
+                      f"{result['duration_seconds']}s em "
+                      f"{canal_jg.video_url(cfg)}")
+            summary["details"].append(detail)
+            summary["status"] = "done"
+            _update("concluido", "Canal de jogos pronto.", 100)
+            db.log(f"Canal de jogos: {detail}", job_id=job_id)
+        except canal_jg.VideoAborted:
+            summary["status"] = "aborted"
+            summary["details"].append(
+                "Geração abortada. O vídeo e o canal anteriores "
+                "continuam como estavam.")
+            _update("abortado", "Geração abortada.", summary["percent"])
+            cfg["last_run"] = {**cfg["last_run"], "status": "aborted"}
+            canal_jg.save_config(db, cfg)
+            db.log("Canal de jogos: geração abortada.", job_id=job_id)
+        except Exception as exc:  # noqa: BLE001
+            message = _sanitize(getattr(exc, "detail", exc))
+            summary["status"] = "error"
+            summary["details"].append(f"Erro: {message}")
+            _update("erro", "Não foi possível gerar o canal de jogos.",
+                    summary["percent"])
+            cfg["last_run"] = {**cfg["last_run"], "status": "error",
+                               "message": message}
+            canal_jg.save_config(db, cfg)
+            db.log(f"Canal de jogos ERRO: {message}", level="error",
+                   job_id=job_id)
+        finally:
+            canal_jg._remove_quiet(generated)
+            try:
+                db.clear_abort(job_id)
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return job_id
+
+
+def _maybe_start_canal_jogos_auto(now=None):
+    """Chamado pelo agendador (por painel): canal de jogos automático
+    no horário salvo, sem página aberta. Se outra função pesada
+    estiver rodando, espera a vez sem empilhar."""
+    now = now or datetime.now(ZoneInfo("America/Sao_Paulo"))
+    try:
+        # Cada configuração (futebol, UFC...) tem sua automática;
+        # dispara a primeira que estiver no horário — as outras
+        # esperam a trava entre funções liberar.
+        due = [c for c in canal_jg.load_configs(db)
+               if canal_jg.schedule_due(c, now)]
+        if not due:
+            return False
+        cfg = due[0]
+        panel_id = CURRENT_PANEL_ID.get()
+        with _CANAL_JOGOS_WAIT_LOCK:
+            if panel_id in _CANAL_JOGOS_WAITING:
+                return False
+            busy = bool(_running_heavy_jobs())
+            if busy:
+                _CANAL_JOGOS_WAITING.add(panel_id)
+        if busy:
+            panel_code = CURRENT_PANEL_CODE.get()
+
+            def _wait_and_start():
+                CURRENT_PANEL_ID.set(panel_id)
+                CURRENT_PANEL_CODE.set(panel_code)
+                try:
+                    if _wait_heavy_clear(label="canal de jogos automático"):
+                        with _CANAL_JOGOS_WAIT_LOCK:
+                            _CANAL_JOGOS_WAITING.discard(panel_id)
+                        _maybe_start_canal_jogos_auto(now)
+                finally:
+                    with _CANAL_JOGOS_WAIT_LOCK:
+                        _CANAL_JOGOS_WAITING.discard(panel_id)
+
+            threading.Thread(target=_wait_and_start, daemon=True).start()
+            return True
+        job_id = _start_canal_jogos_job(automatic=True, now=now,
+                                        config_id=cfg["id"])
+        if not job_id:
+            return False
+        db.log(f"Canal de jogos automático ({cfg['channel_name']}) "
+               f"iniciado às {now.strftime('%H:%M')} "
+               "(horário de Brasília).",
+               job_id=job_id)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        message = _sanitize(getattr(exc, "detail", exc))
+        db.log(f"Canal de jogos automático ERRO: {message}", level="error")
+        return False
+
+
+@router.post("/api/tools/canal-jogos/start")
+async def tool_canal_jogos_start(req: Request, user=Depends(require_user)):
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    _guard_heavy(body, _heavy_label("canal-jogos"),
+                 hard_kinds=("canal-jogos",),
+                 hard_message="Já existe uma geração do canal de jogos "
+                              "em andamento. Aguarde terminar ou aborte "
+                              "a atual.")
+    try:
+        job_id = _start_canal_jogos_job(
+            automatic=False,
+            config_id=str(body.get("config_id") or "") or None)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if not job_id:
+        raise HTTPException(
+            409, "Já existe uma geração do canal de jogos em andamento.")
+    return {"ok": True, "job_id": job_id}
+
+
+@router.get("/canal-jogos/{filename}")
+def canal_jogos_video(filename: str):
+    """Vídeo público do canal de jogos (o player/XUI baixa sem
+    login). Endereço não adivinhável por painel; FileResponse
+    suporta range/seek. Só o arquivo atual é servido."""
+    if not filename.endswith(".mp4"):
+        raise HTTPException(404, "Não encontrado.")
+    token = filename[:-4]
+    if not canal_jg._TOKEN_RE.match(token):
+        raise HTTPException(404, "Não encontrado.")
+    path = canal_jg.video_path(DATA_DIR, token)
+    if not os.path.exists(path):
+        raise HTTPException(404, "Vídeo ainda não gerado.")
+    return FileResponse(
+        path, media_type="video/mp4",
+        headers={"Cache-Control": "no-cache",
+                 "Accept-Ranges": "bytes"})
+
+
+# ---------------- Backup pelo Telegram ----------------
+def _latest_backup_job():
+    try:
+        for job in db.latest_jobs(30):
+            if job["kind"] == "backup-telegram":
+                try:
+                    summary = json.loads(job["summary"] or "{}")
+                except Exception:
+                    summary = {}
+                path = backup_tg.backup_file_path(
+                    DATA_DIR, CURRENT_PANEL_ID.get(), job["id"])
+                summary["download_available"] = bool(
+                    summary.get("download_available")
+                    and os.path.exists(path))
+                return {**job, "summary_parsed": summary}
+    except Exception:
+        pass
+    return None
+
+
+def _backup_panel_config():
+    """Configurações NÃO sensíveis que acompanham o backup.
+
+    Fora de propósito: senha do XUI, senha SSH, tokens do Telegram e
+    links M3U (costumam trazer usuário/senha embutidos)."""
+    conn = db.get_connection() or {}
+    panel = current_panel()
+    sync_configs = {}
+    auto_sync = {}
+    for kind in ("movie", "series", "channel"):
+        raw = db.get_setting(f"sync_config_{kind}")
+        try:
+            cfg = json.loads(raw) if raw else {}
+        except Exception:
+            cfg = {}
+        if cfg:
+            sync_configs[kind] = {
+                key: cfg.get(key) for key in (
+                    "bouquet", "adult_bouquet", "selected", "mappings",
+                    "adult", "source", "mode") if key in cfg}
+        raw_auto = db.get_setting(f"auto_sync_{kind}")
+        try:
+            auto_sync[kind] = json.loads(raw_auto) if raw_auto else None
+        except Exception:
+            auto_sync[kind] = None
+    return {
+        "gerado_em": datetime.now(ZoneInfo("America/Sao_Paulo")).isoformat(),
+        "painel": {"codigo": panel.code, "nome": panel.name},
+        "conexao_xui": {
+            "nome": conn.get("name"), "host": conn.get("host"),
+            "porta": conn.get("port"), "banco": conn.get("database"),
+            "usuario": conn.get("username"),
+            "senha": "NÃO incluída neste backup"},
+        "sincronia": sync_configs,
+        "sincronia_automatica": auto_sync,
+        "jogos_do_dia": _jogos_config(),
+        "telegram_sincronia": {
+            "configurado": tg_status(db, DATA_DIR)["configured"],
+            "token": "NÃO incluído neste backup"},
+        "backup_telegram": {
+            "automatico": backup_tg.status(db, DATA_DIR)["auto_enabled"],
+            "horario": backup_tg.status(db, DATA_DIR)["auto_time"],
+            "dia_da_semana": backup_tg.status(
+                db, DATA_DIR)["auto_weekday"],
+            "token": "NÃO incluído neste backup"},
+        "nao_incluido": [
+            "senha do banco XUI", "senha SSH", "tokens do Telegram",
+            "links M3U com credencial"],
+    }
+
+
+def _start_backup_job(automatic=False, now=None):
+    """Inicia o backup em segundo plano. Devolve job_id, ou None se já
+    houver um backup em andamento / automático fora do horário."""
+    now = now or datetime.now(ZoneInfo("America/Sao_Paulo"))
+    panel_id = CURRENT_PANEL_ID.get()
+    panel_code = CURRENT_PANEL_CODE.get()
+    os.makedirs(DATA_DIR, exist_ok=True)
+    lock_path = os.path.join(DATA_DIR, f"backup-telegram-{panel_id}.lock")
+    with open(lock_path, "a+") as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        if automatic:
+            cfg = backup_tg.load_config(db, DATA_DIR)
+            if not backup_tg.schedule_due(cfg, now):
+                return None
+        if _running_job("backup-telegram"):
+            return None
+        target, target_kind = get_target()
+        if target_kind != "xui":
+            raise ValueError(
+                "Conecte o painel ao XUI One para fazer o backup.")
+        job_id = f"backup-{secrets.token_hex(4)}"
+        bouquet = "automático" if automatic else "manual"
+        db.save_job(job_id, "backup-telegram", bouquet, "running",
+                    {"tool": "backup_telegram", "job_id": job_id,
+                     "kind": "backup-telegram", "bouquet": bouquet,
+                     "status": "running", "phase": "gerando",
+                     "phase_label": "Gerando o backup do banco XUI…",
+                     "automatic": bool(automatic), "percent": 0,
+                     "parts_total": 0, "parts_sent": 0,
+                     "download_available": False, "log": [],
+                     "details": []})
+        if automatic:
+            backup_tg.save_config(
+                db, DATA_DIR,
+                last_auto={"date": now.strftime("%Y-%m-%d"),
+                           "time": now.strftime("%H:%M"),
+                           "status": "running", "job_id": job_id})
+    panel_config = _backup_panel_config()
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        CURRENT_PANEL_CODE.set(panel_code)
+        summary = backup_tg.run_backup(
+            db, DATA_DIR, target, panel_id, panel_code, job_id,
+            panel_config=panel_config, automatic=automatic, now=now)
+        if automatic:
+            detail = ""
+            if summary.get("status") != "done":
+                detail = ((summary.get("details") or [""])[-1]
+                          or summary.get("phase_label") or "")
+            backup_tg.save_config(
+                db, DATA_DIR,
+                last_auto={"date": now.strftime("%Y-%m-%d"),
+                           "time": now.strftime("%H:%M"),
+                           "status": summary.get("status"),
+                           "job_id": job_id, "message": detail})
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return job_id
+
+
+_BACKUP_AUTO_WAITING = set()
+_BACKUP_AUTO_WAIT_LOCK = threading.Lock()
+
+
+def _maybe_start_backup_auto(now=None):
+    """Chamado pelo agendador (por painel): backup automático no
+    horário/dia salvos, sem página aberta. Falha fica no log. Se
+    outra função pesada estiver rodando, espera a vez numa thread
+    própria, sem empilhar nem travar o agendador."""
+    now = now or datetime.now(ZoneInfo("America/Sao_Paulo"))
+    try:
+        cfg = backup_tg.load_config(db, DATA_DIR)
+        if not backup_tg.schedule_due(cfg, now):
+            return False
+        panel_id = CURRENT_PANEL_ID.get()
+        with _BACKUP_AUTO_WAIT_LOCK:
+            if panel_id in _BACKUP_AUTO_WAITING:
+                return False
+            busy = bool(_running_heavy_jobs())
+            if busy:
+                _BACKUP_AUTO_WAITING.add(panel_id)
+        if busy:
+            panel_code = CURRENT_PANEL_CODE.get()
+
+            def _wait_and_start():
+                CURRENT_PANEL_ID.set(panel_id)
+                CURRENT_PANEL_CODE.set(panel_code)
+                try:
+                    if _wait_heavy_clear(label="backup automático"):
+                        with _BACKUP_AUTO_WAIT_LOCK:
+                            _BACKUP_AUTO_WAITING.discard(panel_id)
+                        _maybe_start_backup_auto(now)
+                finally:
+                    with _BACKUP_AUTO_WAIT_LOCK:
+                        _BACKUP_AUTO_WAITING.discard(panel_id)
+
+            threading.Thread(target=_wait_and_start, daemon=True).start()
+            return True
+        job_id = _start_backup_job(automatic=True, now=now)
+        if not job_id:
+            return False
+        db.log(f"Backup automático iniciado às {now.strftime('%H:%M')} "
+               "(horário de Brasília).", job_id=job_id)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        message = _sanitize(exc)
+        try:
+            backup_tg.save_config(
+                db, DATA_DIR,
+                last_auto={"date": now.strftime("%Y-%m-%d"),
+                           "time": now.strftime("%H:%M"),
+                           "status": "error", "message": message})
+        except Exception:
+            pass
+        db.log(f"Backup automático ERRO: {message}", level="error")
+        return False
+
+
+@router.get("/api/tools/backup-telegram/config")
+def tool_backup_telegram_config(user=Depends(require_user)):
+    return {"config": backup_tg.status(db, DATA_DIR),
+            "latest_job": _latest_backup_job()}
+
+
+@router.post("/api/tools/backup-telegram/config")
+async def tool_backup_telegram_save(req: Request,
+                                    user=Depends(require_user)):
+    body = await req.json()
+    auto_time = (body.get("auto_time") or "03:30").strip()
+    if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", auto_time):
+        raise HTTPException(400, "Horário inválido. Use HH:MM (ex.: 03:30).")
+    try:
+        auto_weekday = int(body.get("auto_weekday", -1))
+    except Exception:
+        raise HTTPException(400, "Dia da semana inválido.")
+    if auto_weekday < -1 or auto_weekday > 6:
+        raise HTTPException(400, "Dia da semana inválido.")
+    current = backup_tg.load_config(db, DATA_DIR)
+    token = (body.get("token") or "").strip() or current["token"]
+    chat_id = (body.get("chat_id")
+               if body.get("chat_id") is not None
+               else current["chat_id"]).strip()
+    if body.get("auto_enabled") and not (token and chat_id):
+        raise HTTPException(
+            400, "Configure o token do bot de backup e o chat ID antes "
+                 "de ligar o backup automático.")
+    _check_auto_conflict("backup-telegram-auto",
+                         "o backup automático pelo Telegram",
+                         auto_time, weekday=auto_weekday,
+                         enabled=bool(body.get("auto_enabled")))
+    st = backup_tg.save_config(
+        db, DATA_DIR, token=body.get("token") or None,
+        chat_id=body.get("chat_id"),
+        auto_enabled=bool(body.get("auto_enabled")),
+        auto_time=auto_time, auto_weekday=auto_weekday)
+    db.log("Bot de backup do Telegram configurado "
+           f"(chat {st['chat_id'] or '—'}, automático "
+           f"{'ligado às ' + st['auto_time'] if st['auto_enabled'] else 'desligado'}).")
+    return {"ok": True, "config": st}
+
+
+@router.post("/api/tools/backup-telegram/test")
+async def tool_backup_telegram_test(req: Request,
+                                    user=Depends(require_user)):
+    body = await req.json()
+    ok, msg = backup_tg.send_test(
+        db, DATA_DIR, token=body.get("token") or None,
+        chat_id=body.get("chat_id") or None)
+    if not ok:
+        raise HTTPException(400, msg)
+    db.log("Telegram (backup): mensagem de teste enviada.")
+    return {"ok": True, "message": msg}
+
+
+@router.post("/api/tools/backup-telegram/start")
+async def tool_backup_telegram_start(req: Request,
+                                     user=Depends(require_user)):
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    _guard_heavy(body, _heavy_label("backup-telegram"),
+                 hard_kinds=("backup-telegram",),
+                 hard_message="Já existe um backup em andamento. "
+                              "Aguarde terminar ou aborte o atual.")
+    try:
+        job_id = _start_backup_job(automatic=False)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if not job_id:
+        raise HTTPException(
+            409, "Já existe um backup em andamento. Aguarde terminar "
+                 "ou aborte o atual.")
+    return {"job_id": job_id, "status": "running"}
+
+
+@router.get("/api/tools/backup-telegram/download/{job_id}")
+def tool_backup_telegram_download(job_id: str,
+                                  user=Depends(require_user)):
+    job = db.get_job(job_id)
+    if not job or job["kind"] != "backup-telegram":
+        raise HTTPException(404, "Backup não encontrado.")
+    try:
+        summary = json.loads(job["summary"] or "{}")
+    except Exception:
+        summary = {}
+    path = backup_tg.backup_file_path(
+        DATA_DIR, CURRENT_PANEL_ID.get(), job_id)
+    if not summary.get("download_available") or not os.path.exists(path):
+        raise HTTPException(
+            404, "Este backup não está mais guardado no servidor. "
+                 "Faça um novo backup.")
+    return FileResponse(
+        path, media_type="application/zip",
+        filename=summary.get("filename") or f"{job_id}.zip")
+
+
 @router.post("/api/tools/montar")
+@_heavy_endpoint("montar-preview")
 async def tool_montar(req: Request, user=Depends(require_user)):
     body = await req.json()
     sources = [s for s in body.get("sources", []) if s]
@@ -1412,6 +2736,7 @@ async def tool_montar(req: Request, user=Depends(require_user)):
 
 
 @router.post("/api/tools/montar/apply")
+@_heavy_endpoint("montar-apply")
 async def tool_montar_apply(req: Request, user=Depends(require_user)):
     body = await req.json()
     target, _ = get_target()
@@ -1435,6 +2760,7 @@ async def tool_montar_apply(req: Request, user=Depends(require_user)):
 
 
 @router.post("/api/tools/backup")
+@_heavy_endpoint("backup-canal-preview")
 async def tool_backup(req: Request, user=Depends(require_user)):
     body = await req.json()
     url = (body.get("url") or "").strip()
@@ -1458,6 +2784,7 @@ async def tool_backup(req: Request, user=Depends(require_user)):
 
 
 @router.post("/api/tools/backup/apply")
+@_heavy_endpoint("backup-canal-apply")
 async def tool_backup_apply(req: Request, user=Depends(require_user)):
     body = await req.json()
     target, _ = get_target()
@@ -1492,6 +2819,11 @@ def abort_job(job_id: str, user=Depends(require_user)):
     pedido a cada item e para, marcando o job como abortado."""
     from .panel.sync import ABORT_REQUESTS
     ABORT_REQUESTS.add(job_id)
+    # Persistido também: o job pode estar rodando no outro worker.
+    try:
+        db.request_abort(job_id)
+    except Exception:
+        pass
     db.log(f"Abortar sincronia solicitado (job {job_id})", job_id=job_id)
     return {"ok": True, "job_id": job_id}
 
@@ -1510,4 +2842,7 @@ def get_report(job_id: str, user=Depends(require_user)):
     if not job:
         raise HTTPException(404, "Relatório não encontrado.")
     summary = json.loads(job["summary"])
+    if summary.get("report_text"):
+        return PlainTextResponse(summary["report_text"],
+                                 media_type="text/plain")
     return PlainTextResponse(report_text(summary), media_type="text/plain")

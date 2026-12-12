@@ -14,7 +14,11 @@ async function api(path, opts={}) {
   return data;
 }
 function msg(t) { $('#admin-msg').textContent = t; }
+let machineTimer = null;
 function showSection(name) {
+  if (name !== 'dashboard' && machineTimer) {
+    clearInterval(machineTimer); machineTimer = null;
+  }
   document.querySelectorAll('aside .nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === name));
   for (const v of ['dashboard','accounts','panels','payments','plans','integrations','profile','messages'])
     $('#sec-'+v).classList.toggle('hidden', v !== name);
@@ -26,7 +30,56 @@ function showSection(name) {
 document.querySelectorAll('aside .nav-item').forEach(b =>
   b.addEventListener('click', () => showSection(b.dataset.view)));
 
+const fmtBytes = n => {
+  if (n == null) return '—';
+  const units = ['B','KB','MB','GB','TB'];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return n.toLocaleString('pt-BR',{maximumFractionDigits:i ? 1 : 0}) + ' ' + units[i];
+};
+const fmtRate = n => n == null ? 'medindo…' : fmtBytes(n) + '/s';
+const fmtPct = n => n == null ? 'medindo…' :
+  n.toLocaleString('pt-BR',{maximumFractionDigits:1}) + '%';
+const barClass = pct => pct >= 90 ? 'crit' : pct >= 70 ? 'warn' : '';
+function machineCard(title, value, detail, pct) {
+  const bar = pct == null ? '' :
+    `<div class="machine-bar ${barClass(pct)}"><i style="width:${Math.min(100, Math.max(0, pct))}%"></i></div>`;
+  return `<div class="stat"><b>${esc(value)}</b><span>${esc(title)}</span>${bar}
+    <span>${esc(detail)}</span></div>`;
+}
+async function loadMachine() {
+  const m = await api('/api/admin/machine-metrics');
+  $('#machine-host').textContent = m.hostname ? '· ' + m.hostname : '';
+  const load = (m.load_average || []).join(' · ');
+  $('#machine-stats').innerHTML =
+    machineCard('CPU · ' + m.cpu_cores + ' núcleos', fmtPct(m.cpu_percent),
+      load ? 'Carga média: ' + load : '', m.cpu_percent) +
+    machineCard('Memória', fmtPct(m.memory.percent),
+      fmtBytes(m.memory.used_bytes) + ' de ' + fmtBytes(m.memory.total_bytes) +
+      (m.memory.swap_total_bytes
+        ? ' · swap ' + fmtBytes(m.memory.swap_used_bytes) + ' de ' +
+          fmtBytes(m.memory.swap_total_bytes) : ''),
+      m.memory.percent) +
+    machineCard('Disco do sistema', fmtPct(m.disk.percent),
+      fmtBytes(m.disk.used_bytes) + ' de ' + fmtBytes(m.disk.total_bytes) +
+      ' · ' + fmtBytes(m.disk.free_bytes) + ' livres', m.disk.percent) +
+    `<div class="stat"><b>${esc(fmtRate(m.network.rx_bytes_per_second))}</b>
+      <span>Rede · entrada ↓</span>
+      <div class="machine-net">Saída ↑ <b>${esc(fmtRate(m.network.tx_bytes_per_second))}</b><br>
+      <span class="muted">Total ↓ ${esc(fmtBytes(m.network.rx_bytes))} · ↑ ${esc(fmtBytes(m.network.tx_bytes))}</span></div></div>`;
+  const days = Math.floor(m.uptime_seconds / 86400);
+  const hours = Math.floor(m.uptime_seconds % 86400 / 3600);
+  const minutes = Math.floor(m.uptime_seconds % 3600 / 60);
+  $('#machine-extra').textContent = 'Tempo ligado: ' +
+    (days ? days + 'd ' : '') + hours + 'h ' + minutes + 'min · atualiza sozinho a cada 3 segundos';
+}
 async function loadDashboard() {
+  loadMachine().catch(() => {});
+  if (!machineTimer)
+    machineTimer = setInterval(() => {
+      if (!$('#sec-dashboard').classList.contains('hidden'))
+        loadMachine().catch(() => {});
+    }, 3000);
   const d = await api('/api/admin/dashboard');
   const cards = [['Clientes',d.accounts],['Painéis',d.panels],['Painéis ativos',d.panels_active],
     ['Perto de vencer',d.panels_expiring],['Vencidos',d.panels_expired],
@@ -307,7 +360,8 @@ const WARNINGS = [['5','5 dias antes'],['3','3 dias antes'],['1','1 dia antes'],
 const SETTINGS_DIRTY = {
   mercadopago:'mp-dirty', evolution:'evo-dirty',
   whatsapp_messages:'whats-messages-dirty', email:'email-dirty',
-  email_templates:'email-templates-dirty', support:'support-dirty'};
+  email_templates:'email-templates-dirty', support:'support-dirty',
+  premiere_epg:'premiere-epg-dirty', fut_api:'fut-api-dirty'};
 async function loadSettings(onlySection = null) {
   const {settings} = await api('/api/admin/settings');
   // Ao salvar um card, só ele é recarregado: alterações ainda não
@@ -381,6 +435,17 @@ async function loadSettings(onlySection = null) {
   $('#set-support-whats').value = settings.support_whatsapp || '';
   $('#set-support-email').value = settings.support_email || '';
   }
+  if (shouldLoad('fut_api')) {
+  $('#set-fut-token').value = '';
+  $('#set-fut-base').value = settings.fut_api_base_url || '';
+  $('#fut-token-state').textContent = settings.fut_api_token.configured
+    ? `Token configurado (${settings.fut_api_token.masked || '••••'}).`
+    : 'Token ainda não configurado — Jogos do dia e Canal de jogos ficam sem fonte até cadastrar.';
+  }
+  if (shouldLoad('premiere_epg')) {
+  $('#set-premiere-epg-enabled').checked =
+    settings.premiere_epg_enabled !== '0';
+  }
   for (const [section, id] of Object.entries(SETTINGS_DIRTY)) {
     if (!shouldLoad(section)) continue;
     const el = document.getElementById(id);
@@ -430,13 +495,19 @@ function collectSettings(section) {
   if (section === 'support') return {
     support_whatsapp:$('#set-support-whats').value,
     support_email:$('#set-support-email').value};
+  if (section === 'premiere_epg') return {
+    premiere_epg_enabled:$('#set-premiere-epg-enabled').checked ? '1' : '0'};
+  if (section === 'fut_api') return {
+    fut_api_token:$('#set-fut-token').value,
+    fut_api_base_url:$('#set-fut-base').value};
   throw new Error('Seção de integrações desconhecida.');
 }
 const SETTINGS_SECTION_LABELS = {
   mercadopago:'Mercado Pago', evolution:'Evolution API',
   whatsapp_messages:'Mensagens automáticas do WhatsApp',
   email:'E-mail (SMTP)', email_templates:'Modelos dos e-mails',
-  support:'Suporte'};
+  support:'Suporte', premiere_epg:'Grade externa de EPG',
+  fut_api:'API de jogos (API Fut)'};
 async function saveSettings(section, feedbackEl, btn) {
   if (feedbackEl) feedbackEl.textContent = 'Salvando…';
   if (btn) btn.disabled = true;
@@ -447,7 +518,7 @@ async function saveSettings(section, feedbackEl, btn) {
     await loadSettings(section);
     if (feedbackEl) feedbackEl.textContent =
       (section === 'mercadopago' || section === 'evolution' ||
-       section === 'email')
+       section === 'email' || section === 'fut_api')
         ? 'Salvo. Agora pode testar a conexão.' : 'Salvo.';
   } catch (err) {
     if (feedbackEl) feedbackEl.textContent = err.message;
@@ -466,7 +537,9 @@ for (const [section, btnId, resultId] of [
   ['email','email-save-btn','email-save-result'],
   ['email_templates','email-templates-save-btn',
    'email-templates-save-result'],
-  ['support','support-save-btn','support-save-result']]) {
+  ['support','support-save-btn','support-save-result'],
+  ['premiere_epg','premiere-epg-save-btn','premiere-epg-save-result'],
+  ['fut_api','fut-api-save-btn','fut-api-save-result']]) {
   document.getElementById(btnId).addEventListener('click', e =>
     saveSettings(section, document.getElementById(resultId),
                  e.currentTarget));
@@ -478,7 +551,9 @@ for (const [cardId, dirtyId] of [
   ['card-whatsapp-messages','whats-messages-dirty'],
   ['card-email','email-dirty'],
   ['card-email-templates','email-templates-dirty'],
-  ['card-support','support-dirty']]) {
+  ['card-support','support-dirty'],
+  ['card-premiere-epg','premiere-epg-dirty'],
+  ['card-fut-api','fut-api-dirty']]) {
   const card = document.getElementById(cardId);
   if (!card) continue;
   const show = e => {
@@ -489,6 +564,13 @@ for (const [cardId, dirtyId] of [
   card.addEventListener('input', show);
   card.addEventListener('change', show);
 }
+$('#fut-api-test-btn').addEventListener('click', async () => {
+  $('#fut-api-test-result').textContent = 'Testando…';
+  try {
+    const r = await api('/api/admin/integrations/fut-api/test', {method:'POST'});
+    $('#fut-api-test-result').textContent = r.message;
+  } catch (err) { $('#fut-api-test-result').textContent = err.message; }
+});
 $('#mp-test-btn').addEventListener('click', async () => {
   $('#mp-test-result').textContent = 'Testando…';
   try {

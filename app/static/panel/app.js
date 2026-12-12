@@ -8,8 +8,47 @@ async function api(path, opts = {}) {
   const t = await r.text();
   if (t.trimStart().startsWith('<')) { throw new Error('O painel não conseguiu falar com o banco XUI One. Tente de novo em alguns segundos.'); }
   let j; try { j = JSON.parse(t); } catch { j = { detail: t }; }
-  if (!r.ok) throw new Error(j.detail || ('Erro ' + r.status));
+  if (!r.ok) {
+    // Trava entre funções pesadas: outra função está rodando neste
+    // painel. Mostra o aviso; OK repete o pedido com a confirmação,
+    // Cancelar não inicia nada e o cliente fica onde está.
+    if (j.detail && j.detail.code === 'heavy_running' && !opts._heavyConfirmed) {
+      const ok = await heavyRunningModal(j.detail);
+      if (!ok) {
+        const err = new Error('Nada foi iniciado. Aguarde a função em andamento terminar e tente de novo.');
+        err.cancelled = true;
+        throw err;
+      }
+      let body = {};
+      try { body = JSON.parse(opts.body || '{}'); } catch { body = {}; }
+      return api(path, { ...opts, _heavyConfirmed: true, body: JSON.stringify({ ...body, confirm_heavy: true }) });
+    }
+    const err = new Error((j.detail && j.detail.message) || j.detail || ('Erro ' + r.status));
+    err.detail = j.detail;
+    err.status = r.status;
+    throw err;
+  }
   return j;
+}
+function heavyRunningModal(detail) {
+  return new Promise(resolve => {
+    const overlay = document.createElement('div');
+    overlay.className = 'heavy-overlay';
+    overlay.innerHTML = `<div class="heavy-modal" role="alertdialog" aria-modal="true">
+      <h2>Já tem uma função em andamento</h2>
+      <p>${esc(detail.message || 'Já tem uma função pesada em andamento neste painel. Não é ideal iniciar outra até ela terminar, porque pode sobrecarregar o seu servidor XUI. Quer continuar mesmo assim?')}</p>
+      <div class="heavy-actions">
+        <button class="btn secondary" data-heavy="cancel">Cancelar</button>
+        <button class="btn" data-heavy="ok">OK, continuar mesmo assim</button>
+      </div>
+    </div>`;
+    document.body.appendChild(overlay);
+    const done = value => { overlay.remove(); resolve(value); };
+    overlay.querySelector('[data-heavy="ok"]').onclick = () => done(true);
+    overlay.querySelector('[data-heavy="cancel"]').onclick = () => done(false);
+    overlay.addEventListener('click', e => { if (e.target === overlay) done(false); });
+    overlay.querySelector('[data-heavy="cancel"]').focus();
+  });
 }
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const badge = (txt, cls) => `<span class="badge ${cls || ''}">${esc(txt)}</span>`;
@@ -98,12 +137,13 @@ document.querySelectorAll('.nav-item').forEach(b => b.addEventListener('click', 
 function show(view) {
   state.view = view;
   if (window._srvTimer) { clearInterval(window._srvTimer); window._srvTimer = null; }
+  if (window._backupTimer) { clearInterval(window._backupTimer); window._backupTimer = null; }
   document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
   // Indicador de carregamento imediato: a tela aparece na hora e os
   // dados preenchem em seguida, em vez de ficar parada na tela antiga
   // enquanto o servidor responde.
   main.innerHTML = '<div class="panel"><p class="sub">Carregando…</p></div>';
-  ({ conexao: vConexao, servidores: vServidores, filmes: () => vSync('movie'), series: () => vSync('series'), canais: () => vSync('channel'), montar: vMontar, epg: vEpg, links: vLinks, credenciais: vCredenciais, capas: vCapas, organizar: vOrganizar, jogos: vJogos, renomear: vRenomear, backup: vBackup, log: vLog, relatorio: vRelatorio }[view])();
+  ({ conexao: vConexao, servidores: vServidores, filmes: () => vSync('movie'), series: () => vSync('series'), canais: () => vSync('channel'), montar: vMontar, epg: vEpg, tmdb: vTmdb, links: vLinks, linkcheck: vLinkCheck, credenciais: vCredenciais, capas: vCapas, organizar: vOrganizar, jogos: vJogos, canaljogos: vCanalJogos, renomear: vRenomear, backup: vBackup, backuptelegram: vBackupTelegram, linhas: vLinhas, log: vLog, relatorio: vRelatorio }[view])();
 }
 
 function stepsHtml(items) {
@@ -900,6 +940,11 @@ async function vEpg() {
     <h1>EPG</h1>
     <p>Verifique quais canais estão sem guia de programação no EPG que já está no XUI e aplique o guia em todos eles de uma vez.</p></div>
   <div class="tool-grid">
+    <div class="tool-box"><h3>Importar EPG</h3>
+      <p class="sub">Cadastra no seu XUI as fontes <b>AlpSync EPG 1</b> e <b>AlpSync EPG 2</b> com o link da grade de programação externa — igual ao cadastro da tela de EPG's do XUI. O próprio XUI baixa a grade pelo link e atualiza sozinho no cron dele; os guias já ficam disponíveis na hora para verificar e aplicar nos passos ao lado. A fonte que você já tem não é apagada nem alterada.</p>
+      <div class="actions"><button class="btn primary" id="epg-import">Importar EPG</button></div>
+      <div id="epg-import-out" style="margin-top:10px"></div>
+    </div>
     <div class="tool-box"><h3>Passo 1 — Verificar EPG</h3>
       <p class="sub">Lê todos os canais ao vivo e confere qual não tem EPG, usando só o EPG que já está no banco do XUI. Nada é alterado nesta etapa.</p>
       <div class="actions"><button class="btn primary" id="epg-check">Verificar EPG</button></div>
@@ -931,6 +976,19 @@ async function vEpg() {
       $('#epg-apply').disabled = r.with_guide === 0;
     } catch (e) { $('#epg-check-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
   };
+  $('#epg-import').onclick = async () => {
+    if (!confirm('Cadastrar no seu XUI as fontes AlpSync EPG 1 e AlpSync EPG 2 com o link da grade externa? O XUI atualiza a grade sozinho pelo link. A fonte que você já tem não é alterada.')) return;
+    $('#epg-import-out').innerHTML = '<p class="sub">Cadastrando as fontes AlpSync EPG 1 e AlpSync EPG 2 no XUI…</p>';
+    try {
+      const r = await api('/api/tools/epg/import', { method: 'POST', body: '{}' });
+      const filled = (r.sources || []).filter(s => s.filled).length;
+      const fillMsg = filled
+        ? `${r.channels_imported} canais de guia e ${r.programmes_imported} programas já preenchidos.`
+        : 'A grade não baixou agora aqui, mas as fontes ficaram cadastradas e o XUI busca pelo link no cron dele.';
+      $('#epg-import-out').innerHTML = `<div class="msg show ok">Fontes <b>AlpSync EPG 1</b> e <b>AlpSync EPG 2</b> cadastradas no seu XUI com os links da grade — o XUI atualiza sozinho no cron dele. ${fillMsg} Canais sem EPG com guia correspondente: ${r.before.with_guide} antes, ${r.after.with_guide} agora. Verifique e aplique nos passos ao lado.</div>`;
+      await runCheck();
+    } catch (e) { $('#epg-import-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
   $('#epg-check').onclick = runCheck;
   $('#epg-apply').onclick = async () => {
     if (!lastCheck || !lastCheck.with_guide) return;
@@ -942,6 +1000,223 @@ async function vEpg() {
       await runCheck();
     } catch (e) { $('#epg-apply-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
   };
+}
+
+/* ---------------- Correção TMDB ---------------- */
+/* Verifica filmes/séries sem TMDB/capa/metadados e corrige em segundo
+   plano (job com progresso, log ao vivo, aborto e relatório — igual às
+   sincronias; atualizar a página retoma o acompanhamento). Nas séries,
+   corrige também os episódios (nome, sinopse, foto, data e nota). */
+async function vTmdb() {
+  if (window._tmdbTimer) { clearInterval(window._tmdbTimer); window._tmdbTimer = null; }
+  let kind = 'movie';
+  let lastCheck = null;
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Ferramenta</span>
+    <h1>Correção TMDB</h1>
+    <p>Encontra filmes e séries sem TMDB, capa ou metadados e completa o que falta buscando no TMDB com a chave já configurada no seu XUI. Nas séries, corrige também os episódios: nome, sinopse, foto, data de exibição e nota. Só preenche o que está faltando — nada que já está bom é sobrescrito, e links, categorias e buquês não são tocados.</p></div>
+  ${stepsHtml(['Escolha Filmes ou Séries e clique em Verificar para ver os números (nada é alterado).', 'Clique em Corrigir: a correção roda em segundo plano, com barra de progresso e log ao vivo.', 'Confira o relatório final: corrigidos, não encontrados no TMDB e erros.'])}
+  <div class="panel"><div class="panel-head"><div class="head-left"><div>
+    <h2>O que corrigir</h2><p class="sub">Filmes ou séries do XUI conectado</p></div></div></div>
+    <div class="chips" id="tmdb-kind">
+      <button type="button" class="chip active" data-kind="movie">Filmes</button>
+      <button type="button" class="chip" data-kind="series">Séries (com episódios)</button>
+    </div>
+    <div class="actions">
+      <button class="btn primary" id="tmdb-check">Verificar</button>
+      <button class="btn primary" id="tmdb-fix" disabled>Corrigir</button>
+    </div>
+    <div id="tmdb-check-out" style="margin-top:12px"></div>
+    <div id="tmdb-totals" style="margin-top:12px"></div>
+    <div class="progress-wrap" id="tmdb-progress"><div class="progress-track"><div class="progress-fill" id="tmdb-fill" style="width:0%"></div></div>
+    <div class="progress-meta" id="tmdb-meta"></div><div class="progress-time" id="tmdb-time"></div></div>
+    <div id="tmdb-out" style="margin-top:12px"></div>
+  </div>
+  <div class="panel" id="tmdb-log-panel" hidden style="margin-top:14px"><div class="panel-head"><div class="head-left"><div>
+    <h2>Log da correção</h2><p class="sub">Acompanhe ao vivo o que está sendo corrigido</p></div></div>
+    <button class="btn secondary" id="tmdb-abort">Abortar correção</button></div>
+    <div class="log-box" id="tmdb-log"><div class="log-line"><span class="log-msg">Aguardando itens…</span></div></div>
+  </div>`;
+
+  const label = () => kind === 'movie' ? 'filmes' : 'séries';
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.round(sec || 0));
+    const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+    const p = n => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
+  }
+  function timeHtml(startedAt, done, tot, finished) {
+    if (!startedAt) return '';
+    const el = (Date.now() - Date.parse(startedAt)) / 1000;
+    if (!(el >= 0)) return '';
+    if (finished || (tot && done >= tot)) return `⏱ Tempo total: ${fmtDur(el)}`;
+    if (!done || !tot) return `⏱ ${fmtDur(el)} decorridos · calculando estimativa…`;
+    const rate = done / el;
+    if (!rate || !isFinite(rate)) return `⏱ ${fmtDur(el)} decorridos · calculando estimativa…`;
+    return `⏱ ${fmtDur(el)} decorridos · ~${fmtDur((tot - done) / rate)} para terminar`;
+  }
+  function renderTotals(r) {
+    const b = r.breakdown || {};
+    let html = `<div class="totals">
+      <div class="total"><div class="num">${r.total}</div><div class="lbl">${label()} no XUI</div></div>
+      <div class="total"><div class="num amber">${r.missing}</div><div class="lbl">sem TMDB/capa/metadados</div></div>
+      <div class="total"><div class="num green">${r.complete}</div><div class="lbl">completos</div></div>
+      <div class="total"><div class="num blue">${b.sem_tmdb || 0}</div><div class="lbl">sem TMDB id</div></div>
+      <div class="total"><div class="num gray">${b.sem_capa || 0}</div><div class="lbl">sem capa</div></div></div>`;
+    if (kind === 'series') {
+      const eb = r.episodes_breakdown || {};
+      html += `<div class="totals">
+        <div class="total"><div class="num">${r.episodes_total || 0}</div><div class="lbl">episódios no XUI</div></div>
+        <div class="total"><div class="num amber">${r.episodes_missing || 0}</div><div class="lbl">episódios sem metadados</div></div>
+        <div class="total"><div class="num green">${r.episodes_complete || 0}</div><div class="lbl">episódios completos</div></div>
+        <div class="total"><div class="num blue">${eb.sem_nome || 0}</div><div class="lbl">episódios sem nome</div></div>
+        <div class="total"><div class="num gray">${eb.sem_foto || 0}</div><div class="lbl">episódios sem foto</div></div></div>`;
+    }
+    $('#tmdb-totals').innerHTML = html;
+  }
+  function renderResult(job, s) {
+    if (job.status === 'done' || job.status === 'aborted') {
+      const perSeries = (s.series_corrected || []).length
+        ? `<p class="sub" style="margin-top:10px">Corrigido por série:</p><div class="item-list">${s.series_corrected.slice(0, 50).map(e => `<div class="log-line"><span class="log-msg">› ${esc(e.name)} (${[e.series ? 'série' : '', e.episodes ? e.episodes + ' episódio(s)' : ''].filter(Boolean).join(' · ')})</span></div>`).join('')}</div>${s.series_overflow ? `<p class="sub">(+ ${s.series_overflow} outras séries)</p>` : ''}`
+        : '';
+      const notFound = (s.not_found_examples || []).length
+        ? `<p class="sub" style="margin-top:10px">Não encontrados no TMDB (exemplos): ${s.not_found_examples.slice(0, 20).map(esc).join(' · ')}</p>` : '';
+      return `<div class="compare"><h3>${job.status === 'aborted' ? 'Correção abortada — o que já foi corrigido fica' : 'Resultado da correção TMDB'}</h3>
+        <div class="totals" style="margin-bottom:0">
+          <div class="total"><div class="num green">${s.corrected || 0}</div><div class="lbl">corrigidos</div></div>
+          <div class="total"><div class="num amber">${s.not_found || 0}</div><div class="lbl">não encontrados</div></div>
+          <div class="total"><div class="num gray">${s.errors || 0}</div><div class="lbl">erros</div></div>
+          <div class="total"><div class="num blue">${s.unchanged || 0}</div><div class="lbl">sem alteração</div></div>
+          ${kind === 'series' ? `<div class="total"><div class="num">${s.episodes_corrected || 0}</div><div class="lbl">episódios corrigidos</div></div>` : ''}
+        </div>${perSeries}${notFound}
+        <p class="sub" style="margin-top:10px">Relatório completo em Acompanhamento → Relatório.</p></div>`;
+    }
+    return `<div class="msg show err">A correção falhou. ${esc((s.details || []).join(' ') || 'Veja o Log para o detalhe.')}</div>`;
+  }
+  function setKind(k) {
+    kind = k;
+    document.querySelectorAll('#tmdb-kind .chip').forEach(x =>
+      x.classList.toggle('active', x.dataset.kind === k));
+  }
+  function poll(jobId) {
+    if (window._tmdbTimer) { clearInterval(window._tmdbTimer); window._tmdbTimer = null; }
+    $('#tmdb-progress').classList.add('show');
+    $('#tmdb-log-panel').hidden = false;
+    $('#tmdb-fix').disabled = true;
+    $('#tmdb-check').disabled = true;
+    document.querySelectorAll('#tmdb-kind .chip').forEach(x => x.disabled = true);
+    $('#tmdb-abort').onclick = async () => {
+      if (!confirm('Tem certeza que deseja abortar a correção? O que já foi corrigido fica como está.')) return;
+      try { await api('/api/jobs/' + jobId + '/abort', { method: 'POST', body: '{}' }); $('#tmdb-out').innerHTML = '<p class="sub">Abortando correção…</p>'; }
+      catch (e) { $('#tmdb-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+    };
+    let fails = 0;
+    const timer = setInterval(async () => {
+      try {
+        const job = await api('/api/jobs/' + jobId);
+        if (fails) $('#tmdb-out').innerHTML = '<p class="sub">Correção em andamento no servidor — pode fechar esta tela, ela continua rodando.</p>';
+        fails = 0;
+        const s = JSON.parse(job.summary || '{}');
+        const done = s.processed || 0, tot = s.total || 0;
+        const pct = tot ? Math.round(done / tot * 100) : 0;
+        $('#tmdb-fill').style.width = pct + '%';
+        $('#tmdb-meta').innerHTML = (tot
+          ? `<span><b>${done}</b> / ${tot} itens com falta (${pct}%)</span>`
+          : '<span>Preparando correção…</span>') +
+          `<span><b>${s.corrected || 0}</b> corrigidos</span><span><b>${s.not_found || 0}</b> não encontrados</span><span><b>${s.errors || 0}</b> erros</span>`;
+        const finished = ['done', 'error', 'aborted'].includes(job.status);
+        $('#tmdb-time').textContent = timeHtml(job.started_at, done, tot, finished);
+        const lg = $('#tmdb-log');
+        if (lg && s.log && s.log.length) {
+          const cls = { corrigido: 't-insert', 'não encontrado': 't-skip', erro: 't-error', 'sem alteração': 't-info' };
+          lg.innerHTML = s.log.slice(-30).reverse().map(e => `<div class="log-line ${cls[e.action] || ''}"><span class="log-tag">${esc(e.action)}</span><span class="log-msg">${esc(e.name)}</span></div>`).join('');
+        }
+        if (finished) {
+          clearInterval(timer); window._tmdbTimer = null;
+          $('#tmdb-fix').disabled = false;
+          $('#tmdb-check').disabled = false;
+          document.querySelectorAll('#tmdb-kind .chip').forEach(x => x.disabled = false);
+          $('#tmdb-out').innerHTML = renderResult(job, s);
+        }
+      } catch (e) {
+        // Perder a conexão não para a correção: ela roda no servidor.
+        // A tela só avisa e continua tentando retomar o acompanhamento.
+        fails++;
+        $('#tmdb-out').innerHTML = '<div class="msg show warn">Conexão com o painel perdida — a correção continua rodando no servidor. Tentando retomar o acompanhamento…</div>';
+      }
+    }, 2000);
+    window._tmdbTimer = timer;
+  }
+  document.querySelectorAll('#tmdb-kind .chip').forEach(ch => ch.addEventListener('click', () => {
+    document.querySelectorAll('#tmdb-kind .chip').forEach(x => x.classList.remove('active'));
+    ch.classList.add('active');
+    kind = ch.dataset.kind;
+    lastCheck = null;
+    $('#tmdb-fix').disabled = true;
+    $('#tmdb-totals').innerHTML = '';
+    $('#tmdb-check-out').innerHTML = '';
+    resume();
+  }));
+  $('#tmdb-check').onclick = async () => {
+    $('#tmdb-check-out').innerHTML = `<p class="sub">Verificando ${label()} no XUI…</p>`;
+    try {
+      const r = await api('/api/tools/tmdb/check', { method: 'POST', body: JSON.stringify({ kind }) });
+      lastCheck = r;
+      renderTotals(r);
+      const missingTotal = r.missing + (r.episodes_missing || 0);
+      $('#tmdb-check-out').innerHTML = !r.has_tmdb_key
+        ? '<div class="msg show warn">Não há chave TMDB configurada no XUI One. Configure a chave TMDB nas configurações do XUI para poder corrigir.</div>'
+        : missingTotal === 0
+          ? `<div class="msg show ok">Tudo completo: nenhum ${kind === 'movie' ? 'filme' : 'item'} sem TMDB/capa/metadados.</div>`
+          : `<div class="msg show ok">Verificação concluída — ${r.missing} ${label()}${kind === 'series' ? ` e ${r.episodes_missing || 0} episódios` : ''} com falta. Clique em Corrigir para completar pelo TMDB.</div>`;
+      $('#tmdb-fix').disabled = !(r.has_tmdb_key && missingTotal > 0);
+    } catch (e) { $('#tmdb-check-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  $('#tmdb-fix').onclick = async () => {
+    const missingTotal = lastCheck ? lastCheck.missing + (lastCheck.episodes_missing || 0) : 0;
+    if (!confirm(`Corrigir ${missingTotal} itens com falta de TMDB/capa/metadados em ${label()}? Só o que está faltando é preenchido.`)) return;
+    $('#tmdb-fix').disabled = true;
+    $('#tmdb-check').disabled = true;
+    $('#tmdb-out').innerHTML = '<p class="sub">Iniciando correção em segundo plano…</p>';
+    try {
+      const r = await api('/api/tools/tmdb/fix', { method: 'POST', body: JSON.stringify({ kind }) });
+      $('#tmdb-out').innerHTML = '<p class="sub">Correção em andamento no servidor — pode fechar esta tela, ela continua rodando.</p>';
+      poll(r.job_id);
+    } catch (e) {
+      $('#tmdb-fix').disabled = false;
+      $('#tmdb-check').disabled = false;
+      $('#tmdb-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`;
+      resume();
+    }
+  };
+  async function resume() {
+    try {
+      const jobs = await api('/api/jobs');
+      const all = jobs.jobs || [];
+      // Job rodando de qualquer tipo manda na tela: ao duplicar a aba
+      // ou reabrir a ferramenta, ela abre já no tipo que está rodando
+      // (antes abria em Filmes e parecia que a correção de séries
+      // tinha parado).
+      const running = all.find(j => (j.kind === 'tmdb-movie' || j.kind === 'tmdb-series') && j.status === 'running');
+      if (running) {
+        setKind(running.kind === 'tmdb-series' ? 'series' : 'movie');
+        $('#tmdb-out').innerHTML = '<p class="sub">Correção em andamento no servidor — retomando o progresso. Pode fechar esta tela, ela continua rodando.</p>';
+        poll(running.id);
+        return;
+      }
+      const mine = all.filter(j => j.kind === 'tmdb-' + kind);
+      if (mine.length && ['done', 'aborted', 'error'].includes(mine[0].status)) {
+        const s = JSON.parse(mine[0].summary || '{}');
+        $('#tmdb-progress').classList.add('show');
+        const tot = s.total || 0, done = s.processed || 0;
+        $('#tmdb-fill').style.width = (tot ? Math.round(done / tot * 100) : 0) + '%';
+        $('#tmdb-meta').innerHTML = `<span><b>${done}</b> / ${tot} itens com falta</span><span><b>${s.corrected || 0}</b> corrigidos</span><span><b>${s.not_found || 0}</b> não encontrados</span>`;
+        $('#tmdb-time').textContent = timeHtml(mine[0].started_at, done, tot, true);
+        $('#tmdb-out').innerHTML = renderResult(mine[0], s);
+      }
+    } catch (e) { /* sem jobs ainda */ }
+  }
+  resume();
 }
 
 /* ---------------- Trocar links ---------------- */
@@ -965,6 +1240,472 @@ async function vLinks() {
   $('#lk-id').onchange = load; load();
   $('#lk-go').onclick = async () => { await api('/api/tools/links', { method: 'POST', body: JSON.stringify({ id: +$('#lk-id').value, links: $('#lk-links').value.split('\n').map(s => s.trim()).filter(Boolean) }) }); $('#lk-out').innerHTML = '<p>' + badge('salvo', 'ok') + '</p>'; };
   $('#dom-go').onclick = async () => { const r = await api('/api/tools/links/bulk-domain', { method: 'POST', body: JSON.stringify({ from_domain: $('#dom-from').value, to_domain: $('#dom-to').value }) }); $('#dom-out').innerHTML = `<p>${r.changed} itens alterados.</p>`; };
+}
+
+/* ---------------- Verificar links / apagar por domínio ---------------- */
+/* Verificação somente leitura: testa cada link das fontes e lista o
+   que está fora do ar (principal morto com backup vivo em destaque).
+   Apagar por domínio: prévia + confirmação forte; modo seguro apaga
+   só os links do domínio, mantendo item com outro link. */
+async function vLinkCheck() {
+  const KIND_LABEL = { channel: 'Canais', movie: 'Filmes', series: 'Séries (episódios)' };
+  const SIT_LABEL = { ok: 'OK', principal_morto_backup_ok: 'principal morto, backup OK', morto: 'morto', erro: 'erro', lento: 'lento/timeout', sem_link: 'sem link' };
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Ferramenta</span>
+    <h1>Verificar links</h1>
+    <p>Testa os links das fontes e entrega a lista do que está <strong>fora do ar</strong>, para trocar a fonte antes de o assinante reclamar. A verificação é <strong>somente leitura</strong> — nada é apagado nem alterado no XUI. Abaixo, o <strong>apagar por domínio</strong> para tirar uma fonte inteira de uma vez.</p></div>
+  <div class="tool-grid">
+  <div class="tool-box"><h3>Verificação de links mortos</h3>
+    <p class="sub">Teste leve em cada link (só os primeiros bytes, sem baixar o arquivo). Canal com link principal morto mas backup vivo aparece em destaque. Em Séries são os episódios — pode demorar pelo volume; limite por categoria se quiser.</p>
+    <div class="field"><label>Tipo</label><select id="lc-kind">
+      <option value="channel">Canais</option><option value="movie">Filmes</option><option value="series">Séries (episódios)</option></select></div>
+    <div class="field"><label>Categoria (opcional)</label><select id="lc-cat"><option value="">Todas as categorias</option></select></div>
+    <div class="actions"><button class="btn primary" id="lc-start">Iniciar verificação</button>
+    <button class="btn secondary hidden" id="lc-abort">Abortar</button></div>
+    <div id="lc-out" style="margin-top:10px"></div>
+    <div class="progress-wrap" id="lc-progress" style="margin-top:12px"><div class="progress-track"><div class="progress-fill" id="lc-fill" style="width:0%"></div></div>
+    <div class="progress-meta" id="lc-meta"></div><div class="progress-time" id="lc-time"></div></div>
+    <div id="lc-totals" style="margin-top:12px"></div>
+    <div class="log-box hidden" id="lc-log" style="height:220px;margin-top:12px"></div>
+    <div id="lc-report" style="margin-top:12px"></div>
+  </div>
+  <div class="tool-box"><h3>Apagar por domínio</h3>
+    <p class="sub">Fonte que não vai usar mais? Digite o domínio e apague tudo que começa com ele, sem apagar item por item. Primeiro verifique a prévia — nada é apagado nela.</p>
+    <div class="field"><label>Tipo</label><select id="dm-kind">
+      <option value="channel">Canais</option><option value="movie">Filmes</option><option value="series">Séries (episódios)</option></select></div>
+    <div class="field"><label>Domínio ou começo do link</label><input id="dm-prefix" type="text" placeholder="fonte-antiga.com"></div>
+    <div class="field"><label>Como apagar</label>
+      <label class="select-all"><input type="radio" name="dm-mode" value="links" checked> Apagar só os links desse domínio — item com outro link (backup) continua valendo; item que ficar sem nenhum link é apagado</label>
+      <label class="select-all"><input type="radio" name="dm-mode" value="items"> Apagar o item inteiro, mesmo tendo outro link</label></div>
+    <div class="actions"><button class="btn secondary" id="dm-preview">Verificar</button>
+    <button class="btn primary hidden" id="dm-copy">Copiar lista</button>
+    <button class="btn danger hidden" id="dm-delete">Apagar</button></div>
+    <div id="dm-out" style="margin-top:10px"></div>
+  </div>
+  </div>`;
+  const fmtDur2 = sec => { sec = Math.max(0, Math.round(sec || 0)); const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60; const p = n => String(n).padStart(2, '0'); return h > 0 ? `${h}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`; };
+  async function loadCats() {
+    try {
+      const r = await api('/api/tools/categories?kind=' + $('#lc-kind').value);
+      $('#lc-cat').innerHTML = '<option value="">Todas as categorias</option>' +
+        (r.categories || []).map(c => `<option value="${esc(c.name)}">${esc(c.name)} (${c.items})</option>`).join('');
+    } catch (e) { /* sem categorias: segue com todas */ }
+  }
+  $('#lc-kind').onchange = loadCats;
+  loadCats();
+
+  function renderCheck(job) {
+    const s = JSON.parse(job.summary || '{}');
+    const c = s.counts || {};
+    const tot = s.total || 0, done = s.processed || 0;
+    const pct = tot ? Math.round(done / tot * 100) : 0;
+    $('#lc-progress').classList.add('show');
+    $('#lc-fill').style.width = pct + '%';
+    $('#lc-meta').innerHTML = `<span><b>${done}</b> / ${tot} testados (${pct}%)</span><span><b>${c.ok || 0}</b> OK</span><span><b>${c.principal_morto_backup_ok || 0}</b> principal morto, backup OK</span><span><b>${c.morto || 0}</b> mortos</span><span><b>${c.erro || 0}</b> erro</span><span><b>${c.lento || 0}</b> lentos</span>`;
+    if (job.started_at) {
+      const el = (Date.now() - Date.parse(job.started_at)) / 1000;
+      $('#lc-time').textContent = job.status === 'running'
+        ? `⏱ ${fmtDur2(el)} decorridos` + (done > 0 && tot > done ? ` · ~${fmtDur2((tot - done) / (done / el))} para terminar` : '')
+        : `⏱ Tempo total: ${fmtDur2(el)}`;
+    }
+    const lg = $('#lc-log');
+    if (s.log && s.log.length) {
+      lg.classList.remove('hidden');
+      lg.innerHTML = s.log.slice(-30).reverse().map(e => `<div class="log-line"><span class="log-tag">${esc(e.action)}</span><span class="log-msg">${esc(e.name)} — ${esc(e.detail || '')}</span></div>`).join('');
+    }
+    if (job.status !== 'running') {
+      $('#lc-abort').classList.add('hidden');
+      $('#lc-start').disabled = false;
+      $('#lc-totals').innerHTML = `<div class="totals">
+        <div class="total"><div class="num">${done}</div><div class="lbl">testados</div></div>
+        <div class="total"><div class="num green">${c.ok || 0}</div><div class="lbl">OK</div></div>
+        <div class="total"><div class="num amber">${c.principal_morto_backup_ok || 0}</div><div class="lbl">principal morto, backup OK</div></div>
+        <div class="total"><div class="num">${c.morto || 0}</div><div class="lbl">mortos</div></div>
+        <div class="total"><div class="num">${(c.erro || 0) + (c.lento || 0) + (c.sem_link || 0)}</div><div class="lbl">erro/lento/sem link</div></div></div>`;
+      const probs = s.problems || [];
+      const byCat = {};
+      probs.forEach(p => { (byCat[p.category] = byCat[p.category] || []).push(p); });
+      $('#lc-report').innerHTML = (job.status === 'aborted' ? '<div class="msg show warn">Verificação abortada — resultado parcial abaixo.</div>' : '') +
+        (probs.length ? Object.keys(byCat).sort().map(cat => `<h4 style="margin:12px 0 6px">${esc(cat)}</h4>` +
+          byCat[cat].map(p => `<div class="epg-row"><div><div class="title">${esc(p.name)}</div>
+            <div class="meta">${esc(SIT_LABEL[p.situation] || p.situation)} — ${p.links.map(l => esc(l.masked) + ' (' + esc(SIT_LABEL[l.status] || l.status) + ')').join('; ') || 'sem link'}</div></div></div>`).join('')).join('')
+          : '<div class="msg show ok">Nenhum problema encontrado — todos os links testados responderam.</div>') +
+        `<div class="actions" style="margin-top:12px"><button class="btn secondary" id="lc-copy">Copiar relatório</button><span class="sub" id="lc-copy-out"></span></div>`;
+      const cp = $('#lc-copy');
+      if (cp) cp.onclick = async () => {
+        try { await navigator.clipboard.writeText(s.report_text || ''); $('#lc-copy-out').textContent = 'Relatório copiado.'; }
+        catch (e) { $('#lc-copy-out').textContent = 'Não foi possível copiar automaticamente.'; }
+      };
+    }
+  }
+  function pollCheck(jobId) {
+    if (window._lcTimer) { clearInterval(window._lcTimer); window._lcTimer = null; }
+    $('#lc-abort').classList.remove('hidden');
+    $('#lc-abort').onclick = async () => {
+      if (!confirm('Abortar a verificação de links?')) return;
+      try { await api('/api/jobs/' + jobId + '/abort', { method: 'POST', body: '{}' }); $('#lc-out').innerHTML = '<p class="sub">Abortando…</p>'; }
+      catch (e) { $('#lc-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+    };
+    let fails = 0;
+    const timer = setInterval(async () => {
+      try {
+        const job = await api('/api/jobs/' + jobId);
+        fails = 0;
+        renderCheck(job);
+        if (job.status !== 'running') { clearInterval(timer); window._lcTimer = null; }
+      } catch (e) {
+        if (++fails >= 5) { clearInterval(timer); window._lcTimer = null; $('#lc-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; $('#lc-start').disabled = false; }
+      }
+    }, 2000);
+    window._lcTimer = timer;
+  }
+  $('#lc-start').onclick = async () => {
+    $('#lc-start').disabled = true;
+    $('#lc-out').innerHTML = '<p class="sub">Iniciando verificação…</p>';
+    $('#lc-report').innerHTML = ''; $('#lc-totals').innerHTML = '';
+    try {
+      const r = await api('/api/tools/linkcheck/start', { method: 'POST', body: JSON.stringify({ kind: $('#lc-kind').value, category: $('#lc-cat').value }) });
+      $('#lc-out').innerHTML = `<p class="sub">Verificando ${esc(KIND_LABEL[$('#lc-kind').value])} em segundo plano — pode sair da tela e voltar.</p>`;
+      pollCheck(r.job_id);
+    } catch (e) { $('#lc-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; $('#lc-start').disabled = false; }
+  };
+  // Retoma verificação em andamento (ou mostra a última) ao abrir a tela.
+  try {
+    const r = await api('/api/jobs');
+    const job = (r.jobs || []).find(j => (j.kind || '').startsWith('linkcheck-'));
+    if (job) {
+      renderCheck(job);
+      if (job.status === 'running') { $('#lc-start').disabled = true; $('#lc-out').innerHTML = '<p class="sub">Verificação em andamento — retomando o progresso…</p>'; pollCheck(job.id); }
+    }
+  } catch (e) { /* sem job anterior */ }
+
+  /* ---- apagar por domínio ---- */
+  let dmPreview = null;
+  const dmMode = () => document.querySelector('input[name="dm-mode"]:checked').value;
+  $('#dm-preview').onclick = async () => {
+    dmPreview = null;
+    $('#dm-delete').classList.add('hidden'); $('#dm-copy').classList.add('hidden');
+    $('#dm-out').innerHTML = '<p class="sub">Verificando…</p>';
+    try {
+      const r = await api('/api/tools/linkcheck/domain/preview', { method: 'POST', body: JSON.stringify({ kind: $('#dm-kind').value, prefix: $('#dm-prefix').value.trim() }) });
+      dmPreview = r;
+      if (!r.items) { $('#dm-out').innerHTML = `<div class="msg show">Nenhum item de ${esc(KIND_LABEL[r.kind])} tem link começando com <b>${esc(r.prefix)}</b>. Nada seria apagado.</div>`; return; }
+      $('#dm-out').innerHTML = `<div class="msg show warn"><b>${r.items}</b> itens têm <b>${r.links}</b> links começando com <b>${esc(r.prefix)}</b>. ` +
+        `Apagando só os links: <b>${r.items_without_link_left}</b> itens ficariam sem link e seriam apagados, <b>${r.items_with_backup_left}</b> continuariam com outro link. ` +
+        `Apagando o item inteiro: os <b>${r.items}</b> itens somem.</div>` +
+        r.examples.map(e => `<div class="epg-row"><div><div class="title">${esc(e.name)}</div><div class="meta">${esc(e.category)} · ${esc(e.masked)} · ${e.matched_links} link(s) do domínio, ${e.kept_links} outro(s)</div></div></div>`).join('') +
+        (r.items > r.examples.length ? `<p class="sub">… e mais ${r.items - r.examples.length} itens (copie a lista para ver todos).</p>` : '');
+      $('#dm-delete').classList.remove('hidden'); $('#dm-copy').classList.remove('hidden');
+    } catch (e) { $('#dm-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  $('#dm-copy').onclick = async () => {
+    if (!dmPreview) return;
+    const text = `Itens com link de ${dmPreview.prefix} (${KIND_LABEL[dmPreview.kind]}):\n` + (dmPreview.names || []).join('\n');
+    try { await navigator.clipboard.writeText(text); $('#dm-out').insertAdjacentHTML('beforeend', '<p class="sub">Lista copiada.</p>'); }
+    catch (e) { $('#dm-out').insertAdjacentHTML('beforeend', '<p class="sub">Não foi possível copiar automaticamente.</p>'); }
+  };
+  $('#dm-delete').onclick = async () => {
+    if (!dmPreview) return;
+    const mode = dmMode();
+    const what = mode === 'items'
+      ? `apagar o ITEM INTEIRO de ${dmPreview.items} itens de ${KIND_LABEL[dmPreview.kind]} com link de ${dmPreview.prefix}, mesmo os que têm outro link`
+      : `apagar ${dmPreview.links} links de ${dmPreview.prefix}: ${dmPreview.items_without_link_left} itens sem link restante serão apagados e ${dmPreview.items_with_backup_left} continuam com outro link`;
+    if (!confirm(`Tem certeza? Isso vai ${what}. Não pode ser desfeito.`)) return;
+    if (!confirm('Confirma de novo: apagar agora?')) return;
+    $('#dm-delete').disabled = true;
+    $('#dm-out').innerHTML = '<p class="sub">Apagando…</p>';
+    try {
+      const r = await api('/api/tools/linkcheck/domain/delete', { method: 'POST', body: JSON.stringify({ kind: $('#dm-kind').value, prefix: $('#dm-prefix').value.trim(), mode }) });
+      dmPreview = null;
+      $('#dm-delete').classList.add('hidden');
+      $('#dm-out').innerHTML = `<div class="msg show ok">Pronto: <b>${r.links_removed}</b> links removidos, <b>${r.items_deleted}</b> itens apagados, <b>${r.items_kept}</b> itens mantidos com outro link.</div>` +
+        `<div class="actions" style="margin-top:10px"><button class="btn secondary" id="dm-copy-report">Copiar relatório</button><span class="sub" id="dm-copy-report-out"></span></div>`;
+      $('#dm-copy-report').onclick = async () => {
+        try { await navigator.clipboard.writeText(r.report_text || ''); $('#dm-copy-report-out').textContent = 'Relatório copiado.'; }
+        catch (e) { $('#dm-copy-report-out').textContent = 'Não foi possível copiar automaticamente.'; }
+      };
+    } catch (e) { $('#dm-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+    $('#dm-delete').disabled = false;
+  };
+}
+
+/* ---------------- Limpeza de linhas ---------------- */
+async function vLinhas() {
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Ferramenta</span>
+    <h1>Limpeza</h1>
+    <p>Linha e revenda antigas acumuladas pesam o banco e o backup. Aqui você vê quantas linhas estão <strong>ativas, desativadas, vencidas e em teste</strong> e quantas revendas estão <strong>ativas, desativadas e bloqueadas</strong>, escolhe o critério, confere a prévia e só então apaga. <strong>Linha ativa e válida, revenda ativa e administrador nunca são apagados</strong> por esta ferramenta.</p></div>
+  <div class="tool-grid">
+  <div class="tool-box"><h3>Como estão as linhas</h3>
+    <p class="sub">Leitura das linhas cadastradas no XUI conectado. Nada é alterado nesta etapa.</p>
+    <div class="actions"><button class="btn secondary" id="ln-stats">Atualizar números</button></div>
+    <div id="ln-stats-out" style="margin-top:10px"><p class="sub">Lendo as linhas…</p></div>
+  </div>
+  <div class="tool-box"><h3>Limpar linhas antigas</h3>
+    <p class="sub">Escolha o critério e verifique a prévia — nada é apagado nela. Apagar é definitivo, sem volta.</p>
+    <div class="field"><label>Critério</label>
+      <label class="select-all"><input type="radio" name="ln-criterion" value="expired_days" checked> Vencidas há mais de <input id="ln-days" type="number" min="1" max="36500" value="365" style="width:80px"> dias</label>
+      <label class="select-all"><input type="radio" name="ln-criterion" value="trials_dead"> Testes vencidos/desativados</label>
+      <label class="select-all"><input type="radio" name="ln-criterion" value="disabled"> Desativadas</label></div>
+    <div class="actions"><button class="btn secondary" id="ln-preview">Verificar prévia</button>
+    <button class="btn secondary hidden" id="ln-copy">Copiar lista</button>
+    <button class="btn danger hidden" id="ln-delete">Apagar linhas</button>
+    <button class="btn secondary hidden" id="ln-abort">Abortar</button></div>
+    <div id="ln-out" style="margin-top:10px"></div>
+    <div class="progress-wrap" id="ln-progress" style="margin-top:12px"><div class="progress-track"><div class="progress-fill" id="ln-fill" style="width:0%"></div></div>
+    <div class="progress-meta" id="ln-meta"></div></div>
+    <div id="ln-report" style="margin-top:12px"></div>
+  </div>
+  <div class="tool-box"><h3>Como estão as revendas</h3>
+    <p class="sub">Leitura das revendas cadastradas no XUI conectado. Nada é alterado nesta etapa.</p>
+    <div class="actions"><button class="btn secondary" id="rs-stats">Atualizar números</button></div>
+    <div id="rs-stats-out" style="margin-top:10px"><p class="sub">Lendo as revendas…</p></div>
+  </div>
+  <div class="tool-box"><h3>Limpar revendas paradas</h3>
+    <p class="sub">Escolha o critério e verifique a prévia — nada é apagado nela. Apagar é definitivo, sem volta. As linhas de cliente da revenda são <strong>desvinculadas e mantidas</strong> funcionando, e as sub-revendas também ficam.</p>
+    <div class="field"><label>Critério</label>
+      <label class="select-all"><input type="radio" name="rs-criterion" value="inactive_all" checked> Desativadas e bloqueadas (tudo que não está ativo)</label>
+      <label class="select-all"><input type="radio" name="rs-criterion" value="disabled"> Só desativadas</label>
+      <label class="select-all"><input type="radio" name="rs-criterion" value="blocked"> Só bloqueadas</label></div>
+    <div class="actions"><button class="btn secondary" id="rs-preview">Verificar prévia</button>
+    <button class="btn secondary hidden" id="rs-copy">Copiar lista</button>
+    <button class="btn danger hidden" id="rs-delete">Apagar revendas</button>
+    <button class="btn secondary hidden" id="rs-abort">Abortar</button></div>
+    <div id="rs-out" style="margin-top:10px"></div>
+    <div class="progress-wrap" id="rs-progress" style="margin-top:12px"><div class="progress-track"><div class="progress-fill" id="rs-fill" style="width:0%"></div></div>
+    <div class="progress-meta" id="rs-meta"></div></div>
+    <div id="rs-report" style="margin-top:12px"></div>
+  </div>
+  </div>`;
+  const CRIT_LABEL = { expired_days: 'vencidas', trials_dead: 'testes vencidos/desativados', disabled: 'desativadas' };
+  const criterion = () => document.querySelector('input[name="ln-criterion"]:checked').value;
+  const days = () => Math.max(1, parseInt($('#ln-days').value, 10) || 365);
+  let preview = null;
+
+  async function loadStats() {
+    $('#ln-stats-out').innerHTML = '<p class="sub">Lendo as linhas…</p>';
+    try {
+      const r = await api('/api/tools/lines/stats', { method: 'POST', body: '{}' });
+      const c = r.counts || {};
+      $('#ln-stats-out').innerHTML = `<div class="totals">
+        <div class="total"><div class="num">${r.total}</div><div class="lbl">total de linhas</div></div>
+        <div class="total"><div class="num green">${c.ativas || 0}</div><div class="lbl">ativas</div></div>
+        <div class="total"><div class="num">${c.desativadas || 0}</div><div class="lbl">desativadas</div></div>
+        <div class="total"><div class="num amber">${c.vencidas || 0}</div><div class="lbl">vencidas</div></div>
+        <div class="total"><div class="num blue">${c.testes_ativos || 0}</div><div class="lbl">testes ativos</div></div>
+        <div class="total"><div class="num">${c.testes_desativados || 0}</div><div class="lbl">testes desativados/vencidos</div></div></div>`;
+    } catch (e) { $('#ln-stats-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  }
+  $('#ln-stats').onclick = loadStats;
+  loadStats();
+
+  document.querySelectorAll('input[name="ln-criterion"]').forEach(r => r.addEventListener('change', () => {
+    preview = null;
+    $('#ln-delete').classList.add('hidden'); $('#ln-copy').classList.add('hidden');
+    $('#ln-out').innerHTML = '';
+  }));
+
+  $('#ln-preview').onclick = async () => {
+    preview = null;
+    $('#ln-delete').classList.add('hidden'); $('#ln-copy').classList.add('hidden');
+    $('#ln-out').innerHTML = '<p class="sub">Verificando…</p>';
+    try {
+      const r = await api('/api/tools/lines/preview', { method: 'POST', body: JSON.stringify({ criterion: criterion(), days: days() }) });
+      preview = r;
+      if (!r.count) { $('#ln-out').innerHTML = `<div class="msg show">Nenhuma linha entra nesse critério. Nada seria apagado.</div>`; return; }
+      const critTxt = r.criterion === 'expired_days' ? `vencidas há mais de ${r.days} dias` : CRIT_LABEL[r.criterion];
+      $('#ln-out').innerHTML = `<div class="msg show warn"><b>${r.count}</b> linhas ${esc(critTxt)} seriam apagadas, de um total de <b>${r.total}</b>. Linhas ativas/válidas não entram.</div>` +
+        r.examples.map(e => `<div class="epg-row"><div><div class="title">${esc(e.username)}</div><div class="meta">${esc(e.category)} · vencimento: ${esc(e.exp_date)}</div></div></div>`).join('') +
+        (r.count > r.examples.length ? `<p class="sub">… e mais ${r.count - r.examples.length} linhas (copie a lista para ver todas).</p>` : '');
+      $('#ln-delete').classList.remove('hidden'); $('#ln-copy').classList.remove('hidden');
+    } catch (e) { $('#ln-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  $('#ln-copy').onclick = async () => {
+    if (!preview) return;
+    try { await navigator.clipboard.writeText((preview.usernames || []).join('\n')); $('#ln-out').insertAdjacentHTML('beforeend', '<p class="sub">Lista copiada.</p>'); }
+    catch (e) { $('#ln-out').insertAdjacentHTML('beforeend', '<p class="sub">Não foi possível copiar automaticamente.</p>'); }
+  };
+
+  function renderJob(job) {
+    const s = JSON.parse(job.summary || '{}');
+    const tot = s.total || 0, done = s.processed || 0;
+    const pct = tot ? Math.round(done / tot * 100) : (job.status === 'running' ? 0 : 100);
+    $('#ln-progress').classList.add('show');
+    $('#ln-fill').style.width = pct + '%';
+    $('#ln-meta').innerHTML = `<span><b>${done}</b> / ${tot} linhas (${pct}%)</span><span><b>${s.deleted || 0}</b> apagadas</span>`;
+    if (job.status !== 'running') {
+      $('#ln-abort').classList.add('hidden');
+      $('#ln-delete').disabled = false;
+      $('#ln-report').innerHTML = (job.status === 'aborted' ? '<div class="msg show warn">Limpeza abortada — o que já foi apagado não volta.</div>' : '') +
+        `<div class="msg show ${job.status === 'error' ? 'err' : 'ok'}">Pronto: <b>${s.deleted || 0}</b> linhas apagadas, <b>${s.links_removed || 0}</b> registros de vínculo limpos.</div>` +
+        `<div class="actions" style="margin-top:10px"><button class="btn secondary" id="ln-copy-report">Copiar relatório</button><span class="sub" id="ln-copy-report-out"></span></div>`;
+      const cp = $('#ln-copy-report');
+      if (cp) cp.onclick = async () => {
+        try { await navigator.clipboard.writeText(s.report_text || ''); $('#ln-copy-report-out').textContent = 'Relatório copiado.'; }
+        catch (e) { $('#ln-copy-report-out').textContent = 'Não foi possível copiar automaticamente.'; }
+      };
+      loadStats();
+    }
+  }
+  function pollJob(jobId) {
+    if (window._lnTimer) { clearInterval(window._lnTimer); window._lnTimer = null; }
+    $('#ln-abort').classList.remove('hidden');
+    $('#ln-abort').onclick = async () => {
+      if (!confirm('Abortar a limpeza? As linhas já apagadas não voltam.')) return;
+      try { await api('/api/jobs/' + jobId + '/abort', { method: 'POST', body: '{}' }); $('#ln-out').innerHTML = '<p class="sub">Abortando…</p>'; }
+      catch (e) { $('#ln-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+    };
+    let fails = 0;
+    const timer = setInterval(async () => {
+      try {
+        const job = await api('/api/jobs/' + jobId);
+        fails = 0;
+        renderJob(job);
+        if (job.status !== 'running') { clearInterval(timer); window._lnTimer = null; }
+      } catch (e) {
+        if (++fails >= 5) { clearInterval(timer); window._lnTimer = null; $('#ln-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+      }
+    }, 2000);
+    window._lnTimer = timer;
+  }
+
+  $('#ln-delete').onclick = async () => {
+    if (!preview || !preview.count) return;
+    const critTxt = preview.criterion === 'expired_days' ? `vencidas há mais de ${preview.days} dias` : CRIT_LABEL[preview.criterion];
+    if (!confirm(`Tem certeza? Isso vai APAGAR ${preview.count} linhas (${critTxt}) do XUI, junto com o histórico delas. Não pode ser desfeito.`)) return;
+    if (!confirm(`Confirma de novo: apagar ${preview.count} linhas agora?`)) return;
+    $('#ln-delete').disabled = true;
+    $('#ln-out').innerHTML = '<p class="sub">Apagando em lotes…</p>';
+    try {
+      const r = await api('/api/tools/lines/delete', { method: 'POST', body: JSON.stringify({ criterion: preview.criterion, days: preview.days }) });
+      preview = null;
+      $('#ln-delete').classList.add('hidden'); $('#ln-copy').classList.add('hidden');
+      pollJob(r.job_id);
+    } catch (e) { $('#ln-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; $('#ln-delete').disabled = false; }
+  };
+
+  /* ---- Limpeza de revendas ---- */
+  const RS_LABEL = { inactive_all: 'desativadas e bloqueadas', disabled: 'desativadas', blocked: 'bloqueadas' };
+  const rsCriterion = () => document.querySelector('input[name="rs-criterion"]:checked').value;
+  let rsPreview = null;
+
+  async function loadRsStats() {
+    $('#rs-stats-out').innerHTML = '<p class="sub">Lendo as revendas…</p>';
+    try {
+      const r = await api('/api/tools/resellers/stats', { method: 'POST', body: '{}' });
+      const c = r.counts || {};
+      $('#rs-stats-out').innerHTML = `<div class="totals">
+        <div class="total"><div class="num">${r.total}</div><div class="lbl">total de revendas</div></div>
+        <div class="total"><div class="num green">${c.ativas || 0}</div><div class="lbl">ativas</div></div>
+        <div class="total"><div class="num amber">${c.desativadas || 0}</div><div class="lbl">desativadas</div></div>
+        <div class="total"><div class="num">${c.bloqueadas || 0}</div><div class="lbl">bloqueadas</div></div></div>` +
+        (r.admins ? `<p class="sub">${r.admins} conta(s) de administrador fora da limpeza, protegidas.</p>` : '');
+    } catch (e) { $('#rs-stats-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  }
+  $('#rs-stats').onclick = loadRsStats;
+  loadRsStats();
+
+  document.querySelectorAll('input[name="rs-criterion"]').forEach(r => r.addEventListener('change', () => {
+    rsPreview = null;
+    $('#rs-delete').classList.add('hidden'); $('#rs-copy').classList.add('hidden');
+    $('#rs-out').innerHTML = '';
+  }));
+
+  $('#rs-preview').onclick = async () => {
+    rsPreview = null;
+    $('#rs-delete').classList.add('hidden'); $('#rs-copy').classList.add('hidden');
+    $('#rs-out').innerHTML = '<p class="sub">Verificando…</p>';
+    try {
+      const r = await api('/api/tools/resellers/preview', { method: 'POST', body: JSON.stringify({ criterion: rsCriterion() }) });
+      rsPreview = r;
+      if (!r.count) { $('#rs-out').innerHTML = `<div class="msg show">Nenhuma revenda entra nesse critério. Nada seria apagado.</div>`; return; }
+      $('#rs-out').innerHTML = `<div class="msg show warn"><b>${r.count}</b> revendas ${esc(RS_LABEL[r.criterion])} seriam apagadas, de um total de <b>${r.total}</b>. Revendas ativas e administradores não entram.<br>` +
+        `<b>${r.lines_unlinked}</b> linhas de cliente seriam desvinculadas e <b>mantidas</b> funcionando; <b>${r.subresellers_unlinked}</b> sub-revendas desvinculadas e mantidas.` +
+        (r.with_credits ? `<br>Atenção: <b>${r.with_credits}</b> dessas revendas ainda têm crédito (total ${r.credits_total}), que se perde ao apagar.` : '') + `</div>` +
+        r.examples.map(e => `<div class="epg-row"><div><div class="title">${esc(e.username)}</div><div class="meta">${esc(e.category)} · ${e.lines} linhas · ${e.subresellers} sub-revendas · crédito ${e.credits} · último acesso: ${esc(e.last_login)}</div></div></div>`).join('') +
+        (r.count > r.examples.length ? `<p class="sub">… e mais ${r.count - r.examples.length} revendas (copie a lista para ver todas).</p>` : '');
+      $('#rs-delete').classList.remove('hidden'); $('#rs-copy').classList.remove('hidden');
+    } catch (e) { $('#rs-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  $('#rs-copy').onclick = async () => {
+    if (!rsPreview) return;
+    try { await navigator.clipboard.writeText((rsPreview.usernames || []).join('\n')); $('#rs-out').insertAdjacentHTML('beforeend', '<p class="sub">Lista copiada.</p>'); }
+    catch (e) { $('#rs-out').insertAdjacentHTML('beforeend', '<p class="sub">Não foi possível copiar automaticamente.</p>'); }
+  };
+
+  function renderRsJob(job) {
+    const s = JSON.parse(job.summary || '{}');
+    const tot = s.total || 0, done = s.processed || 0;
+    const pct = tot ? Math.round(done / tot * 100) : (job.status === 'running' ? 0 : 100);
+    $('#rs-progress').classList.add('show');
+    $('#rs-fill').style.width = pct + '%';
+    $('#rs-meta').innerHTML = `<span><b>${done}</b> / ${tot} revendas (${pct}%)</span><span><b>${s.deleted || 0}</b> apagadas</span>`;
+    if (job.status !== 'running') {
+      $('#rs-abort').classList.add('hidden');
+      $('#rs-delete').disabled = false;
+      $('#rs-report').innerHTML = (job.status === 'aborted' ? '<div class="msg show warn">Limpeza abortada — o que já foi apagado não volta.</div>' : '') +
+        `<div class="msg show ${job.status === 'error' ? 'err' : 'ok'}">Pronto: <b>${s.deleted || 0}</b> revendas apagadas, <b>${s.lines_unlinked || 0}</b> linhas desvinculadas e mantidas, <b>${s.subresellers_unlinked || 0}</b> sub-revendas desvinculadas.</div>` +
+        `<div class="actions" style="margin-top:10px"><button class="btn secondary" id="rs-copy-report">Copiar relatório</button><span class="sub" id="rs-copy-report-out"></span></div>`;
+      const cp = $('#rs-copy-report');
+      if (cp) cp.onclick = async () => {
+        try { await navigator.clipboard.writeText(s.report_text || ''); $('#rs-copy-report-out').textContent = 'Relatório copiado.'; }
+        catch (e) { $('#rs-copy-report-out').textContent = 'Não foi possível copiar automaticamente.'; }
+      };
+      loadRsStats();
+    }
+  }
+  function pollRsJob(jobId) {
+    if (window._rsTimer) { clearInterval(window._rsTimer); window._rsTimer = null; }
+    $('#rs-abort').classList.remove('hidden');
+    $('#rs-abort').onclick = async () => {
+      if (!confirm('Abortar a limpeza? As revendas já apagadas não voltam.')) return;
+      try { await api('/api/jobs/' + jobId + '/abort', { method: 'POST', body: '{}' }); $('#rs-out').innerHTML = '<p class="sub">Abortando…</p>'; }
+      catch (e) { $('#rs-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+    };
+    let fails = 0;
+    const timer = setInterval(async () => {
+      try {
+        const job = await api('/api/jobs/' + jobId);
+        fails = 0;
+        renderRsJob(job);
+        if (job.status !== 'running') { clearInterval(timer); window._rsTimer = null; }
+      } catch (e) {
+        if (++fails >= 5) { clearInterval(timer); window._rsTimer = null; $('#rs-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+      }
+    }, 2000);
+    window._rsTimer = timer;
+  }
+
+  $('#rs-delete').onclick = async () => {
+    if (!rsPreview || !rsPreview.count) return;
+    if (!confirm(`Tem certeza? Isso vai APAGAR ${rsPreview.count} revendas (${RS_LABEL[rsPreview.criterion]}) do XUI. As ${rsPreview.lines_unlinked} linhas de cliente delas ficam desvinculadas e funcionando. Não pode ser desfeito.`)) return;
+    if (!confirm(`Confirma de novo: apagar ${rsPreview.count} revendas agora?`)) return;
+    $('#rs-delete').disabled = true;
+    $('#rs-out').innerHTML = '<p class="sub">Apagando em lotes…</p>';
+    try {
+      const r = await api('/api/tools/resellers/delete', { method: 'POST', body: JSON.stringify({ criterion: rsPreview.criterion }) });
+      rsPreview = null;
+      $('#rs-delete').classList.add('hidden'); $('#rs-copy').classList.add('hidden');
+      pollRsJob(r.job_id);
+    } catch (e) { $('#rs-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; $('#rs-delete').disabled = false; }
+  };
+
+  // Retoma limpeza em andamento ao abrir a tela.
+  try {
+    const r = await api('/api/jobs');
+    const job = (r.jobs || []).find(j => j.kind === 'lines-cleanup');
+    if (job && job.status === 'running') {
+      renderJob(job);
+      $('#ln-out').innerHTML = '<p class="sub">Limpeza em andamento — retomando o progresso…</p>';
+      pollJob(job.id);
+    }
+    const rsJob = (r.jobs || []).find(j => j.kind === 'resellers-cleanup');
+    if (rsJob && rsJob.status === 'running') {
+      renderRsJob(rsJob);
+      $('#rs-out').innerHTML = '<p class="sub">Limpeza em andamento — retomando o progresso…</p>';
+      pollRsJob(rsJob.id);
+    }
+  } catch (e) { /* sem job anterior */ }
 }
 
 /* ---------------- Usuário/senha das fontes ---------------- */
@@ -1156,15 +1897,18 @@ async function vOrganizar() {
 }
 
 /* ---------------- Jogos do dia ---------------- */
-/* Lê os canais de esporte do XUI e a programação de hoje do EPG que já
-   está no SQL; cria a categoria ⚽ JOGOS DO DIA com cópias dos canais
+/* Busca os jogos de hoje na API de jogos (com o canal brasileiro de
+   transmissão) e casa cada um com o canal correspondente do XUI;
+   cria a categoria ⚽ JOGOS DO DIA com cópias dos canais
    renomeadas para o nome do jogo (com horário), no buquê escolhido.
    Os canais originais nunca são alterados; rodar de novo apaga só as
-   cópias anteriores. Capa personalizada opcional, salva no painel. */
+   cópias anteriores. Capa customizada opcional, salva no painel;
+   sem link, as cópias usam a capa padrão do sistema. */
 async function vJogos() {
   const SPORTS = [['futebol', 'Futebol'], ['ufc', 'UFC'], ['corrida', 'Corrida'],
     ['volei', 'Vôlei'], ['basquete', 'Basquete'], ['tenis', 'Tênis'], ['outros', 'Outros']];
-  let bouquets = [], servers = [], cfg = { bouquet: '', cover_url: '', sports: ['futebol'], servers: [], auto_enabled: false, auto_time: '06:00', last_auto: null }, preview = null;
+  const DEFAULT_COVER = '/static/capa-jogos-do-dia.png?v=20261212-capa-branca';
+  let bouquets = [], servers = [], leagueOptions = [], cfg = { bouquet: '', cover_url: '', sports: ['futebol'], servers: [], leagues: null, auto_enabled: false, auto_time: '06:00', last_auto: null }, preview = null;
   try {
     const [b, c, s] = await Promise.all([
       api('/api/bouquets').catch(() => ({ bouquets: [] })),
@@ -1173,6 +1917,7 @@ async function vJogos() {
     ]);
     bouquets = b.bouquets || [];
     cfg = c.config || cfg;
+    leagueOptions = c.league_options || [];
     servers = s.servers || [];
   } catch (e) { /* a tela abre mesmo assim; o erro aparece ao buscar */ }
   // Sem escolha salva (ou escolha que não existe mais), o principal
@@ -1189,26 +1934,31 @@ async function vJogos() {
   main.innerHTML = `
   <div class="view-head"><span class="badge">Ferramenta</span>
     <h1>Jogos do dia</h1>
-    <p>Reconhece os canais de esporte (Premiere, Globo, SporTV, ESPN, pay-per-views e outros), busca os jogos de hoje no EPG que já está no XUI e cria a categoria <strong>⚽ JOGOS DO DIA</strong> com os canais renomeados para o nome do jogo, para o cliente clicar direto no jogo na hora.</p></div>
-  ${stepsHtml(['Escolha o buquê onde a categoria de jogos vai entrar, os esportes que entram, em quais servidores os jogos vão rodar e, se quiser, cole o link da capa personalizada.', 'Clique em Buscar jogos do dia e confira a prévia (horário, jogo, canal e esporte).', 'Clique em Criar categoria com os jogos. Os canais originais não são alterados.'])}
+    <p>Busca os jogos de hoje na <strong>API de jogos</strong> — jogo, horário, campeonato e canal brasileiro onde passa (Premiere, Globo, SporTV, ESPN e outros) — casa cada jogo com o canal correspondente do seu XUI e cria a categoria <strong>⚽ JOGOS DO DIA</strong> com os canais renomeados para o nome do jogo, para o cliente clicar direto no jogo na hora. Reprise/VT não entra: só jogo de verdade do dia.</p></div>
+  ${stepsHtml(['Escolha o buquê onde a categoria de jogos vai entrar, os esportes que entram, em quais servidores os jogos vão rodar e, se quiser, cole o link de uma capa customizada (sem link, vale a capa padrão do sistema).', 'Clique em Buscar jogos do dia e confira a prévia (horário, jogo, canal e esporte).', 'Clique em Criar categoria com os jogos. Os canais originais não são alterados.'])}
   <div class="panel"><h3>Buquê, esportes, servidores e capa</h3>
     <div class="field"><label>Esportes que entram</label>
-      <div style="display:flex;flex-wrap:wrap;gap:14px;padding:6px 0">
-      ${SPORTS.map(([v, label]) => `<label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" class="jg-sport" value="${v}" style="width:20px;height:20px;flex:0 0 auto;accent-color:var(--accent);cursor:pointer;margin:0" ${(cfg.sports || ['futebol']).includes(v) ? 'checked' : ''}> ${label}</label>`).join('')}
+      <div class="check-grid">
+      ${SPORTS.map(([v, label]) => `<label class="check-item"><input type="checkbox" class="jg-sport" value="${v}" ${(cfg.sports || ['futebol']).includes(v) ? 'checked' : ''}> ${label}</label>`).join('')}
       </div></div>
+    <div class="field"><label>Ligas/campeonatos que entram (futebol)</label>
+      <div class="check-grid">
+      ${leagueOptions.map(o => `<label class="check-item"><input type="checkbox" class="jg-league" value="${o.key}" ${!cfg.leagues || cfg.leagues.includes(o.key) ? 'checked' : ''}> ${esc(o.label)}</label>`).join('')}
+      </div>
+      <p class="sub">Desmarque o que não interessa (ex.: jogo do outro lado do mundo) e aqueles jogos não viram canal. Jogo sem campeonato reconhecido cai em Outros. Vale só para o futebol; os outros esportes seguem a escolha acima. A API cobre futebol, UFC, basquete (NBA) e corrida (Fórmula 1); vôlei, tênis e outros não têm cobertura na API e não trazem jogos.</p></div>
     <div class="field"><label>Servidores onde os jogos vão rodar</label>
-      <div style="display:flex;flex-wrap:wrap;gap:14px;padding:6px 0">
-      ${servers.length ? servers.map(s => `<label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" class="jg-server" value="${s.id}" style="width:20px;height:20px;flex:0 0 auto;accent-color:var(--accent);cursor:pointer;margin:0" ${selectedServerIds.includes(s.id) ? 'checked' : ''}> ${esc(s.name)}${s.is_main ? ' (principal)' : ' (balanceamento)'}${s.enabled ? '' : ' — desabilitado'}</label>`).join('')
+      <div class="check-grid">
+      ${servers.length ? servers.map(s => `<label class="check-item"><input type="checkbox" class="jg-server" value="${s.id}" ${selectedServerIds.includes(s.id) ? 'checked' : ''}> ${esc(s.name)}${s.is_main ? ' (principal)' : ' (balanceamento)'}${s.enabled ? '' : ' — desabilitado'}</label>`).join('')
         : '<span class="sub">Nenhum servidor lido do XUI — conecte o painel ao XUI One. Sem escolha, os jogos rodam no servidor principal.</span>'}
       </div></div>
     <div class="form-grid">
       <div class="field"><label>Buquê</label>
         <select id="jg-bouquet">${bouquets.map(b => `<option value="${esc(b)}" ${b === cfg.bouquet ? 'selected' : ''}>${esc(b)}</option>`).join('')}</select></div>
-      <div class="field wide"><label>Link da capa personalizada (opcional)</label>
-        <input id="jg-cover" type="url" placeholder="https://.../capa.png" value="${esc(cfg.cover_url || '')}"></div>
+      <div class="field wide"><label>Link da capa customizada (opcional)</label>
+        <input id="jg-cover" type="url" placeholder="Vazio = capa padrão do sistema" value="${esc(cfg.cover_url || '')}"></div>
     </div>
     <div class="cover-new-preview" id="jg-cover-preview" style="margin-top:12px"></div>
-    <p class="sub">Só os esportes marcados entram na busca e na categoria criada — o foco é futebol, já marcado. Os canais dos jogos são criados rodando nos servidores marcados (principal e/ou balanceamentos). Se o link da capa estiver preenchido, os canais dos jogos usam essa capa; vazio, mantém a capa do canal original. Buquê, esportes, servidores e capa ficam salvos para a próxima vez.</p>
+    <p class="sub">Só os esportes marcados entram na busca e na categoria criada — o foco é futebol, já marcado. Os canais dos jogos são criados rodando nos servidores marcados (principal e/ou balanceamentos). Se o link da capa estiver preenchido, os canais dos jogos usam a capa customizada; se tirar o link e deixar vazio, volta a capa padrão do sistema. Buquê, esportes, servidores e capa ficam salvos para a próxima vez.</p>
     <div class="actions">
       <button class="btn primary" id="jg-search">Buscar jogos do dia</button>
       <button class="btn primary" id="jg-apply" disabled>Criar categoria com os jogos</button>
@@ -1228,12 +1978,13 @@ async function vJogos() {
   const coverPreview = () => {
     const url = $('#jg-cover').value.trim();
     $('#jg-cover-preview').innerHTML = url
-      ? `<div class="cover-tile"><img src="${esc(url)}" onerror="this.remove()" alt=""></div><div><div class="file">Prévia da capa personalizada</div><div class="hint">Essa capa vai nos canais dos jogos criados.</div></div>`
-      : `<div class="cover-tile">⚽</div><div><div class="file">Sem capa personalizada</div><div class="hint">Os canais dos jogos mantêm a capa do canal original.</div></div>`;
+      ? `<div class="cover-tile"><img src="${esc(url)}" onerror="this.remove()" alt=""></div><div><div class="file">Prévia da capa customizada</div><div class="hint">Essa capa vai nos canais dos jogos criados.</div></div>`
+      : `<div class="cover-tile"><img src="${DEFAULT_COVER}" alt="Capa padrão dos Jogos do dia"></div><div><div class="file">Prévia da capa padrão do sistema</div><div class="hint">Sem link customizado, essa capa vai nos canais dos jogos criados.</div></div>`;
   };
   coverPreview();
   $('#jg-cover').addEventListener('input', coverPreview);
   const selectedSports = () => [...document.querySelectorAll('.jg-sport:checked')].map(x => x.value);
+  const selectedLeagues = () => [...document.querySelectorAll('.jg-league:checked')].map(x => x.value);
   const selectedServers = () => [...document.querySelectorAll('.jg-server:checked')].map(x => Number(x.value));
   const selectedServerNames = () => servers.filter(s => selectedServers().includes(s.id)).map(s => s.name).join(', ');
   const renderAutoStatus = () => {
@@ -1250,7 +2001,7 @@ async function vJogos() {
   };
   renderAutoStatus();
   const saveCfg = async () => {
-    const body = { bouquet: $('#jg-bouquet').value, cover_url: $('#jg-cover').value.trim(), sports: selectedSports(), servers: selectedServers(), auto_enabled: $('#jg-auto-enabled').checked, auto_time: $('#jg-auto-time').value || '06:00' };
+    const body = { bouquet: $('#jg-bouquet').value, cover_url: $('#jg-cover').value.trim(), sports: selectedSports(), leagues: selectedLeagues(), servers: selectedServers(), auto_enabled: $('#jg-auto-enabled').checked, auto_time: $('#jg-auto-time').value || '06:00' };
     const r = await api('/api/tools/jogos/config', { method: 'POST', body: JSON.stringify(body) });
     cfg = r.config || { ...cfg, ...body };
     renderAutoStatus();
@@ -1260,6 +2011,7 @@ async function vJogos() {
   $('#jg-bouquet').addEventListener('change', saveCfgQuiet);
   $('#jg-cover').addEventListener('change', saveCfgQuiet);
   document.querySelectorAll('.jg-sport').forEach(x => x.addEventListener('change', saveCfgQuiet));
+  document.querySelectorAll('.jg-league').forEach(x => x.addEventListener('change', saveCfgQuiet));
   document.querySelectorAll('.jg-server').forEach(x => x.addEventListener('change', saveCfgQuiet));
   $('#jg-auto-save').onclick = async () => {
     try {
@@ -1269,32 +2021,35 @@ async function vJogos() {
   };
   $('#jg-search').onclick = async () => {
     if (!selectedSports().length) { $('#jg-out').innerHTML = '<div class="msg show warn">Marque ao menos um esporte.</div>'; return; }
+    if (leagueOptions.length && !selectedLeagues().length) { $('#jg-out').innerHTML = '<div class="msg show warn">Marque ao menos uma liga/campeonato.</div>'; return; }
     if (servers.length && !selectedServers().length) { $('#jg-out').innerHTML = '<div class="msg show warn">Marque ao menos um servidor onde os jogos vão rodar.</div>'; return; }
-    $('#jg-out').innerHTML = '<p class="sub">Lendo os canais de esporte e a programação de hoje…</p>';
+    $('#jg-out').innerHTML = '<p class="sub">Buscando os jogos de hoje na API e casando com os canais do seu XUI…</p>';
     $('#jg-preview').innerHTML = '';
     $('#jg-apply').disabled = true;
     try {
       await saveCfg();
-      preview = await api('/api/tools/jogos/preview', { method: 'POST', body: JSON.stringify({ sports: selectedSports(), servers: selectedServers() }) });
+      preview = await api('/api/tools/jogos/preview', { method: 'POST', body: JSON.stringify({ sports: selectedSports(), leagues: selectedLeagues(), servers: selectedServers() }) });
       const games = preview.games || [];
       const previewServers = (preview.selected_servers || []).map(s => s.name).join(', ') || selectedServerNames();
+      const mappable = preview.mappable_games ?? games.filter(g => g.mappable).length;
       $('#jg-out').innerHTML = games.length
-        ? `<div class="msg show ok">${games.length} jogos encontrados hoje (${esc(preview.date)}), em ${preview.sports_channels} canais de esporte reconhecidos.${previewServers ? ` Os jogos serão criados rodando em: ${esc(previewServers)}.` : ''}${preview.existing_copies ? ` Já existem ${preview.existing_copies} cópias criadas — criar de novo apaga só elas e recria a lista.` : ''}</div>`
-        : `<div class="msg show warn">Nenhum jogo dos esportes marcados foi detectado hoje no EPG do XUI. Guias genéricos de Premiere/PPV sem título de jogo não geram itens.</div>`;
+        ? `<div class="msg show ok">${games.length} jogos de hoje na API (${esc(preview.date)}); ${mappable} com canal correspondente no seu XUI viram cópia na categoria${preview.unmapped_games ? ` e ${preview.unmapped_games} sem canal no XUI ficam só na lista (não viram cópia)` : ''}.${previewServers ? ` Os jogos serão criados rodando em: ${esc(previewServers)}.` : ''}${preview.existing_copies ? ` Já existem ${preview.existing_copies} cópias criadas — criar de novo apaga só elas e recria a lista.` : ''}${preview.api_stale ? ' A API não respondeu agora; usando a última resposta boa guardada.' : ''}</div>`
+        : `<div class="msg show warn">Nenhum jogo dos esportes marcados com transmissão conhecida hoje na API de jogos.${preview.note ? ' ' + esc(preview.note) : ''}</div>`;
       $('#jg-preview').innerHTML = games.length ? `<div class="item-list">${games.map(g => `
         <div class="epg-row"><div><div class="title">${esc(g.display_name)}</div>
-        <div class="meta">${esc(g.channel_name)}${g.category ? ' · ' + esc(g.category) : ''}</div></div>
-        <span class="tag same">${esc(g.sport_label || '')}</span></div>`).join('')}</div>` : '';
-      $('#jg-apply').disabled = !games.length;
+        <div class="meta">${esc(g.channel_name)}${g.competition ? ' · ' + esc(g.competition) : ''}${g.mappable ? (g.xui_channel_name && g.xui_channel_name !== g.channel_name ? ' · canal no XUI: ' + esc(g.xui_channel_name) : '') : ' · sem canal correspondente no XUI — não vira cópia'}</div></div>
+        <span class="tag same">${esc(g.sport_label || '')}${g.league_label ? ' · ' + esc(g.league_label) : ''}</span></div>`).join('')}</div>` : '';
+      $('#jg-apply').disabled = !mappable;
     } catch (e) { $('#jg-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
   };
   $('#jg-apply').onclick = async () => {
-    if (!preview || !(preview.games || []).length) return;
+    const mappableCount = preview ? (preview.mappable_games ?? (preview.games || []).filter(g => g.mappable).length) : 0;
+    if (!preview || !mappableCount) return;
     const bouquet = $('#jg-bouquet').value;
-    if (!confirm(`Criar a categoria ⚽ JOGOS DO DIA com ${preview.games.length} jogos no buquê ${bouquet}? Os canais originais não são alterados; cópias anteriores da ferramenta são apagadas e recriadas.`)) return;
+    if (!confirm(`Criar a categoria ⚽ JOGOS DO DIA com ${mappableCount} jogos no buquê ${bouquet}? Os canais originais não são alterados; cópias anteriores da ferramenta são apagadas e recriadas.`)) return;
     $('#jg-out').innerHTML = '<p class="sub">Criando a categoria com os jogos…</p>';
     try {
-      const r = await api('/api/tools/jogos/apply', { method: 'POST', body: JSON.stringify({ bouquet, cover_url: $('#jg-cover').value.trim(), sports: selectedSports(), servers: selectedServers() }) });
+      const r = await api('/api/tools/jogos/apply', { method: 'POST', body: JSON.stringify({ bouquet, cover_url: $('#jg-cover').value.trim(), sports: selectedSports(), leagues: selectedLeagues(), servers: selectedServers() }) });
       const appliedServers = (r.servers || []).map(s => s.name).join(', ');
       $('#jg-out').innerHTML = `<div class="msg show ok">${r.created} jogos criados na categoria ${esc(r.category_name)}, no buquê ${esc(r.bouquet)}${appliedServers ? `, rodando em: ${esc(appliedServers)}` : ''}.${r.removed_previous ? ` ${r.removed_previous} cópias anteriores foram removidas.` : ''}</div>`;
       $('#jg-apply').disabled = true;
@@ -1308,6 +2063,246 @@ async function vJogos() {
       $('#jg-out').innerHTML = `<div class="msg show ok">${r.removed} cópias removidas.</div>`;
     } catch (e) { $('#jg-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
   };
+}
+
+/* ---------------- Canal de jogos (programação em vídeo) ---------------- */
+async function vCanalJogos() {
+  const SPORTS = [['futebol', 'Futebol'], ['ufc', 'UFC'], ['corrida', 'Corrida'],
+    ['volei', 'Vôlei'], ['basquete', 'Basquete'], ['tenis', 'Tênis'], ['outros', 'Outros']];
+  let cfg = { id: 'principal', channel_name: '⚽ PROGRAMAÇÃO DE HOJE', category: '⚽ JOGOS DO DIA',
+    bouquet: '', sports: ['futebol'], leagues: null, auto_enabled: false, auto_time: '06:30',
+    banner_seconds: 10, music_enabled: true, music_volume: 35,
+    servers: [], video_url: '', last_run: null };
+  let bouquets = [], categories = [], servers = [], latestJob = null, videoReady = false;
+  let configs = [], leagueOptions = [];
+  try {
+    const [b, c, cats, srv] = await Promise.all([
+      api('/api/bouquets').catch(() => ({ bouquets: [] })),
+      api('/api/tools/canal-jogos/config').catch(() => ({})),
+      api('/api/categories').catch(() => ({ categories: [] })),
+      api('/api/tools/jogos/servers').catch(() => ({ servers: [] }))
+    ]);
+    bouquets = b.bouquets || [];
+    configs = c.configs || (c.config ? [c.config] : []);
+    leagueOptions = c.league_options || [];
+    // Configuração escolhida (ex.: futebol ou o canal exclusivo de
+    // UFC); sem escolha, a primeira.
+    cfg = configs.find(x => x.id === window._canalJogosConfigId)
+      || configs[0] || c.config || cfg;
+    window._canalJogosConfigId = cfg.id;
+    latestJob = (c.latest_job && (c.latest_job.summary_parsed || {}).config_id === cfg.id)
+      ? c.latest_job : null;
+    videoReady = !!cfg.video_ready;
+    servers = srv.servers || [];
+    categories = (cats.categories || []).filter(x => x.kind === 'live' || x.kind === 'channel').map(x => x.name);
+  } catch (e) { /* a tela abre mesmo assim */ }
+  if (!cfg.bouquet || !bouquets.includes(cfg.bouquet)) {
+    cfg.bouquet = bouquets.includes('CANAIS') ? 'CANAIS'
+      : (bouquets.find(x => /canais/i.test(x)) || bouquets[0] || '');
+  }
+  // Mesma escolha de servidores do Jogos do dia: sem escolha salva
+  // (ou escolha que não existe mais), o principal vem marcado.
+  let selectedServerIds = (cfg.servers || []).filter(id => servers.some(x => x.id === id));
+  if (!selectedServerIds.length && servers.length) {
+    const mainSrv = servers.find(x => x.is_main) || servers[0];
+    selectedServerIds = [mainSrv.id];
+  }
+  const last = cfg.last_run;
+  const lastText = last && last.date
+    ? `Última geração: ${last.date.split('-').reverse().join('/')} às ${esc(last.time || '')} — ${last.status === 'done' ? `${last.games || 0} jogos, vídeo de ${last.duration_seconds || 0}s` : esc(last.status)}${last.message ? ': ' + esc(last.message) : ''}.`
+    : 'Ainda não foi gerado nenhum vídeo.';
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Ferramenta</span>
+    <h1>Canal de jogos</h1>
+    <p>Um canal fixo no seu XUI que fica passando a <strong>programação dos jogos do dia</strong>: o sistema monta um vídeo com um banner por jogo (horário, jogo e canal onde passa), com música de fundo, e o canal aponta sempre para o <strong>mesmo link .mp4</strong> — todo dia só o conteúdo do vídeo muda, o canal não é recriado.</p></div>
+  ${stepsHtml(['Escolha nome do canal, categoria, buquê, os esportes e ligas que entram e em qual servidor o canal vai rodar. Dá para ter mais de um canal (ex.: um de futebol e um exclusivo de UFC), cada um com sua categoria e seu link fixo.', 'Clique em Gerar agora para criar o canal e o vídeo de hoje.', 'Ligue o automático no horário que quiser: todo dia ele gera o vídeo novo no mesmo caminho e atualiza o mesmo canal.'])}
+  <div class="panel"><h3>Meus canais de programação</h3>
+    <div style="display:flex;flex-wrap:wrap;gap:10px;padding:6px 0">
+      ${configs.map(x => `<button class="btn ${x.id === cfg.id ? 'primary' : 'secondary'} cj-config-pick" data-id="${esc(x.id)}">${esc(x.channel_name)}</button>`).join('')}
+      <button class="btn secondary" id="cj-new">+ Novo canal</button>
+      ${configs.length > 1 ? '<button class="btn secondary" id="cj-delete">Excluir esta configuração</button>' : ''}
+    </div>
+    <p class="sub">Cada canal tem nome, categoria, buquê, esportes, ligas, servidores, horário automático e link fixo próprios. Excluir a configuração não apaga o canal já criado no XUI.</p>
+  </div>
+  <div class="panel" style="margin-top:14px"><h3>Canal e vídeo — ${esc(cfg.channel_name)}</h3>
+    <div class="form-grid">
+      <div class="field"><label>Nome do canal</label>
+        <input id="cj-name" type="text" value="${esc(cfg.channel_name)}"></div>
+      <div class="field"><label>Categoria de destino (escolha ou escreva um nome novo)</label>
+        <input id="cj-category" type="text" list="cj-categories" value="${esc(cfg.category)}" placeholder="Ex.: UFC">
+        <datalist id="cj-categories">${categories.map(n => `<option value="${esc(n)}">`).join('')}</datalist>
+        <p class="sub">Se a categoria não existir no XUI, ela é criada na geração, sem duplicar se já existir.</p></div>
+      <div class="field"><label>Buquê</label>
+        <select id="cj-bouquet">${bouquets.map(b => `<option value="${esc(b)}" ${b === cfg.bouquet ? 'selected' : ''}>${esc(b)}</option>`).join('')}</select></div>
+      <div class="field"><label>Segundos de cada página de jogos</label>
+        <input id="cj-banner" type="number" min="5" max="30" value="${esc(cfg.banner_seconds)}"></div>
+    </div>
+    <div class="field"><label>Esportes que entram</label>
+      <div class="check-grid">
+      ${SPORTS.map(([v, label]) => `<label class="check-item"><input type="checkbox" class="cj-sport" value="${v}" ${(cfg.sports || ['futebol']).includes(v) ? 'checked' : ''}> ${label}</label>`).join('')}
+      </div></div>
+    <div class="field"><label>Ligas/campeonatos que entram no vídeo (futebol)</label>
+      <div class="check-grid">
+      ${leagueOptions.map(o => `<label class="check-item"><input type="checkbox" class="cj-league" value="${o.key}" ${!cfg.leagues || cfg.leagues.includes(o.key) ? 'checked' : ''}> ${esc(o.label)}</label>`).join('')}
+      </div>
+      <p class="sub">Desmarque o que não interessa e aqueles jogos ficam fora do vídeo. Jogo sem campeonato reconhecido cai em Outros. Vale só para o futebol. A API cobre futebol, UFC, basquete (NBA) e corrida (Fórmula 1); vôlei, tênis e outros não têm cobertura na API e não trazem jogos.</p></div>
+    <div class="field"><label>Servidores onde o canal vai rodar</label>
+      <div class="check-grid">
+      ${servers.length ? servers.map(x => `<label class="check-item"><input type="checkbox" class="cj-server" value="${x.id}" ${selectedServerIds.includes(x.id) ? 'checked' : ''}> ${esc(x.name)}${x.is_main ? ' (principal)' : ' (balanceamento)'}${x.enabled ? '' : ' — desabilitado'}</label>`).join('')
+        : '<span class="sub">Nenhum servidor lido do XUI — conecte o painel ao XUI One. Sem escolha, o canal roda no servidor principal.</span>'}
+      </div></div>
+    <div class="form-grid">
+      <label class="select-all"><input type="checkbox" id="cj-music" ${cfg.music_enabled ? 'checked' : ''}> Música de fundo (gerada pelo sistema, sem direitos autorais)</label>
+      <div class="field"><label>Volume da música (0–100)</label>
+        <input id="cj-volume" type="number" min="0" max="100" value="${esc(cfg.music_volume)}"></div>
+    </div>
+    <p class="sub">Link fixo do vídeo (é o que fica no canal): <strong>${esc(cfg.video_url || '—')}</strong>${videoReady ? ' · vídeo atual já gerado.' : ' · ainda sem vídeo gerado.'}<br>${lastText}</p>
+    <div class="actions">
+      <button class="btn secondary" id="cj-save">Salvar configuração</button>
+      <button class="btn primary" id="cj-start">Gerar agora</button>
+      <button class="btn secondary" id="cj-abort" disabled>Abortar</button>
+    </div>
+    <div class="progress-wrap" id="cj-progress" style="margin-top:12px"><div class="progress-track"><div class="progress-fill" id="cj-fill" style="width:0%"></div></div>
+      <div class="progress-meta" id="cj-meta"></div><div class="progress-time" id="cj-time"></div></div>
+    <div id="cj-out" style="margin-top:12px"></div>
+    <div class="log-box hidden" id="cj-log" style="height:200px;margin-top:12px"></div>
+  </div>
+  <div class="panel" style="margin-top:14px"><h3>Geração automática diária</h3>
+    <p class="sub">Todo dia no horário escolhido (horário de Brasília), sem precisar deixar a página aberta, o sistema gera o vídeo com os jogos do dia <strong>no mesmo caminho</strong> e atualiza o mesmo canal. O horário não pode ser o mesmo de outra função automática deste painel.</p>
+    <div class="form-grid">
+      <label class="select-all"><input type="checkbox" id="cj-auto-enabled" ${cfg.auto_enabled ? 'checked' : ''}> Automático ligado</label>
+      <div class="field"><label>Horário</label><input id="cj-auto-time" type="time" value="${esc(cfg.auto_time || '06:30')}"></div>
+    </div>
+    <div class="actions" style="margin-top:10px"><button class="btn secondary" id="cj-auto-save">Salvar automático</button></div>
+    <div id="cj-auto-out" style="margin-top:10px"></div>
+  </div>`;
+  const selectedSports = () => [...document.querySelectorAll('.cj-sport:checked')].map(x => x.value);
+  const selectedLeagues = () => [...document.querySelectorAll('.cj-league:checked')].map(x => x.value);
+  const selectedServers = () => [...document.querySelectorAll('.cj-server:checked')].map(x => Number(x.value));
+  document.querySelectorAll('.cj-config-pick').forEach(btn => btn.onclick = () => {
+    window._canalJogosConfigId = btn.dataset.id;
+    vCanalJogos();
+  });
+  const newBtn = $('#cj-new');
+  if (newBtn) newBtn.onclick = async () => {
+    const name = prompt('Nome do novo canal (ex.: ⚽ UFC):', '⚽ UFC');
+    if (!name || !name.trim()) return;
+    const category = prompt('Categoria de destino (pode ser um nome novo, ex.: UFC):',
+      name.replace(/[^\p{L}\p{N} ]/gu, '').trim().toUpperCase() || '⚽ JOGOS DO DIA');
+    if (category === null) return;
+    try {
+      const r = await api('/api/tools/canal-jogos/config', { method: 'POST', body: JSON.stringify({
+        create: true, channel_name: name.trim(), category: category.trim(),
+        bouquet: $('#cj-bouquet').value }) });
+      window._canalJogosConfigId = (r.config || {}).id;
+      vCanalJogos();
+    } catch (e) { $('#cj-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  const deleteBtn = $('#cj-delete');
+  if (deleteBtn) deleteBtn.onclick = async () => {
+    if (!confirm(`Excluir a configuração "${cfg.channel_name}"? O canal já criado no XUI e o vídeo ficam como estão.`)) return;
+    try {
+      await api('/api/tools/canal-jogos/delete', { method: 'POST', body: JSON.stringify({ id: cfg.id }) });
+      window._canalJogosConfigId = null;
+      vCanalJogos();
+    } catch (e) { $('#cj-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  const saveConfig = async () => {
+    if (servers.length && !selectedServers().length) throw new Error('Marque ao menos um servidor onde o canal vai rodar.');
+    if (leagueOptions.length && !selectedLeagues().length) throw new Error('Marque ao menos uma liga/campeonato.');
+    const r = await api('/api/tools/canal-jogos/config', { method: 'POST', body: JSON.stringify({
+      id: cfg.id,
+      channel_name: $('#cj-name').value.trim(),
+      category: $('#cj-category').value.trim(),
+      bouquet: $('#cj-bouquet').value,
+      sports: selectedSports(),
+      leagues: selectedLeagues(),
+      servers: selectedServers(),
+      banner_seconds: Number($('#cj-banner').value || 10),
+      music_enabled: $('#cj-music').checked,
+      music_volume: Number($('#cj-volume').value || 35),
+      auto_enabled: $('#cj-auto-enabled').checked,
+      auto_time: $('#cj-auto-time').value || '06:30' }) });
+    cfg = r.config || cfg;
+    return cfg;
+  };
+  $('#cj-save').onclick = async () => {
+    try { await saveConfig(); $('#cj-out').innerHTML = '<div class="msg show ok">Configuração do canal de jogos salva.</div>'; }
+    catch (e) { $('#cj-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  $('#cj-auto-save').onclick = async () => {
+    try {
+      await saveConfig();
+      $('#cj-auto-out').innerHTML = `<div class="msg show ok">${cfg.auto_enabled ? `Automático ligado — todo dia às ${esc(cfg.auto_time)} (Brasília) ele gera o vídeo da programação e atualiza o canal.` : 'Automático desligado.'}</div>`;
+    } catch (e) { $('#cj-auto-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  function renderJob(job) {
+    const s = job.summary_parsed || (() => { try { return JSON.parse(job.summary || '{}'); } catch { return {}; } })();
+    const running = job.status === 'running';
+    $('#cj-start').disabled = running;
+    $('#cj-abort').disabled = !running;
+    $('#cj-progress').classList.add('show');
+    $('#cj-fill').style.width = (s.percent || 0) + '%';
+    const bits = [`<span><b>${esc(s.phase_label || job.status)}</b></span>`];
+    if (s.games) bits.push(`<span><b>${s.games}</b> jogos</span>`);
+    if (s.duration_seconds) bits.push(`<span>vídeo de <b>${s.duration_seconds}s</b></span>`);
+    $('#cj-meta').innerHTML = bits.join('');
+    $('#cj-time').textContent = s.video_url || '';
+    const logEl = $('#cj-log');
+    if (s.log && s.log.length) {
+      logEl.classList.remove('hidden');
+      logEl.innerHTML = s.log.slice(-40).map(line => `<div class="log-line"><span class="log-msg">${esc(line)}</span></div>`).join('');
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    if (!running) {
+      const detail = (s.details || []).slice(-1)[0] || '';
+      const cls = job.status === 'done' ? 'ok' : job.status === 'aborted' ? 'warn' : 'err';
+      $('#cj-out').innerHTML = `<div class="msg show ${cls}">${esc(detail || s.phase_label || job.status)}</div>`;
+    }
+    return running;
+  }
+  function pollJob(jobId) {
+    if (window._canalJogosTimer) { clearInterval(window._canalJogosTimer); window._canalJogosTimer = null; }
+    $('#cj-abort').onclick = async () => {
+      if (!confirm('Abortar a geração do canal de jogos?')) return;
+      try { await api('/api/jobs/' + jobId + '/abort', { method: 'POST', body: '{}' }); $('#cj-out').innerHTML = '<p class="sub">Abortando…</p>'; }
+      catch (e) { $('#cj-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+    };
+    let fails = 0;
+    const timer = setInterval(async () => {
+      try {
+        const job = await api('/api/jobs/' + jobId);
+        fails = 0;
+        if (!renderJob(job)) { clearInterval(timer); window._canalJogosTimer = null; }
+      } catch (e) {
+        if (++fails >= 5) {
+          clearInterval(timer); window._canalJogosTimer = null;
+          $('#cj-start').disabled = false; $('#cj-abort').disabled = true;
+          $('#cj-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`;
+        }
+      }
+    }, 2000);
+    window._canalJogosTimer = timer;
+  }
+  $('#cj-start').onclick = async () => {
+    try {
+      await saveConfig();
+      $('#cj-start').disabled = true;
+      $('#cj-out').innerHTML = '<p class="sub">Gerando o vídeo com a programação de hoje…</p>';
+      const r = await api('/api/tools/canal-jogos/start', { method: 'POST', body: JSON.stringify({ config_id: cfg.id }) });
+      pollJob(r.job_id);
+    } catch (e) {
+      $('#cj-start').disabled = false;
+      $('#cj-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`;
+    }
+  };
+  if (latestJob) {
+    const running = renderJob(latestJob);
+    if (running) {
+      $('#cj-out').innerHTML = '<p class="sub">Geração em andamento — retomando o progresso. Pode fechar esta tela, ela continua no servidor.</p>';
+      pollJob(latestJob.id);
+    }
+  }
 }
 
 /* ---------------- Renomear em massa ---------------- */
@@ -1373,6 +2368,194 @@ async function vBackup() {
   };
 }
 
+/* ---------------- Backup pelo Telegram ---------------- */
+async function vBackupTelegram() {
+  const WEEKDAYS = [[-1, 'Todo dia'], [0, 'Segunda-feira'], [1, 'Terça-feira'],
+    [2, 'Quarta-feira'], [3, 'Quinta-feira'], [4, 'Sexta-feira'],
+    [5, 'Sábado'], [6, 'Domingo']];
+  let cfg = { configured: false, chat_id: '', token_tail: '',
+    auto_enabled: false, auto_time: '03:30', auto_weekday: -1, last_auto: null };
+  let latestJob = null;
+  try {
+    const r = await api('/api/tools/backup-telegram/config');
+    cfg = r.config || cfg;
+    latestJob = r.latest_job || null;
+  } catch (e) { /* a tela abre mesmo assim */ }
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Ferramenta</span>
+    <h1>Backup pelo Telegram</h1>
+    <p>O sistema gera o backup do <strong>banco de dados do XUI One conectado</strong>, junto com as configurações não sensíveis deste painel, compacta e envia pelo seu bot do Telegram. Se o arquivo passar de <strong>49 MB</strong>, ele é dividido em partes de até 49 MB e enviado em ordem — parte 1 de N, 2 de N… — para funcionar sem Telegram Premium.</p></div>
+  ${stepsHtml(['Crie um bot só para backup no @BotFather e salve o token e o chat ID abaixo.', 'Clique em Fazer backup agora e acompanhe a geração e o envio das partes.', 'Guarde os arquivos recebidos no Telegram. Se vier dividido, junte as partes na ordem para voltar ao arquivo original.'])}
+  <div class="panel"><h3>Bot de backup</h3>
+    <p class="sub">Este bot é <strong>separado</strong> do bot de aviso de sincronia. O token fica guardado criptografado e nunca aparece inteiro aqui. <strong>Não entram no backup:</strong> senha do banco XUI, senha SSH, tokens do Telegram e links M3U com credencial.</p>
+    <div class="form-grid">
+      <div class="field wide"><label>Token do bot de backup</label>
+        <input id="bt-token" type="password" autocomplete="off" placeholder="${cfg.configured ? 'Token salvo (••••' + esc(cfg.token_tail) + ') — preencha só para trocar' : 'Cole o token do @BotFather'}"></div>
+      <div class="field"><label>Chat ID</label>
+        <input id="bt-chat" type="text" value="${esc(cfg.chat_id || '')}" placeholder="ex.: 123456789"></div>
+    </div>
+    <p class="sub" id="bt-status">${cfg.configured ? `Bot configurado (token ••••${esc(cfg.token_tail)} · chat ${esc(cfg.chat_id)}). Deixe o token em branco para manter o salvo.` : 'Bot de backup ainda não configurado.'}</p>
+    <div class="actions"><button class="btn secondary" id="bt-save">Salvar bot de backup</button>
+      <button class="btn secondary" id="bt-test">Testar envio</button></div>
+    <p class="sub" style="margin-top:10px">Como ligar: 1) No Telegram, fale com o <strong>@BotFather</strong> e crie um bot com /newbot — ele devolve o token. 2) Abra o bot e envie qualquer mensagem (ou adicione o bot no grupo/canal). 3) Descubra o chat ID abrindo https://api.telegram.org/botSEU_TOKEN/getUpdates no navegador (procure "chat" com o "id") ou falando com o bot @getmyid_bot. 4) Cole o token e o chat ID aqui, salve e teste.</p>
+    <div id="bt-config-out" style="margin-top:10px"></div>
+  </div>
+  <div class="panel" style="margin-top:14px"><h3>Fazer backup</h3>
+    <p class="sub">Gera o backup agora e envia pelo bot. O andamento continua mesmo se você atualizar ou sair da página. O último arquivo gerado fica guardado aqui para baixar pelo navegador; se o envio falhar, ele <strong>não é apagado</strong>. Esta ferramenta só gera e envia — a restauração não é automática.</p>
+    <div class="actions"><button class="btn primary" id="bt-start">Fazer backup agora</button>
+      <button class="btn secondary" id="bt-abort" disabled>Abortar backup</button>
+      <a class="btn secondary hidden" id="bt-download" href="#" download>Baixar último backup</a></div>
+    <div class="progress-wrap" id="bt-progress" style="margin-top:12px"><div class="progress-track"><div class="progress-fill" id="bt-fill" style="width:0%"></div></div>
+      <div class="progress-meta" id="bt-meta"></div><div class="progress-time" id="bt-time"></div></div>
+    <div id="bt-out" style="margin-top:12px"></div>
+    <div class="log-box hidden" id="bt-log" style="height:220px;margin-top:12px"></div>
+  </div>
+  <div class="panel" style="margin-top:14px"><h3>Backup automático</h3>
+    <p class="sub">No dia e horário escolhidos (horário de Brasília), o sistema gera e envia o backup sozinho, sem precisar deixar a página aberta. Se falhar, o erro fica registrado no log.</p>
+    <div class="form-grid">
+      <label class="select-all"><input type="checkbox" id="bt-auto-enabled" ${cfg.auto_enabled ? 'checked' : ''}> Backup automático ligado</label>
+      <div class="field"><label>Dia</label><select id="bt-auto-weekday">
+        ${WEEKDAYS.map(([v, label]) => `<option value="${v}" ${Number(cfg.auto_weekday) === v ? 'selected' : ''}>${label}</option>`).join('')}
+      </select></div>
+      <div class="field"><label>Horário</label><input id="bt-auto-time" type="time" value="${esc(cfg.auto_time || '03:30')}"></div>
+    </div>
+    <div id="bt-auto-status" style="margin-top:10px"></div>
+    <div class="actions" style="margin-top:10px"><button class="btn secondary" id="bt-auto-save">Salvar automático</button></div>
+    <div id="bt-auto-out" style="margin-top:10px"></div>
+  </div>`;
+  const fmtSize = n => {
+    let v = Number(n || 0);
+    for (const unit of ['B', 'KB', 'MB', 'GB']) {
+      if (v < 1024 || unit === 'GB') return v.toFixed(unit === 'B' ? 0 : 1).replace('.0', '') + ' ' + unit;
+      v /= 1024;
+    }
+    return v + ' GB';
+  };
+  const weekdayLabel = v => (WEEKDAYS.find(([x]) => x === Number(v)) || WEEKDAYS[0])[1].toLowerCase();
+  const renderAutoStatus = () => {
+    const last = cfg.last_auto;
+    let lastText = 'Ainda não houve backup automático.';
+    if (last && last.date) {
+      const [y, m, d] = last.date.split('-');
+      const when = `${d}/${m}/${y} às ${last.time || ''}`;
+      if (last.status === 'running') lastText = `Último automático: ${when} — em andamento.`;
+      else if (last.status === 'done') lastText = `Último automático: ${when} — concluído.`;
+      else lastText = `Último automático: ${when} — ${esc(last.status || 'erro')}${last.message ? ': ' + esc(last.message) : ''}.`;
+    }
+    $('#bt-auto-status').innerHTML = `<div class="msg show ${cfg.auto_enabled ? 'ok' : ''}">${cfg.auto_enabled ? `Automático ligado — ${weekdayLabel(cfg.auto_weekday)} às ${esc(cfg.auto_time)} (Brasília).` : 'Automático desligado.'} ${lastText}</div>`;
+  };
+  renderAutoStatus();
+  const saveConfig = async () => {
+    const r = await api('/api/tools/backup-telegram/config', { method: 'POST', body: JSON.stringify({
+      token: $('#bt-token').value.trim(), chat_id: $('#bt-chat').value.trim(),
+      auto_enabled: $('#bt-auto-enabled').checked,
+      auto_time: $('#bt-auto-time').value || '03:30',
+      auto_weekday: Number($('#bt-auto-weekday').value) }) });
+    cfg = r.config || cfg;
+    $('#bt-token').value = '';
+    $('#bt-status').textContent = cfg.configured
+      ? `Bot configurado (token ••••${cfg.token_tail} · chat ${cfg.chat_id}). Deixe o token em branco para manter o salvo.`
+      : 'Bot de backup ainda não configurado.';
+    renderAutoStatus();
+    return cfg;
+  };
+  $('#bt-save').onclick = async () => {
+    try { await saveConfig(); $('#bt-config-out').innerHTML = '<div class="msg show ok">Bot de backup salvo.</div>'; }
+    catch (e) { $('#bt-config-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  $('#bt-test').onclick = async () => {
+    $('#bt-config-out').innerHTML = '<p class="sub">Enviando mensagem de teste…</p>';
+    try {
+      const r = await api('/api/tools/backup-telegram/test', { method: 'POST', body: JSON.stringify({
+        token: $('#bt-token').value.trim(), chat_id: $('#bt-chat').value.trim() }) });
+      $('#bt-config-out').innerHTML = `<div class="msg show ok">${esc(r.message)}</div>`;
+    } catch (e) { $('#bt-config-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  $('#bt-auto-save').onclick = async () => {
+    try {
+      await saveConfig();
+      $('#bt-auto-out').innerHTML = `<div class="msg show ok">${cfg.auto_enabled ? `Backup automático ligado — ${weekdayLabel(cfg.auto_weekday)} às ${esc(cfg.auto_time)} (Brasília).` : 'Backup automático desligado.'}</div>`;
+    } catch (e) { $('#bt-auto-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  function renderJob(job) {
+    const s = job.summary_parsed || (() => { try { return JSON.parse(job.summary || '{}'); } catch { return {}; } })();
+    const running = job.status === 'running';
+    $('#bt-start').disabled = running;
+    $('#bt-abort').disabled = !running;
+    $('#bt-progress').classList.add('show');
+    $('#bt-fill').style.width = (s.percent || 0) + '%';
+    const bits = [`<span><b>${esc(s.phase_label || job.status)}</b></span>`];
+    if (s.tables_total) bits.push(`<span><b>${s.tables_done || 0}</b> / ${s.tables_total} tabelas</span>`);
+    if (s.rows) bits.push(`<span><b>${Number(s.rows).toLocaleString('pt-BR')}</b> linhas</span>`);
+    if (s.current_table && running) bits.push(`<span>tabela <b>${esc(s.current_table)}</b></span>`);
+    if (s.size_bytes) bits.push(`<span>arquivo <b>${fmtSize(s.size_bytes)}</b></span>`);
+    if (s.parts_total) bits.push(`<span><b>${s.parts_sent || 0}</b> / ${s.parts_total} partes enviadas</span>`);
+    $('#bt-meta').innerHTML = bits.join('');
+    $('#bt-time').textContent = s.filename ? s.filename : '';
+    const logEl = $('#bt-log');
+    if (s.log && s.log.length) {
+      logEl.classList.remove('hidden');
+      logEl.innerHTML = s.log.slice(-40).map(line => `<div class="log-line"><span class="log-msg">${esc(line)}</span></div>`).join('');
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    const dl = $('#bt-download');
+    if (s.download_available) {
+      dl.href = '/api/tools/backup-telegram/download/' + encodeURIComponent(job.id);
+      dl.classList.remove('hidden');
+    } else {
+      dl.classList.add('hidden');
+    }
+    if (!running) {
+      const detail = (s.details || []).slice(-1)[0] || '';
+      const cls = job.status === 'done' ? 'ok' : job.status === 'aborted' ? 'warn' : 'err';
+      $('#bt-out').innerHTML = `<div class="msg show ${cls}">${esc(detail || s.phase_label || job.status)}</div>`;
+    }
+    return running;
+  }
+  function pollBackup(jobId) {
+    if (window._backupTimer) { clearInterval(window._backupTimer); window._backupTimer = null; }
+    $('#bt-abort').onclick = async () => {
+      if (!confirm('Abortar o backup em andamento?')) return;
+      try { await api('/api/jobs/' + jobId + '/abort', { method: 'POST', body: '{}' }); $('#bt-out').innerHTML = '<p class="sub">Abortando backup…</p>'; }
+      catch (e) { $('#bt-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+    };
+    let fails = 0;
+    const timer = setInterval(async () => {
+      try {
+        const job = await api('/api/jobs/' + jobId);
+        fails = 0;
+        if (!renderJob(job)) { clearInterval(timer); window._backupTimer = null; }
+      } catch (e) {
+        if (++fails >= 5) {
+          clearInterval(timer); window._backupTimer = null;
+          $('#bt-start').disabled = false; $('#bt-abort').disabled = true;
+          $('#bt-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`;
+        }
+      }
+    }, 2000);
+    window._backupTimer = timer;
+  }
+  $('#bt-start').onclick = async () => {
+    try {
+      await saveConfig();
+      $('#bt-start').disabled = true;
+      $('#bt-out').innerHTML = '<p class="sub">Iniciando backup…</p>';
+      const r = await api('/api/tools/backup-telegram/start', { method: 'POST', body: '{}' });
+      pollBackup(r.job_id);
+    } catch (e) {
+      $('#bt-start').disabled = false;
+      $('#bt-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`;
+    }
+  };
+  if (latestJob) {
+    const running = renderJob(latestJob);
+    if (running) {
+      $('#bt-out').innerHTML = '<p class="sub">Backup em andamento — retomando o progresso…</p>';
+      pollBackup(latestJob.id);
+    }
+  }
+}
+
 /* ---------------- Log ---------------- */
 async function vLog() {
   const r = await api('/api/logs?limit=200');
@@ -1404,11 +2587,17 @@ async function vRelatorio() {
     <div class="total"><div class="num gray">${tot.skipped}</div><div class="lbl">pulados</div></div>
     <div class="total"><div class="num blue">${jobs.filter(j => j.status === 'done').length}</div><div class="lbl">concluídas</div></div>
   </div>
-  <div class="report-grid">${jobs.map(j => { const s = JSON.parse(j.summary); return `<div class="report-box"><h3>${esc(s.kind)} — ${esc(j.bouquet || 'todos')}</h3>
+  <div class="report-grid">${jobs.map(j => { const s = JSON.parse(j.summary); const isTmdb = String(s.kind || '').startsWith('tmdb-'); const isLc = String(s.kind || '').startsWith('linkcheck-'); const lcKind = { 'linkcheck-channel': 'canais', 'linkcheck-movie': 'filmes', 'linkcheck-series': 'séries' }[s.kind] || ''; return `<div class="report-box"><h3>${isTmdb ? 'Correção TMDB — ' + (s.kind === 'tmdb-movie' ? 'filmes' : 'séries') : isLc ? 'Verificação de links — ' + lcKind : esc(s.kind) + ' — ' + esc(j.bouquet || 'todos')}</h3>
   <ul>
     <li><b>${esc(j.status)}</b> ${badge(j.status, j.status === 'done' ? 'ok' : 'warn')}<span class="detail">${esc(j.started_at)}</span></li>
-    <li>Lista <b>${s.m3u_qty}</b> · alvo antes <b>${s.target_qty_before}</b><span class="detail">comparação de quantidade antes de sincronizar</span></li>
-    <li><span class="c-insert">●</span> ${s.inserted} inseridos · <span class="c-update">●</span> ${s.updated} atualizados · <span class="c-skip">●</span> ${s.skipped} pulados</li>
+    ${isTmdb
+      ? `<li>Total <b>${s.total_all || 0}</b> · com falta <b>${s.missing || 0}</b>${s.kind === 'tmdb-series' ? ` · episódios com falta <b>${s.episodes_missing || 0}</b>` : ''}<span class="detail">verificação antes de corrigir</span></li>
+    <li><span class="c-insert">●</span> ${s.corrected || 0} corrigidos · <span class="c-update">●</span> ${s.not_found || 0} não encontrados · <span class="c-skip">●</span> ${s.errors || 0} erros</li>`
+      : isLc
+      ? `<li>Testados <b>${s.processed || 0}</b> de <b>${s.total || 0}</b>${s.category ? ` · categoria <b>${esc(s.category)}</b>` : ''}<span class="detail">somente leitura, nada alterado</span></li>
+    <li><span class="c-insert">●</span> ${(s.counts || {}).ok || 0} OK · <span class="c-update">●</span> ${(s.counts || {}).principal_morto_backup_ok || 0} principal morto, backup OK · <span class="c-skip">●</span> ${(s.counts || {}).morto || 0} mortos</li>`
+      : `<li>Lista <b>${s.m3u_qty}</b> · alvo antes <b>${s.target_qty_before}</b><span class="detail">comparação de quantidade antes de sincronizar</span></li>
+    <li><span class="c-insert">●</span> ${s.inserted} inseridos · <span class="c-update">●</span> ${s.updated} atualizados · <span class="c-skip">●</span> ${s.skipped} pulados</li>`}
   </ul>
   <div class="actions"><a class="btn small secondary" href="/api/jobs/${esc(j.id)}/report.txt" target="_blank">Baixar relatório (.txt)</a></div></div>`; }).join('') || '<div class="report-box"><p class="none">Nenhuma sincronia registrada ainda.</p></div>'}</div>
   <div class="runs">${jobs.map(j => `<div class="run-row"><span>${esc(j.started_at)} — ${esc(j.bouquet || 'todos')}</span><span>${esc(j.status)}</span></div>`).join('')}</div>`;

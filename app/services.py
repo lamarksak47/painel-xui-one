@@ -655,7 +655,8 @@ def confirm_payment(payment_id: int, actor: str = "admin") -> dict:
 # ---------------- configurações do sistema ----------------
 SECRET_SETTINGS = {"mercadopago_access_token", "mercadopago_public_key",
                    "mercadopago_webhook_secret",
-                   "evolution_api_key", "smtp_password"}
+                   "evolution_api_key", "smtp_password",
+                   "fut_api_token"}
 PLAIN_SETTINGS = {"mercadopago_force_pix_only",
                   "mercadopago_pix_expiration_minutes",
                   "evolution_url", "evolution_instance",
@@ -665,8 +666,12 @@ PLAIN_SETTINGS = {"mercadopago_force_pix_only",
                   "smtp_host", "smtp_port", "smtp_security",
                   "smtp_user", "smtp_from", "smtp_from_name",
                   "warning_schedule",
-                  "support_whatsapp", "support_email"}
-DEFAULT_PLAIN_SETTINGS = {"mercadopago_force_pix_only": "1"}
+                  "support_whatsapp", "support_email",
+                  "premiere_epg_enabled", "fut_api_base_url"}
+DEFAULT_PLAIN_SETTINGS = {"mercadopago_force_pix_only": "1",
+                          "premiere_epg_enabled": "1",
+                          "fut_api_base_url":
+                              "https://apifut.vr766.com/api/v1"}
 # Cada card da tela de integrações salva somente a sua seção. O
 # backend usa este mapa para recusar qualquer chave de outro card,
 # mesmo se o navegador enviar um payload misturado por engano.
@@ -688,6 +693,8 @@ SETTINGS_SECTIONS = {
     },
     "email_templates": {"email_templates"},
     "support": {"support_whatsapp", "support_email"},
+    "premiere_epg": {"premiere_epg_enabled"},
+    "fut_api": {"fut_api_token", "fut_api_base_url"},
 }
 
 

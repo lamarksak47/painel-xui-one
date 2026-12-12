@@ -6,7 +6,7 @@
 <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=20261212-logo"><link rel="icon" type="image/png" sizes="64x64" href="/static/favicon.png?v=20261212-logo">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/shared.css?v=20261212-logo">
+<link rel="stylesheet" href="/static/shared.css?v=20261212-metricas-maquina">
 </head>
 <body>
 <div id="view-login"><div class="wrap"><div class="card form-card">
@@ -69,6 +69,11 @@
 
     <section id="sec-dashboard"><h2>Dashboard</h2>
       <div class="stats" id="dash-stats"></div>
+      <h3>Máquina do sistema <span class="muted" id="machine-host" style="font-size:13px;font-weight:600"></span></h3>
+      <div class="stats machine-stats" id="machine-stats">
+        <div class="stat"><b>…</b><span>Medindo a máquina</span></div>
+      </div>
+      <p class="muted" id="machine-extra" style="margin:-8px 0 20px"></p>
       <h3>Próximos vencimentos</h3>
       <div class="card table-wrap"><table><thead><tr><th>Painel</th><th>Cliente</th><th>Plano</th><th>Vence em</th><th>Status</th></tr></thead>
       <tbody id="dash-upcoming"></tbody></table></div>
@@ -299,6 +304,24 @@
             <span class="muted" id="support-save-result"></span>
             <span class="hidden" id="support-dirty" style="color:var(--amber)">Alterações não salvas — clique em Salvar neste card.</span></div>
         </div>
+        <div class="card" id="card-fut-api" style="margin-bottom:16px"><h3>API de jogos (API Fut)</h3>
+          <p class="muted">Fonte dos <b>Jogos do dia</b> e do <b>Canal de jogos</b> de todos os painéis: jogos de hoje com o canal brasileiro de transmissão. O token fica guardado criptografado no servidor e nunca aparece para os clientes. Para trocar o token, cole o novo aqui e clique em Salvar neste card.</p>
+          <label>Token da API (X-API-Key)</label><input id="set-fut-token" type="password" placeholder="Deixe em branco para manter o atual" autocomplete="new-password">
+          <p class="muted" id="fut-token-state"></p>
+          <label>URL base da API</label><input id="set-fut-base" placeholder="https://apifut.vr766.com/api/v1">
+          <div class="row"><button class="btn small" id="fut-api-save-btn" type="button">Salvar</button>
+            <button class="btn secondary small" id="fut-api-test-btn" type="button">Testar conexão</button>
+            <span class="muted" id="fut-api-save-result"></span>
+            <span class="muted" id="fut-api-test-result"></span>
+            <span class="hidden" id="fut-api-dirty" style="color:var(--amber)">Alterações não salvas — clique em Salvar antes de testar.</span></div>
+        </div>
+        <div class="card" id="card-premiere-epg" style="margin-bottom:16px"><h3>Grade externa de EPG (Premiere)</h3>
+          <p class="muted">Fonte pública de grade de programação usada só na importação de EPG no XUI do cliente (inserir o guia nos canais). Jogos do dia e Canal de jogos não usam EPG: vêm da API de jogos acima.</p>
+          <label class="row" style="gap:6px"><input type="checkbox" id="set-premiere-epg-enabled" style="width:auto;margin:0"> Usar a grade externa de EPG</label>
+          <div class="row"><button class="btn small" id="premiere-epg-save-btn" type="button">Salvar</button>
+            <span class="muted" id="premiere-epg-save-result"></span>
+            <span class="hidden" id="premiere-epg-dirty" style="color:var(--amber)">Alterações não salvas — clique em Salvar neste card.</span></div>
+        </div>
       </form>
     </section>
 
@@ -327,6 +350,6 @@
     </section>
   </main>
 </div></div>
-<script src="/static/admin/app.js?v=20261212-painel-avulso"></script>
+<script src="/static/admin/app.js?v=20261212-api-jogos"></script>
 </body>
 </html>

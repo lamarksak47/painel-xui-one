@@ -15,7 +15,8 @@ from fastapi import APIRouter, Cookie, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 
-from . import config, email_delivery, models, pix_checkout, services, whatsapp
+from . import (config, email_delivery, fut_api, machine_metrics,
+               models, pix_checkout, services, whatsapp)
 from .models import (Account, AccountSession, AdminSession, AdminUser,
                      AuditLog, MessageLog, Panel, Payment, Plan)
 from .security import (check_password, hash_password, new_session_token,
@@ -429,6 +430,12 @@ def admin_dashboard(adm=Depends(require_admin)):
                 (p for p in panels if p.expires_at > now),
                 key=lambda p: p.expires_at)[:10]],
         }
+
+
+@admin_router.get("/api/admin/machine-metrics")
+def admin_machine_metrics(adm=Depends(require_admin)):
+    """CPU, memória, disco e rede da máquina do sistema (só admin)."""
+    return machine_metrics.machine_metrics()
 
 
 @admin_router.get("/api/admin/accounts")
@@ -879,6 +886,12 @@ async def admin_settings_save(req: Request, adm=Depends(require_admin)):
         if not services.valid_email(from_email):
             raise HTTPException(
                 400, "E-mail do remetente inválido.")
+    fut_base = str(values.get("fut_api_base_url") or "").strip()
+    if fut_base and (not fut_base.startswith(("http://", "https://"))
+                     or any(c.isspace() for c in fut_base)):
+        raise HTTPException(
+            400, "URL base da API de jogos inválida. Use http:// ou "
+                 "https://, sem espaços.")
     smtp_host = str(values.get("smtp_host") or "").strip()
     if smtp_host and any(c.isspace() for c in smtp_host):
         raise HTTPException(400, "Servidor SMTP inválido.")
@@ -899,6 +912,16 @@ def admin_mercadopago_test(adm=Depends(require_admin)):
         return pix_checkout.test_mercadopago_connection()
     except pix_checkout.CheckoutError as exc:
         _checkout_err(exc)
+
+
+@admin_router.post("/api/admin/integrations/fut-api/test")
+def admin_fut_api_test(adm=Depends(require_admin)):
+    """Botão 'testar conexão' da API de jogos: chamada leve com o
+    token já salvo (o token nunca volta na resposta)."""
+    try:
+        return fut_api.test_connection()
+    except fut_api.FutApiError as exc:
+        raise HTTPException(400, str(exc))
 
 
 @admin_router.post("/api/admin/integrations/evolution/test")

@@ -1,27 +1,38 @@
 """Ferramenta Jogos do dia.
 
-Usa SOMENTE a programação que já está no SQL do XUI (epg_data). Os
-canais de esporte são reconhecidos por categoria e por padrões de nome;
-os jogos são detectados nos títulos da programação de hoje
-(America/Sao_Paulo), principalmente confrontos "Time x Time" e eventos
-esportivos ao vivo. Reprises (VT) e programas de estúdio ficam fora.
+Os jogos vêm 100% da API de jogos (app/fut_api.py, token no admin
+em Integrações) — decisão do Alan em 2026-12-12, depois de o EPG
+capturar reprise (VT) com título limpo: EPG não é mais fonte desta
+ferramenta nem do Canal de jogos. A ferramenta EPG de inserir guia
+nos canais é outra coisa e continua intacta.
 
-Aplicar cria CÓPIAS dos canais originais numa categoria própria, com o
-nome do jogo. Os originais nunca são renomeados nem alterados. As
-cópias levam um marcador em streams.notes, então rodar de novo (ou
-limpar) apaga só as cópias anteriores, sem tocar em canais reais.
+A API traz o jogo de hoje (America/Sao_Paulo), o campeonato e o
+canal brasileiro de transmissão; aqui o broadcast casa com o canal
+ao vivo correspondente do XUI do cliente (número manda: ESPN 4 só
+casa ESPN 4). Aplicar cria CÓPIAS dos canais originais numa
+categoria própria, com o nome do jogo. Os originais nunca são
+renomeados nem alterados. As cópias levam um marcador em
+streams.notes, então rodar de novo (ou limpar) apaga só as cópias
+anteriores, sem tocar em canais reais.
 """
 import json
 import re
 import time
-from datetime import datetime, time as dtime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .normalize import normalize, normalize_epg_name
+from .. import config
+from .normalize import normalize
 
 TZ = ZoneInfo("America/Sao_Paulo")
 CATEGORY_NAME = "⚽ JOGOS DO DIA"
 MARKER = "ALPSYNC_JOGOS_DO_DIA"
+DEFAULT_COVER_PATH = "/static/capa-jogos-do-dia.png?v=20261212-capa-branca"
+
+
+def default_cover_url():
+    """URL pública da capa padrão, baixável pelo player sem login."""
+    return f"{config.PUBLIC_BASE_URL}{DEFAULT_COVER_PATH}"
 
 # Esportes do seletor da tela. Futebol é o foco e vem marcado.
 SPORTS = [
@@ -32,152 +43,127 @@ SPORTS = [
 SPORT_LABELS = dict(SPORTS)
 DEFAULT_SPORTS = ["futebol"]
 
-# Categorias cujos canais são de esporte (ou passam jogo).
-SPORT_CATEGORIES = {
-    "canais esportes", "canais espn", "canais sportv", "canais premiere",
-    "canais esportes pay per view", "canais caze tv", "canais sporty net",
-    "canais dazn apple", "canais ufc", "canais prime videos",
-    "canais eventos e novidades",
-}
-# Canais abertos/gerais que passam jogo: entram só pelo nome do canal,
-# e o jogo ainda precisa aparecer no título do EPG.
-OPEN_CATEGORIES = {
-    "canais abertos", "canais globo sul", "canais globo sudeste",
-    "canais globo centro oeste", "canais globo nordeste",
-    "canais globo norte", "canais band", "canais record", "canais sbt",
-    "canais uhd 4k", "canais paramount",
-}
-
-_NAME_PATTERNS = [
-    r"\bpremiere\b", r"\bsportv\b", r"\bsport tv\b", r"\bespn\b",
-    r"\bband sports\b", r"\bcombate\b", r"\bdazn\b", r"\bcaze\b",
-    r"\bsportynet\b", r"\bsporty net\b", r"\bnsports\b", r"\bn sports\b",
-    r"\beleven sports\b", r"\btnt sports\b", r"\bufc\b", r"\bppv\b",
-    r"pay per view", r"\bprime video\b", r"\bamazon prime\b",
-    r"\bparamount plus\b", r"\bparamount\+", r"\bapple tv\b",
-    r"\bge futebol\b", r"\bfutebol\b",
+# Ligas/campeonatos do filtro (vale para o futebol). O Alan pode
+# desmarcar o que não interessa (jogo do outro lado do mundo) e
+# aqueles jogos não viram canal nem entram no vídeo do Canal de
+# jogos. Padrão: tudo marcado, comportamento de quem já usa.
+# Ordem de exibição pedida pelo Alan: campeonatos brasileiros
+# primeiro (Brasileirão, Copa do Brasil e estaduais), depois os
+# da Conmebol (Libertadores e Sul-Americana), depois os outros
+# das principais para as menos principais, com Outros por último.
+# Só a ordem muda — as chaves salvas na configuração são as mesmas.
+LEAGUES = [
+    ("brasileirao-a", "Brasileirão Série A"),
+    ("brasileirao-b", "Brasileirão Série B"),
+    ("brasileirao-c", "Brasileirão Série C"),
+    ("copa-do-brasil", "Copa do Brasil"),
+    ("carioca", "Carioca"),
+    ("paulista", "Paulista"),
+    ("mineiro", "Mineiro"),
+    ("gaucho", "Gaúcho"),
+    ("paranaense", "Paranaense"),
+    ("baiano", "Baiano"),
+    ("pernambucano", "Pernambucano"),
+    ("cearense", "Cearense"),
+    ("goiano", "Goiano"),
+    ("outros-estaduais", "Outros estaduais/regionais"),
+    ("libertadores", "Libertadores"),
+    ("sul-americana", "Sul-Americana"),
+    ("champions", "Champions League"),
+    ("europa-league", "Europa/Conference League"),
+    ("premier-league", "Premier League"),
+    ("la-liga", "La Liga"),
+    ("serie-a-italia", "Serie A (Itália)"),
+    ("bundesliga", "Bundesliga"),
+    ("ligue-1", "Ligue 1"),
+    ("selecoes", "Seleções/Copa do Mundo"),
+    ("amistosos", "Amistosos"),
+    ("outros", "Outros"),
 ]
-_OPEN_PATTERNS = [r"\bglobo\b", r"\bband\b", r"\brecord\b", r"\bsbt\b"]
-_EXCLUDE_NAME = [
-    "globo news", "globoplay", "radio", "record news", "sbt news",
-    "band news", "paramount network", "24h", "novelas",
+LEAGUE_LABELS = dict(LEAGUES)
+DEFAULT_LEAGUES = [key for key, _ in LEAGUES]
+
+# Detecção pelo nome da competição (API) normalizado,
+# na ordem: o primeiro padrão que casar vence. Título ambíguo ou sem
+# campeonato cai em "outros" — nunca chutar liga errada (ex.: "Serie
+# A" sozinho pode ser Brasil ou Itália, então não casa com nenhuma).
+_LEAGUE_PATTERNS = [
+    ("sul-americana", r"sul ?americana|conmebol sul"),
+    ("libertadores", r"libertadores"),
+    ("copa-do-brasil", r"copa( \w+){0,2} do brasil|supercopa do brasil|"
+                       r"supercopa rei"),
+    ("brasileirao-b", r"(brasileirao|campeonato brasileiro) serie b|"
+                      r"serie b do (brasileirao|campeonato brasileiro)|"
+                      r"brasileirao b\b"),
+    ("brasileirao-c", r"(brasileirao|campeonato brasileiro) serie [cd]|"
+                      r"serie [cd] do (brasileirao|campeonato brasileiro)|"
+                      r"brasileirao [cd]\b"),
+    ("brasileirao-a", r"brasileirao|campeonato brasileiro"),
+    ("carioca", r"\bcarioca\b|campeonato do rio"),
+    ("paulista", r"paulistao|campeonato paulista"),
+    ("mineiro", r"campeonato mineiro|\bmineiro\b"),
+    ("gaucho", r"gauchao|campeonato gaucho"),
+    ("paranaense", r"campeonato paranaense|\bparanaense\b"),
+    ("baiano", r"baianao|campeonato baiano"),
+    ("pernambucano", r"campeonato pernambucano|\bpernambucano\b"),
+    ("cearense", r"campeonato cearense|\bcearense\b"),
+    ("goiano", r"campeonato goiano|\bgoiano\b"),
+    ("outros-estaduais",
+     r"campeonato (catarinense|paraense|potiguar|alagoano|sergipano|"
+     r"maranhense|piauiense|amazonense|brasiliense|capixaba|"
+     r"matogrossense|sul matogrossense|rondoniense|acreano|"
+     r"amapaense|roraimense|tocantinense|paraibano)|"
+     r"candanga\w*|copa do nordeste|copa verde|copa paulista|"
+     r"estadual"),
+    ("champions", r"champions league|liga dos campeoes|uefa champions"),
+    ("europa-league", r"europa league|liga europa|conference league|"
+                      r"liga conferencia"),
+    ("premier-league", r"premier league|campeonato ingles|"
+                       r"english premier"),
+    ("la-liga", r"\bla ?liga\b|campeonato espanhol"),
+    ("serie-a-italia", r"serie a italiana|campeonato italiano|"
+                       r"italian serie a|serie a tim|\bcalcio\b"),
+    ("bundesliga", r"bundesliga|campeonato alemao|german bundesliga"),
+    ("ligue-1", r"ligue 1|campeonato frances|french ligue"),
+    ("selecoes", r"copa do mundo|eliminatorias|copa america|eurocopa|"
+                 r"liga das nacoes|data fifa|selecao brasileira|"
+                 r"mundial sub ?\d+|copa do mundo sub"),
+    ("amistosos", r"amistoso"),
 ]
-_NAME_RES = [re.compile(p) for p in _NAME_PATTERNS]
-_OPEN_RES = [re.compile(p) for p in _OPEN_PATTERNS]
-
-# Título de confronto: "Flamengo x Vasco", "NBB: Corinthians x Bauru".
-_VERSUS_RE = re.compile(r"^(.{2,}?)\s+(?:x|vs\.?|versus)\s+(.{2,})$", re.I)
-# Reprise / conteúdo gravado: nunca é o jogo do dia ao vivo.
-_REPLAY_RE = re.compile(
-    r"(\bvt\b|reprise|melhores momentos|"
-    r"finais classicas|classicos|destaques|programacao|seu servidor favorito)",
-    re.I)
-# Programa de estúdio/jornalismo esportivo: não é jogo, mesmo "ao vivo".
-_STUDIO_RE = re.compile(
-    r"(sportscenter|sportv news|redacao|selecao sportv|troca de passes|"
-    r"globo esporte|radar|show da rodada|f show|mina de passe|mundo f|"
-    r"equipe f|resenha|depois do jogo|sala do esporte|esporte total|"
-    r"bandsports news|bola rolando|encontro de craques|olee|"
-    r"premier league stories|inside serie a|ecos d|momento|magazine|"
-    r"stories|sorteio|pilula|giro da rodada|ta on|sem bloqueio|"
-    r"hello la|fifa movies|herois do futuro|olheiros|maria lenk|"
-    r"na ponta dos dedos|amazing riders|circuito mundial de surfe - melhores)",
-    re.I)
-# Evento esportivo sem confronto no título (vale com "ao vivo" ou com
-# competição/etapa bem específica no título).
-_EVENT_RE = re.compile(
-    r"(formula 1|f1:|motogp|tenis|tenis de mesa|futevolei|surfe|"
-    r"circuito mundial de surfe|ufc|bare knuckle|knockout|boxe|mma|"
-    r"luta|copa do brasil|supercopa|copa do mundo|champions league|"
-    r"libertadores|sul americana|brasileirao|nba|nbb|nfl|nhl|wnba|"
-    r"soccer championship|atp finals|wta|grand slam|gp de|gp do|"
-    r"treino livre|classificacao|corrida|maratona|volei|basquete|"
-    r"handebol|futsal|rugby|golfe|skate|ciclismo|natacao|atletismo|"
-    r"diamond league)",
-    re.I)
-_LIVE_RE = re.compile(r"ao vivo", re.I)
+_LEAGUE_RES = [(key, re.compile(p)) for key, p in _LEAGUE_PATTERNS]
 
 
-def is_sports_channel(name, category):
-    """Reconhece canal de esporte por categoria e/ou padrão de nome."""
-    nname = normalize(name)
-    ncat = normalize(category)
-    if any(x in nname for x in _EXCLUDE_NAME):
-        # Exceção: categoria esportiva explícita vence a exclusão de
-        # nome (ex.: um canal "24H" dentro de ESPORTES continua fora,
-        # porque 24h é reprise; news dentro de esporte também fora).
-        return False
-    if ncat in SPORT_CATEGORIES:
-        return True
-    if any(r.search(nname) for r in _NAME_RES):
-        return True
-    if ncat in OPEN_CATEGORIES and any(r.search(nname) for r in _OPEN_RES):
-        return True
-    return False
-
-
-def clean_title(title):
-    """Nome do jogo a partir do título do EPG: tira o sufixo Ao Vivo e
-    espaços repetidos, sem inventar nada."""
-    t = re.sub(r"\s+", " ", (title or "").strip())
-    t = re.sub(r"\s*-\s*ao vivo\s*$", "", t, flags=re.I)
-    t = re.sub(r"\s*\(ao vivo\)\s*$", "", t, flags=re.I)
-    return t.strip(" -")
-
-
-def detect_game(title):
-    """Devolve o nome do jogo se o título for um jogo/evento esportivo
-    de hoje; senão None. Confronto vale por si; evento sem confronto
-    precisa ser ao vivo ou competição/etapa específica. VT (reprise) e
-    programa de estúdio nunca entram."""
-    raw = (title or "").strip()
-    if not raw:
-        return None
-    norm = normalize(raw)
-    if _REPLAY_RE.search(norm):
-        return None
-    cleaned = clean_title(raw)
-    if _VERSUS_RE.match(cleaned) and not _STUDIO_RE.search(norm):
-        return cleaned
-    if _STUDIO_RE.search(norm):
-        return None
-    if _EVENT_RE.search(norm) and (_LIVE_RE.search(norm)
-                                   or re.search(r"(formula 1|gp d|treino livre|"
-                                                r"atp finals|supercopa|"
-                                                r"copa do brasil)", norm)):
-        return cleaned
-    return None
-
-
-def classify_sport(title):
-    """Classifica o evento pelo título do EPG, na ordem: corrida,
-    lutas, basquete, vôlei, tênis, outros esportes nomeados, futebol
-    (confronto ou competição de futebol) e, por fim, outros."""
-    norm = normalize(title)
-    if re.search(r"(formula 1|\bf1\b|motogp|stock car|\bgp d|grande premio|"
-                 r"treino livre|nascar|indy|formula e|formula 2|formula 3)", norm):
-        return "corrida"
-    if re.search(r"(ufc|mma|boxe|bare knuckle|knockout|\bluta\b|combate|"
-                 r"jiu|kickboxing|muay)", norm):
-        return "ufc"
-    if re.search(r"(basquete|\bnba\b|\bnbb\b|\bwnba\b|euroliga|euroleague)", norm):
-        return "basquete"
-    if "futevolei" in norm:
-        return "outros"
-    if re.search(r"(volei|superliga|liga das nacoes)", norm):
-        return "volei"
-    if re.search(r"(tenis|\batp\b|\bwta\b|grand slam|wimbledon|roland garros)", norm):
-        return "tenis"
-    if re.search(r"(surfe|handebol|rugby|golfe|skate|ciclismo|natacao|"
-                 r"atletismo|diamond league|maratona|ginastica|judo|"
-                 r"esgrima|remo|canoagem|triatlo|beach soccer)", norm):
-        return "outros"
-    if _VERSUS_RE.match(clean_title(title)) or re.search(
-            r"(futebol|soccer|champions league|libertadores|sul americana|"
-            r"brasileirao|copa do brasil|copa do mundo|supercopa|premier league|"
-            r"la liga|serie a|bundesliga|ligue 1|futsal)", norm):
-        return "futebol"
+def classify_league(title, description=""):
+    """Liga/campeonato pelo nome da competição da API (ex.:
+    "Campeonato Inglês", "Brasileirão Série A", "Libertadores").
+    Sem nome reconhecido, devolve "outros" — o jogo continua
+    entrando se "Outros" estiver marcado, sem inventar liga."""
+    norm = normalize(f"{title or ''} {description or ''}")
+    for key, pattern in _LEAGUE_RES:
+        if pattern.search(norm):
+            return key
     return "outros"
+
+
+def clean_leagues(leagues):
+    """Valida a seleção de ligas. None (configuração antiga/sem
+    escolha) = todas marcadas, mantendo o comportamento atual.
+    Lista informada vale como está (só chaves válidas, sem repetir),
+    inclusive vazia — quem chama decide se exige ao menos uma."""
+    if leagues is None:
+        return list(DEFAULT_LEAGUES)
+    out = []
+    for key in leagues if isinstance(leagues, (list, tuple)) else []:
+        if key in LEAGUE_LABELS and key not in out:
+            out.append(key)
+    return out
+
+
+# Esportes que a API de jogos cobre (ver app/fut_api.py). Vôlei,
+# tênis e "outros" continuam no seletor por compatibilidade da
+# configuração salva, mas a API não os cobre: voltam vazios com
+# aviso, sem voltar para o EPG (decisão do Alan, 2026-12-12).
+API_SPORTS = {"futebol", "ufc", "basquete", "corrida"}
 
 
 def clean_sports(sports):
@@ -241,6 +227,10 @@ def _resolve_servers(cur, chosen):
     return [main]
 
 
+# Nome público para reaproveitar a mesma regra no Canal de jogos.
+resolve_servers = _resolve_servers
+
+
 def _quality_rank(name):
     """Prefere FHD/HD para a cópia do jogo (qualidade com
     compatibilidade); 4K só quando não há variante menor, SD por último."""
@@ -256,154 +246,291 @@ def _quality_rank(name):
     return 1
 
 
-def _channel_score(ch, guide):
-    """Desempate entre variantes do mesmo canal (SD/HD/FHD/4K) e entre
-    regionais que mostram o mesmo jogo: prefere a melhor qualidade, o
-    guia ligado direto no canal (streams.channel_id) e o nome que casa
-    exatamente com o guia."""
-    score = _quality_rank(ch["name"]) * 100
-    if (ch.get("channel_id") or "") == guide:
-        score += 40
-    if normalize_epg_name(ch["name"]) == normalize_epg_name(guide):
-        score += 30
-    ncat = normalize(ch.get("category"))
-    if ncat in SPORT_CATEGORIES:
-        score += 20
-    nname = normalize(ch["name"])
-    if "globo sp" in nname or nname.startswith("globo 4k"):
-        score += 15
-    if "[p]" in (ch["name"] or "").lower():
-        score -= 5
-    # Número menor do canal (ESPN 1 antes de ESPN 5) desempata.
-    m = re.search(r"\b(\d{1,2})\b", nname)
-    if m:
-        score -= int(m.group(1))
-    return score
+# ---------------- casamento broadcast (API) -> canal do XUI ----------------
+# O número manda: ESPN 4 só casa ESPN 4, Premiere 4 só Premiere 4,
+# SporTV 3 só SporTV 3. As únicas equivalências sem número são as
+# consagradas no Brasil (ESPN = ESPN 1, SporTV = SporTV 1) e a Globo
+# genérica, que só casa a Globo genérica/SP — nunca uma regional
+# errada. Streaming só entra se existir canal correspondente no XUI.
+_CHANNEL_ALIASES = {
+    "cazetv": "caze", "caze tv": "caze", "caze": "caze",
+    "sport tv": "sportv", "sportv": "sportv",
+    "sportynet": "sportynet", "sporty net": "sportynet",
+    "nsports": "n sports", "n sports": "n sports",
+    "bandsports": "bandsports", "band sports": "bandsports",
+    "tv globo": "globo", "rede globo": "globo", "globo": "globo",
+    "ge globo": "ge tv", "ge": "ge tv", "ge tv": "ge tv",
+    "disney": "disney plus", "disney plus": "disney plus",
+    "paramount": "paramount plus",
+    "paramount plus": "paramount plus",
+    "amazon prime": "prime video", "prime video": "prime video",
+    "apple tv plus": "apple tv", "apple tv": "apple tv",
+    "rede band": "band", "band": "band",
+    "goat": "goat", "canal goat": "goat",
+    "xsports": "xsports", "x sports": "xsports",
+    "premiere fc": "premiere fc",
+    "premiere clubes": "premiere clubes",
+    "ufc fight pass": "ufc fight pass",
+    "combate": "combate",
+    "tnt sports": "tnt sports", "tnt": "tnt",
+    "dazn": "dazn", "youtube": "youtube",
+    "onefootball": "onefootball", "one football": "onefootball",
+    "record": "record", "rede record": "record",
+    "sbt": "sbt", "space": "space",
+    "fox sports": "fox sports",
+    "nosso futebol": "nosso futebol",
+    "nosso futebol plus": "nosso futebol plus",
+}
+# Canais que nunca são o canal do jogo, mesmo parecendo pelo nome.
+_EXCLUDE_CHANNEL = (
+    "globo news", "globonews", "globoplay", "record news",
+    "sbt news", "band news", "paramount network", "radio",
+    "novelas", "24h", "sportv news", "premiere clubes",
+    "universal premiere",
+)
+_QUALITY_TOKENS = {"hd", "sd", "fhd", "fullhd", "uhd", "4k", "8k",
+                   "hdtv", "720p", "1080p", "2160p", "hevc", "h265",
+                   "h264", "leg", "legendado"}
 
 
-def _today_range(day=None):
-    day = day or datetime.now(TZ).date()
-    start = datetime.combine(day, dtime.min, TZ)
-    return day, start, start + timedelta(days=1)
+def canonical_channel_key(name):
+    """Chave canônica de canal para casar broadcast da API com o
+    canal cadastrado no XUI: sem qualidade (HD/FHD/4K), sem
+    marcador entre colchetes e com apelidos consagrados. O número
+    do canal é preservado — ele é a identidade (ESPN 4 != ESPN)."""
+    text = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", str(name or ""))
+    tokens = [t for t in normalize(text).split()
+              if t not in _QUALITY_TOKENS]
+    # "ESPN4" grudado / "PREMIERE4": separa o número do nome.
+    split_tokens = []
+    for tok in tokens:
+        match = re.match(r"^([a-z]{3,})(\d{1,2})$", tok)
+        if match:
+            split_tokens.extend(match.groups())
+        else:
+            split_tokens.append(tok)
+    key = " ".join(split_tokens).strip()
+    if key in _CHANNEL_ALIASES:
+        return _CHANNEL_ALIASES[key]
+    # Com número: apelido da base + número ("sport tv 3" -> sportv 3).
+    match = re.match(r"^(.*\D)\s+(\d{1,2})$", key)
+    if match and match.group(1).strip() in _CHANNEL_ALIASES:
+        return f"{_CHANNEL_ALIASES[match.group(1).strip()]} {match.group(2)}"
+    return key
 
 
-def jogos_preview(target, day=None, sports=None, server_ids=None):
-    """Prévia somente leitura: canais de esporte reconhecidos, jogos de
-    hoje detectados no EPG do SQL (só dos esportes selecionados),
-    quantas cópias já existem e em quais servidores as cópias serão
-    criadas. sports=None traz todos."""
+def _channel_candidates(channels, broadcast):
+    """Canais do XUI que podem ser o broadcast informado, do melhor
+    para o pior. Lista vazia = sem canal correspondente."""
+    wanted = canonical_channel_key(broadcast)
+    if not wanted:
+        return []
+    # Chaves aceitas além da exata (equivalências sem número).
+    accepted = {wanted}
+    if wanted == "espn":
+        accepted.add("espn 1")
+    elif wanted == "espn 1":
+        accepted.add("espn")
+    elif wanted == "sportv":
+        accepted.add("sportv 1")
+    elif wanted == "sportv 1":
+        accepted.add("sportv")
+    elif wanted == "globo":
+        # Globo genérica: só a genérica ou a de São Paulo.
+        accepted.add("globo sp")
+    scored = []
+    for ch in channels:
+        nname = normalize(ch.get("name"))
+        # Premiere Clubes é canal de reprise: nunca é o Premiere do
+        # jogo, nem quando o broadcast é só "Premiere".
+        if any(x in nname for x in _EXCLUDE_CHANNEL):
+            if not (wanted == "premiere clubes"
+                    and "premiere clubes" in nname):
+                continue
+        key = canonical_channel_key(ch.get("name"))
+        if key not in accepted:
+            continue
+        score = _quality_rank(ch.get("name")) * 100
+        if key == wanted:
+            score += 40
+        if wanted == "globo" and key == "globo sp":
+            score += 30
+        if "[p]" in str(ch.get("name") or "").lower():
+            score -= 5
+        scored.append((score, ch))
+    scored.sort(key=lambda item: -item[0])
+    return [ch for _score, ch in scored]
+
+
+# Preferência de broadcast para a cópia: TV numerada/aberta antes de
+# streaming, mantendo a ordem da API dentro do mesmo nível.
+def _broadcast_rank(name):
+    key = canonical_channel_key(name)
+    if re.match(r"^(premiere|espn|sportv|combate|tnt sports|"
+                r"bandsports|fox sports|dazn)( \d{1,2})?$", key):
+        return 0
+    if key in ("globo", "band", "record", "sbt") or \
+            key.startswith("globo "):
+        return 1
+    if key in ("caze", "goat", "xsports", "sportynet", "n sports",
+               "ge tv", "space", "premiere clubes", "premiere fc",
+               "nosso futebol", "nosso futebol plus",
+               "ufc fight pass"):
+        return 2
+    return 3  # streaming e demais
+
+
+def match_broadcast_channel(channels, broadcasts):
+    """Melhor (broadcast, canal do XUI) para um jogo, ou (None, None)
+    se nenhum broadcast casar com canal do XUI."""
+    ordered = sorted(enumerate(broadcasts or []),
+                     key=lambda item: (_broadcast_rank(item[1]),
+                                       item[0]))
+    for _idx, broadcast in ordered:
+        candidates = _channel_candidates(channels, broadcast)
+        if candidates:
+            return broadcast, candidates[0]
+    return None, None
+
+
+def jogos_preview(target, day=None, sports=None, server_ids=None,
+                  leagues=None, api_games=None, api_fetcher=None):
+    """Prévia somente leitura dos jogos de hoje, 100% pela API de
+    jogos (app/fut_api.py) — sem EPG do XUI e sem grade externa.
+
+    Devolve todos os jogos com transmissão conhecida dos esportes
+    selecionados (filtro de ligas aplicado ao futebol). Cada jogo
+    traz o canal de transmissão da API e, quando existe canal
+    correspondente no XUI, channel_id/channel_name do XUI e
+    mappable=True (é esse que vira cópia na categoria). Jogo sem
+    canal no XUI continua na lista para o Canal de jogos exibir
+    onde passa, marcado mappable=False.
+
+    api_games/api_fetcher são injetáveis para teste. Falha da API
+    sem cache levanta FutApiError antes de qualquer escrita.
+    """
     selected = clean_sports(sports)
-    day, start, end = _today_range(day)
+    selected_leagues = clean_leagues(leagues)
+    day = day or datetime.now(TZ).date()
+
+    if api_games is not None:
+        api_result = {"games": list(api_games), "stale": False,
+                      "fetched_at": None,
+                      "unsupported": [s for s in selected
+                                      if s not in API_SPORTS],
+                      "errors": {}, "counts": {}}
+    else:
+        from .. import fut_api
+        api_result = fut_api.games_for_day(
+            day, selected, fetcher=api_fetcher)
+
     conn = target._conn()
     try:
         with conn.cursor() as cur:
             servers = _server_rows(cur)
             selected_servers = _resolve_servers(cur, server_ids)
             cur.execute(
-                "SELECT s.id, s.stream_display_name AS name, s.stream_icon AS icon,"
-                " s.epg_id, s.channel_id, c.category_name AS category"
+                "SELECT s.id, s.stream_display_name AS name,"
+                " s.stream_icon AS icon, c.category_name AS category"
                 " FROM streams s LEFT JOIN streams_categories c"
-                " ON c.id=CAST(REPLACE(REPLACE(s.category_id,'[',''),']','') AS UNSIGNED)"
+                " ON c.id=CAST(REPLACE(REPLACE(s.category_id,'[',''),']','')"
+                " AS UNSIGNED)"
                 " WHERE s.type=1 ORDER BY s.stream_display_name")
             channels = cur.fetchall()
-            cur.execute(
-                "SELECT channel_id, title, start, end FROM epg_data"
-                " WHERE start>=%s AND start<%s ORDER BY start, channel_id",
-                (int(start.timestamp()), int(end.timestamp())))
-            programs = cur.fetchall()
             cur.execute("SELECT COUNT(*) AS n FROM streams WHERE type=1"
                         " AND notes LIKE %s", (MARKER + ":%",))
             existing = cur.fetchone()["n"]
     finally:
         target._release(conn)
 
-    sports = [c for c in channels if is_sports_channel(c["name"], c["category"])]
-    # Guia (epg_data.channel_id) -> canais de esporte candidatos.
-    by_guide = {}
-    for ch in sports:
-        guides = set()
-        if ch.get("channel_id"):
-            guides.add(ch["channel_id"])
-        by_guide.setdefault(("key", normalize_epg_name(ch["name"])), []).append(ch)
-        for g in guides:
-            by_guide.setdefault(("exact", g), []).append(ch)
-
-    def candidates(guide):
-        out = {}
-        for ch in by_guide.get(("exact", guide), []):
-            out[ch["id"]] = ch
-        for ch in by_guide.get(("key", normalize_epg_name(guide)), []):
-            out[ch["id"]] = ch
-        return list(out.values())
-
-    # Junta segmentos contíguos do mesmo título no mesmo guia (o EPG
-    # fatia alguns eventos em blocos de 1h). O último segmento de cada
-    # guia+título fica guardado, porque outros guias se intercalam na
-    # ordem por horário.
-    merged = []
-    last_segment = {}
-    for p in programs:
-        game = detect_game(p["title"])
-        if not game:
+    out_games = []
+    matched_channel_ids = set()
+    for game in api_result["games"]:
+        sport = game.get("sport")
+        if sport not in selected:
             continue
-        cands = candidates(p["channel_id"])
-        if not cands:
+        league = (classify_league(game.get("competition") or "")
+                  if sport == "futebol" else None)
+        if league is not None and league not in selected_leagues:
             continue
-        key = (p["channel_id"], normalize(game))
-        prev = last_segment.get(key)
-        if prev is not None and p["start"] <= prev["end"] + 900:
-            prev["end"] = max(prev["end"], p["end"] or p["start"])
-            continue
-        seg = {"guide": p["channel_id"], "title": game,
-               "start": p["start"], "end": p["end"] or p["start"],
-               "candidates": cands}
-        merged.append(seg)
-        last_segment[key] = seg
-
-    # Um jogo, uma cópia: mesmo horário + mesmo título em vários guias
-    # (regionais da Globo, aliases do guia) vira um item só, no melhor
-    # canal. Jogos iguais em horários diferentes continuam separados.
-    games = {}
-    for m in merged:
-        key = (m["start"], normalize(m["title"]))
-        best = max(m["candidates"], key=lambda c: _channel_score(c, m["guide"]))
-        prev = games.get(key)
-        if prev is None or _channel_score(best, m["guide"]) > prev["_score"]:
-            games[key] = {
-                "time": datetime.fromtimestamp(m["start"], TZ).strftime("%H:%M"),
-                "start": m["start"], "end": m["end"],
-                "title": m["title"],
-                "display_name": f"{datetime.fromtimestamp(m['start'], TZ).strftime('%H:%M')} - {m['title']}",
-                "channel_id": best["id"], "channel_name": best["name"],
-                "category": best.get("category") or "",
-                "guide": m["guide"], "icon": best.get("icon") or "",
-                "_score": _channel_score(best, m["guide"]),
-            }
-    out_games = sorted(games.values(), key=lambda g: (g["start"], g["title"].lower()))
-    for g in out_games:
-        g.pop("_score", None)
-        g["sport"] = classify_sport(g["title"])
-        g["sport_label"] = SPORT_LABELS[g["sport"]]
-    by_sport = {}
+        broadcasts = list(game.get("broadcasts") or [])
+        broadcast, channel = match_broadcast_channel(
+            channels, broadcasts)
+        display_broadcast = broadcast or (
+            sorted(broadcasts,
+                   key=lambda b: _broadcast_rank(b))[0]
+            if broadcasts else "")
+        if channel is not None:
+            matched_channel_ids.add(channel["id"])
+        out_games.append({
+            "time": game.get("time") or datetime.fromtimestamp(
+                game["start"], TZ).strftime("%H:%M"),
+            "start": game["start"],
+            "end": game.get("end") or game["start"] + 2 * 3600,
+            "title": game["title"],
+            "display_name": f"{game.get('time') or ''} - "
+                            f"{game['title']}".strip(" -"),
+            "channel_id": channel["id"] if channel else None,
+            "channel_name": display_broadcast,
+            "xui_channel_name": channel["name"] if channel else "",
+            "category": (channel.get("category") or "")
+                        if channel else "",
+            "icon": (channel.get("icon") or "") if channel else "",
+            "mappable": channel is not None,
+            "broadcasts": broadcasts,
+            "competition": game.get("competition") or "",
+            "status": game.get("status") or "",
+            "featured": bool(game.get("featured")),
+            "source": "api_fut",
+            "source_label": "API de jogos",
+            "sport": sport,
+            "sport_label": SPORT_LABELS.get(sport, sport),
+            "league": league,
+            "league_label": LEAGUE_LABELS.get(league, ""),
+        })
+    out_games.sort(key=lambda g: (g["start"], g["title"].lower()))
+    by_sport, by_league = {}, {}
     for g in out_games:
         by_sport[g["sport"]] = by_sport.get(g["sport"], 0) + 1
-    out_games = [g for g in out_games if g["sport"] in selected]
-    guides_today = {p["channel_id"] for p in programs}
+        if g["league"]:
+            by_league[g["league"]] = by_league.get(g["league"], 0) + 1
+    mappable = [g for g in out_games if g["mappable"]]
+    unsupported = [s for s in selected if s not in API_SPORTS]
+    note = ("Fonte: API de jogos (API Fut) — jogos de hoje com "
+            "transmissão conhecida. A categoria copia só os jogos "
+            "com canal correspondente no seu XUI.")
+    if api_result.get("stale"):
+        note += (" A API não respondeu agora; usando a última "
+                 "resposta boa guardada.")
+    if unsupported:
+        labels = ", ".join(SPORT_LABELS[s] for s in unsupported)
+        note += (f" A API não cobre {labels}: esses esportes não "
+                 "trazem jogos.")
+    if api_result.get("errors"):
+        failed = ", ".join(
+            SPORT_LABELS.get(s, s) for s in api_result["errors"])
+        note += f" Não foi possível consultar agora: {failed}."
     return {
         "date": day.isoformat(),
         "category_name": CATEGORY_NAME,
         "sports": selected,
         "games_by_sport": by_sport,
-        "sports_channels": len(sports),
+        "leagues": selected_leagues,
+        "league_options": [{"key": k, "label": v} for k, v in LEAGUES],
+        "games_by_league": by_league,
+        "sports_channels": len(matched_channel_ids),
         "total_channels": len(channels),
-        "guides_with_programming": len(guides_today),
         "existing_copies": existing,
+        "api_games": len(out_games),
+        "mappable_games": len(mappable),
+        "unmapped_games": len(out_games) - len(mappable),
+        "unsupported_sports": unsupported,
+        "api_stale": bool(api_result.get("stale")),
+        "api_errors": api_result.get("errors") or {},
         "servers": servers,
         "selected_servers": selected_servers,
         "games": out_games,
-        "note": ("Fonte: EPG que já está no SQL do XUI (epg_data). "
-                 "Guias genéricos de Premiere/PPV sem título de jogo "
-                 "não geram itens."),
+        "note": note,
     }
 
 
@@ -456,7 +583,8 @@ def jogos_clear(target):
 
 
 def jogos_apply(target, bouquet, cover_url="", limit=None, sports=None,
-                allow_empty=False, server_ids=None):
+                allow_empty=False, server_ids=None, leagues=None,
+                api_games=None, api_fetcher=None):
     """Cria a categoria de jogos do dia com cópias renomeadas dos canais
     originais e coloca as cópias no buquê escolhido. As cópias são
     registradas nos servidores escolhidos (principal e/ou
@@ -464,15 +592,23 @@ def jogos_apply(target, bouquet, cover_url="", limit=None, sports=None,
     de novo apaga só as cópias anteriores e recria a lista do dia. Tudo
     numa transação: se falhar no meio, desfaz tudo.
 
-    allow_empty é usado pelo automático diário: se hoje não houver jogo
-    detectado, as cópias de ontem são removidas e a categoria fica vazia,
-    em vez de manter uma lista vencida."""
-    preview = jogos_preview(target, sports=sports, server_ids=server_ids)
-    games = preview["games"]
+    allow_empty é usado pelo automático diário: se hoje não houver
+    jogo com canal correspondente no XUI, as cópias de ontem são
+    removidas e a categoria fica vazia, em vez de manter uma lista
+    vencida. Falha da API sem cache levanta erro na prévia, antes de
+    qualquer escrita: as cópias existentes ficam como estão."""
+    preview = jogos_preview(target, sports=sports, server_ids=server_ids,
+                            leagues=leagues, api_games=api_games,
+                            api_fetcher=api_fetcher)
+    # Só jogo com canal correspondente no XUI vira cópia.
+    games = [g for g in preview["games"]
+             if g.get("mappable", g.get("channel_id") is not None)]
     if limit:
         games = games[:max(0, int(limit))]
     if not games and not allow_empty:
-        raise ValueError("Nenhum jogo detectado hoje no EPG do XUI para os esportes selecionados.")
+        raise ValueError(
+            "Nenhum jogo de hoje na API com canal correspondente "
+            "no seu XUI para os esportes selecionados.")
     from .xui import connect
     conn = connect(target.cfg, target.password)
     try:
@@ -520,8 +656,10 @@ def jogos_apply(target, bouquet, cover_url="", limit=None, sports=None,
                 row["type"] = 1
                 row["category_id"] = f"[{cat_id}]"
                 row["stream_display_name"] = game["display_name"]
-                if cover_url:
-                    row["stream_icon"] = cover_url
+                # Capa: link customizado quando preenchido; campo vazio
+                # usa a capa padrão do sistema (não a do canal original).
+                row["stream_icon"] = ((cover_url or "").strip()
+                                      or default_cover_url())
                 row["notes"] = (f"{MARKER}:{preview['date']}:"
                                 f"orig={orig['id']}:start={game['start']}")
                 row["order"] = next_order + idx
@@ -595,6 +733,7 @@ def jogos_apply(target, bouquet, cover_url="", limit=None, sports=None,
                 "bouquet": bouquet, "bouquet_added": added,
                 "servers": chosen_servers,
                 "sports": preview["sports"],
+                "leagues": preview.get("leagues", clean_leagues(leagues)),
                 "date": preview["date"], "games": created}
     except Exception:
         try:
