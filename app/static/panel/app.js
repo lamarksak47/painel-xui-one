@@ -148,7 +148,7 @@ function show(view) {
   // dados preenchem em seguida, em vez de ficar parada na tela antiga
   // enquanto o servidor responde.
   main.innerHTML = '<div class="panel"><p class="sub">Carregando…</p></div>';
-  ({ conexao: vConexao, servidores: vServidores, filmes: () => vSync('movie'), series: () => vSync('series'), canais: () => vSync('channel'), montar: vMontar, epg: vEpg, tmdb: vTmdb, links: vLinks, linkcheck: vLinkCheck, monitor: vMonitor, serveralerts: vServerAlerts, audience: vAudience, credenciais: vCredenciais, capas: vCapas, organizar: vOrganizar, movercanais: vMoverCanais, jogos: vJogos, canaljogos: vCanalJogos, renomear: vRenomear, backup: vBackup, backuptelegram: vBackupTelegram, linhas: vLinhas, log: vLog, relatorio: vRelatorio }[view])();
+  ({ conexao: vConexao, servidores: vServidores, filmes: () => vSync('movie'), series: () => vSync('series'), canais: () => vSync('channel'), montar: vMontar, epg: vEpg, tmdb: vTmdb, links: vLinks, linkcheck: vLinkCheck, monitor: vMonitor, serveralerts: vServerAlerts, audience: vAudience, sourcequality: vSourceQuality, credenciais: vCredenciais, capas: vCapas, organizar: vOrganizar, movercanais: vMoverCanais, jogos: vJogos, canaljogos: vCanalJogos, renomear: vRenomear, backup: vBackup, backuptelegram: vBackupTelegram, linhas: vLinhas, log: vLog, relatorio: vRelatorio }[view])();
 }
 
 function stepsHtml(items) {
@@ -1722,6 +1722,73 @@ async function vAudience() {
     } catch (e) { $('#aud-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
   }
   $('#aud-period').onchange = load;
+  load();
+}
+
+/* ---------------- Qualidade das fontes ---------------- */
+/* Ranking dos fornecedores (domínio do link principal) da melhor
+   para a pior fonte: canais atendidos, quedas, canais afetados,
+   disponibilidade medida pelo monitor e selo de qualidade. */
+async function vSourceQuality() {
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Monitoramento</span>
+    <h1>Qualidade das fontes</h1>
+    <p>O ranking dos <strong>fornecedores dos seus canais</strong>, do mais estável ao que mais cai — é a tela para saber <strong>qual fonte vale o que você paga por ela</strong>. Só aparece o <strong>domínio</strong> da fonte, nunca o link com usuário e senha. As <strong>quedas</strong> vêm do histórico do Monitor de canais, e a <strong>disponibilidade</strong> é medida de verdade: percentual de verificações do monitor que responderam OK. Enquanto uma fonte não junta verificações suficientes, ela fica como <strong>coletando</strong>, sem número chutado. Mantenha o <strong>monitor ligado</strong> para os números crescerem.</p></div>
+  <div class="tool-box"><h3>Fontes acompanhadas</h3>
+    <div class="field" style="max-width:280px"><label>Período</label><select id="sq-days">
+      <option value="7">Últimos 7 dias</option>
+      <option value="30" selected>Últimos 30 dias</option></select></div>
+    <div id="sq-out" style="margin-top:12px"><p class="sub">Carregando…</p></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Quedas por dia</h3>
+    <div id="sq-chart"><p class="sub">Carregando…</p></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Ranking das fontes (melhor para pior)</h3>
+    <div id="sq-ranking"><p class="sub">Carregando…</p></div>
+    <p class="sub" style="margin-top:10px">Selo pela disponibilidade medida no período: <strong>Excelente</strong> 99,5% ou mais · <strong>Boa</strong> 98% ou mais · <strong>Instável</strong> 95% ou mais · <strong>Ruim</strong> abaixo de 95% · <strong>Coletando</strong> ainda sem verificações suficientes. Canais atendidos são os canais no monitoramento cujo link principal é daquela fonte.</p>
+  </div>`;
+  const fmtWhen = iso => iso ? new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+  const fmtPct = v => v == null ? 'coletando' : String(v).replace('.', ',') + '%';
+  const sealTag = seal => seal === 'Excelente' || seal === 'Boa'
+    ? `<span class="tag new">${esc(seal)}</span>`
+    : seal === 'Instável' ? `<span class="tag diff">${esc(seal)}</span>`
+    : seal === 'Ruim' ? `<span class="tag off">${esc(seal)}</span>`
+    : `<span class="tag same">${esc(seal)}</span>`;
+  function render(r) {
+    if (!r.has_data) {
+      $('#sq-out').innerHTML = `<div class="msg show warn">Ainda não há dados de qualidade das fontes. ${r.monitor_enabled ? 'O monitor está ligado: deixe ele rodar alguns ciclos que as fontes aparecem aqui com quedas e disponibilidade.' : 'Ligue o <strong>Monitor de canais</strong> em Monitoramento e deixe ele rodar: é ele quem testa os links e alimenta este ranking.'}</div>`;
+      $('#sq-chart').innerHTML = '<p class="sub">Sem quedas registradas no período.</p>';
+      $('#sq-ranking').innerHTML = '<p class="sub">Nenhuma fonte acompanhada ainda.</p>';
+      return;
+    }
+    $('#sq-out').innerHTML = `
+      <div class="totals" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr))">
+        <div class="total"><div class="num">${r.sources_total}</div><div class="lbl">fontes acompanhadas</div></div>
+        <div class="total"><div class="num green" style="font-size:17px;word-break:break-all">${esc(r.most_stable ? r.most_stable.domain : '—')}</div><div class="lbl">fonte mais estável${r.most_stable && r.most_stable.availability != null ? ' · ' + fmtPct(r.most_stable.availability) : ''}</div></div>
+        <div class="total"><div class="num" style="font-size:17px;word-break:break-all">${esc(r.most_falls ? r.most_falls.domain : '—')}</div><div class="lbl">${r.most_falls ? 'fonte que mais caiu · ' + r.most_falls.falls + ' queda(s)' : 'nenhuma queda no período'}</div></div>
+        <div class="total"><div class="num amber">${r.total_falls}</div><div class="lbl">quedas no período</div></div>
+      </div>
+      <p class="sub">${r.monitor_enabled ? 'Monitor de canais ligado, alimentando este ranking a cada ciclo.' : '⚠️ O Monitor de canais está <strong>desligado</strong>: os números param de crescer até você ligar de novo.'}${r.collecting_since ? ` Medição de disponibilidade desde ${fmtWhen(r.collecting_since)}.` : ''}</p>`;
+    const maxFalls = Math.max(1, ...r.chart.map(c => c.falls));
+    $('#sq-chart').innerHTML = r.total_falls
+      ? r.chart.map(c => `<div class="mon-bar-row">
+          <div class="mon-bar-label">${esc(c.label)}</div>
+          <div class="mon-bar-track"><div class="mon-bar-fill" style="width:${c.falls ? Math.max(3, Math.round(c.falls / maxFalls * 100)) : 0}%"></div></div>
+          <div class="mon-bar-value">${c.falls} queda(s)${c.worst_falls ? ` · ${c.worst_falls} da pior fonte (${esc(c.worst_domain)})` : ''}</div>
+        </div>`).join('')
+      : '<div class="msg show ok">Nenhuma queda registrada no período. 🎉</div>';
+    $('#sq-ranking').innerHTML = r.ranking.map((s, i) => `<div class="epg-row"><div>
+        <div class="title">${i + 1}. ${esc(s.domain)} ${sealTag(s.seal)}</div>
+        <div class="meta"><strong>Disponibilidade ${fmtPct(s.availability)}</strong>${s.availability == null ? ` (${s.checks} de ${r.min_checks} verificações mínimas)` : ` em ${s.checks} verificações`} · ${s.channels_is_minimum ? 'pelo menos ' : ''}${s.channels} canal(is) atendido(s) · ${s.falls} queda(s) · ${s.affected_channels} canal(is) afetado(s)${s.all_offline ? ` · ${s.all_offline} vez(es) com todas as fontes offline` : ''}${s.swaps ? ` · ${s.swaps} troca(s) para o backup` : ''} · última queda: ${s.last_fall_at ? fmtWhen(s.last_fall_at) : 'nenhuma no período'}</div>
+      </div></div>`).join('');
+  }
+  async function load() {
+    try {
+      const r = await api('/api/tools/source-quality?days=' + encodeURIComponent($('#sq-days').value));
+      render(r);
+    } catch (e) { $('#sq-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  }
+  $('#sq-days').onchange = load;
   load();
 }
 

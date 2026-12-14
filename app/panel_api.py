@@ -32,6 +32,7 @@ from .panel.jogos import (DEFAULT_SPORTS, LEAGUES, SPORT_LABELS,
 from .panel import audience as channel_audience
 from .panel import monitor as channel_monitor
 from .panel import server_alerts
+from .panel import source_quality
 from .panel.linkcheck import domain_delete, domain_preview, run_link_check
 from .panel.lines_cleanup import (lines_preview, lines_stats,
                                   run_lines_cleanup)
@@ -2049,6 +2050,19 @@ def tool_audience(period: str = "today", user=Depends(require_user)):
     return channel_audience.report(
         panel_id, period=period,
         live_rows=_audience_live_now(panel_id))
+
+
+@router.get("/api/tools/source-quality")
+def tool_source_quality(days: int = 30, user=Depends(require_user)):
+    """Ranking de qualidade das fontes: só dados deste painel.
+    Quedas antigas vêm do histórico do monitor; disponibilidade
+    vem do agregado de verificações gravado a cada ciclo."""
+    panel_id = CURRENT_PANEL_ID.get()
+    state = channel_monitor.load_state(db)
+    cfg = channel_monitor.load_config(db)
+    return source_quality.report(
+        panel_id, days=days, history=state.get("history") or [],
+        monitor_enabled=cfg["enabled"])
 
 
 # ---------------- Alertas de servidor e load balancer ----------------

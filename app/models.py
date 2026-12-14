@@ -416,6 +416,32 @@ class ChannelAudienceSample(Base):
     sampled_at = Column(DateTime, nullable=False, index=True)
 
 
+class SourceQualityHour(Base):
+    """Qualidade das fontes: agregado por hora e por domínio do
+    link principal testado pelo monitor de canais. Só domínio,
+    nunca link com usuário/senha. checks/ok_checks são as
+    verificações do monitor naquela hora (base honesta da
+    disponibilidade); falls/affected_ids são as quedas novas
+    confirmadas. Escopo sempre por panel_id, retenção de 90 dias
+    aplicada na gravação."""
+    __tablename__ = "source_quality_hours"
+    __table_args__ = (UniqueConstraint(
+        "panel_id", "domain", "hour_at",
+        name="uq_source_quality_panel_domain_hour"),)
+    id = Column(Integer, primary_key=True)
+    panel_id = Column(ForeignKey("panels.id"), index=True)
+    domain = Column(String(255), nullable=False, index=True)
+    hour_at = Column(DateTime, nullable=False, index=True)  # UTC, hora cheia
+    checks = Column(Integer, default=0)
+    ok_checks = Column(Integer, default=0)
+    channels_max = Column(Integer, default=0)
+    falls = Column(Integer, default=0)
+    all_offline = Column(Integer, default=0)
+    swaps = Column(Integer, default=0)
+    affected_ids = Column(Text, default="[]")  # JSON de ids de canais
+    cycles = Column(Integer, default=0)
+
+
 class PanelConnection(Base):
     __tablename__ = "panel_connections"
     panel_id = Column(ForeignKey("panels.id"), primary_key=True)
@@ -612,6 +638,14 @@ _SEED_RELEASE_NOTES = [
      "minutos, só com números por canal. O histórico cresce com "
      "o tempo: nas primeiras horas, o período Hoje é o que já "
      "mostra o movimento."),
+    ("qualidade-fontes-20261214",
+     "Nova tela: Qualidade das fontes",
+     "Em Monitoramento > Qualidade das fontes você vê o ranking "
+     "dos fornecedores dos seus canais, do mais estável ao que "
+     "mais cai: canais atendidos, quedas, canais afetados e "
+     "disponibilidade medida pelo monitor de canais. É a tela "
+     "para saber qual fonte vale o que você paga por ela. "
+     "Mantenha o monitor ligado para os números crescerem."),
     ("alertas-servidor-20261214",
      "Alertas de servidor e load balancer",
      "Em Monitoramento > Alertas de servidor, ligue os alertas e "

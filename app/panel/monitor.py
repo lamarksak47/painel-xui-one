@@ -35,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from . import source_quality
 from .linkcheck import host_of, mask_url, probe_link
 
 TZ = ZoneInfo("America/Sao_Paulo")
@@ -778,6 +779,40 @@ def run_cycle(db, target, panel_code="", probe=None, now=None,
             agg["all_offline"] += [c["name"] for c in all_offline_now]
             agg["source_back"] += [c["name"] for c in source_back]
             agg["alerts"] += len(alerts)
+            # Qualidade das fontes: agregado leve por domínio desta
+            # fatia (verificações ok/total = base da disponibilidade,
+            # quedas novas, canais atendidos). Só domínio, nunca o
+            # link. Falha aqui nunca quebra o ciclo do monitor.
+            try:
+                per_domain = {}
+                newly_ids = {d["id"] for d in newly_down}
+                all_off_ids = {d["id"] for d in newly_all_offline}
+                for item in chunk:
+                    sources = _sources(item)
+                    idx = _main_index(sources)
+                    main_url = sources[idx] if idx is not None else ""
+                    domain = host_of(main_url) or "sem domínio"
+                    dom = per_domain.setdefault(domain, {
+                        "checks": 0, "ok": 0, "channels": 0,
+                        "falls": 0, "affected_ids": [],
+                        "all_offline": 0, "swaps": 0})
+                    dom["checks"] += 1
+                    dom["channels"] += 1
+                    if (results.get(item["id"]) or {}).get("status") == "ok":
+                        dom["ok"] += 1
+                    if item["id"] in newly_ids:
+                        dom["falls"] += 1
+                        dom["affected_ids"].append(item["id"])
+                    if item["id"] in all_off_ids:
+                        dom["all_offline"] += 1
+                for plan in swapped:
+                    domain = plan.get("domain") or "sem domínio"
+                    if domain in per_domain:
+                        per_domain[domain]["swaps"] += 1
+                source_quality.record_cycle(
+                    getattr(db, "panel_id", None), per_domain, now=now)
+            except Exception:
+                pass
             # Fatia pronta: histórico e estado já valem na tela,
             # mesmo com o resto do ciclo ainda varrendo.
             state["channels"] = channels
