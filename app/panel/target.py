@@ -219,6 +219,29 @@ class LocalTarget:
     def tmdb_episodes(self):
         return []
 
+    def catalog_items(self):
+        """Catálogo para a Faxina (alvo local de teste): filmes e
+        séries agrupadas, sem metadados TMDB."""
+        out = []
+        for it in self.list_items("movie", limit=1000000):
+            out.append({"kind": "movie", "id": it["id"],
+                        "name": it["name"], "category": it["category"],
+                        "cover": it["icon"] or "", "plot": "",
+                        "rating": 0, "year": 0, "tmdb_id": None,
+                        "episode_ids": [], "episodes": 0})
+        series = {}
+        for it in self.list_items("series", limit=1000000):
+            name = it.get("series") or it["name"]
+            row = series.setdefault(name, {
+                "kind": "series", "id": it["id"], "name": name,
+                "category": it["category"], "cover": it["icon"] or "",
+                "plot": "", "rating": 0, "year": 0, "tmdb_id": None,
+                "episode_ids": [], "episodes": 0})
+            row["episode_ids"].append(it["id"])
+            row["episodes"] += 1
+        out.extend(series.values())
+        return out
+
     def update_streams_fields(self, rows):
         return 0
 
@@ -1002,6 +1025,87 @@ class XuiTarget:
                                 "series_cover": r["series_cover"] or ""})
                 if len(rows) < 50000:
                     break
+            return out
+        finally:
+            self._release(conn)
+
+    def catalog_items(self):
+        """Catálogo para a Faxina, somente leitura: filmes (streams
+        type=2) e séries (streams_series + ids dos episódios), com
+        categoria, capa, sinopse, nota, ano e tmdb_id. A sinopse do
+        filme mora em movie_properties (plot/description)."""
+        conn = self._conn()
+        try:
+            out = []
+            with conn.cursor() as cur:
+                last_id = 0
+                while True:
+                    cur.execute(
+                        "SELECT s.id, s.stream_display_name AS name,"
+                        " c.category_name AS category,"
+                        " s.stream_icon AS cover, s.tmdb_id, s.year,"
+                        " s.rating, s.movie_properties"
+                        " FROM streams s"
+                        " LEFT JOIN streams_categories c"
+                        " ON c.id = CAST(REPLACE(REPLACE(s.category_id,"
+                        "'[',''),']','') AS UNSIGNED)"
+                        " WHERE s.type=2 AND s.id>%s"
+                        " ORDER BY s.id LIMIT 50000", (last_id,))
+                    rows = cur.fetchall()
+                    if not rows:
+                        break
+                    for r in rows:
+                        last_id = r["id"]
+                        try:
+                            props = json.loads(
+                                r["movie_properties"] or "{}")
+                            if not isinstance(props, dict):
+                                props = {}
+                        except Exception:
+                            props = {}
+                        out.append({
+                            "kind": "movie", "id": r["id"],
+                            "name": r["name"] or "",
+                            "category": r["category"] or "",
+                            "cover": r["cover"] or props.get("cover_big")
+                                     or props.get("movie_image") or "",
+                            "plot": props.get("plot")
+                                    or props.get("description") or "",
+                            "rating": r["rating"] or props.get("rating") or 0,
+                            "year": r["year"] or 0,
+                            "tmdb_id": r["tmdb_id"],
+                            "episode_ids": [], "episodes": 0})
+                    if len(rows) < 50000:
+                        break
+                episodes = {}
+                cur.execute(
+                    "SELECT series_id, stream_id FROM streams_episodes")
+                for r in cur.fetchall():
+                    episodes.setdefault(r["series_id"], []).append(
+                        r["stream_id"])
+                cur.execute(
+                    "SELECT ss.id, ss.title AS name,"
+                    " c.category_name AS category, ss.cover,"
+                    " ss.cover_big, ss.plot, ss.rating,"
+                    " ss.release_date, ss.tmdb_id"
+                    " FROM streams_series ss"
+                    " LEFT JOIN streams_categories c"
+                    " ON c.id = CAST(REPLACE(REPLACE(ss.category_id,"
+                    "'[',''),']','') AS UNSIGNED)"
+                    " ORDER BY ss.title")
+                for r in cur.fetchall():
+                    ep_ids = episodes.get(r["id"], [])
+                    out.append({
+                        "kind": "series", "id": r["id"],
+                        "name": r["name"] or "",
+                        "category": r["category"] or "",
+                        "cover": r["cover"] or r["cover_big"] or "",
+                        "plot": r["plot"] or "",
+                        "rating": r["rating"] or 0,
+                        "year": r["release_date"] or 0,
+                        "tmdb_id": r["tmdb_id"],
+                        "episode_ids": ep_ids,
+                        "episodes": len(ep_ids)})
             return out
         finally:
             self._release(conn)

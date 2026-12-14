@@ -148,7 +148,7 @@ function show(view) {
   // dados preenchem em seguida, em vez de ficar parada na tela antiga
   // enquanto o servidor responde.
   main.innerHTML = '<div class="panel"><p class="sub">Carregando…</p></div>';
-  ({ conexao: vConexao, servidores: vServidores, filmes: () => vSync('movie'), series: () => vSync('series'), canais: () => vSync('channel'), montar: vMontar, epg: vEpg, tmdb: vTmdb, links: vLinks, linkcheck: vLinkCheck, monitor: vMonitor, serveralerts: vServerAlerts, audience: vAudience, sourcequality: vSourceQuality, credenciais: vCredenciais, capas: vCapas, organizar: vOrganizar, movercanais: vMoverCanais, jogos: vJogos, canaljogos: vCanalJogos, renomear: vRenomear, backup: vBackup, backuptelegram: vBackupTelegram, linhas: vLinhas, log: vLog, relatorio: vRelatorio }[view])();
+  ({ conexao: vConexao, servidores: vServidores, filmes: () => vSync('movie'), series: () => vSync('series'), canais: () => vSync('channel'), montar: vMontar, epg: vEpg, tmdb: vTmdb, links: vLinks, linkcheck: vLinkCheck, monitor: vMonitor, serveralerts: vServerAlerts, audience: vAudience, sourcequality: vSourceQuality, credenciais: vCredenciais, capas: vCapas, organizar: vOrganizar, movercanais: vMoverCanais, jogos: vJogos, canaljogos: vCanalJogos, renomear: vRenomear, backup: vBackup, backuptelegram: vBackupTelegram, linhas: vLinhas, faxina: vFaxina, log: vLog, relatorio: vRelatorio }[view])();
 }
 
 function stepsHtml(items) {
@@ -2187,6 +2187,168 @@ async function vMoverCanais() {
       pollJob(job.id);
     }
   } catch (e) { /* sem job anterior */ }
+}
+
+/* ---------------- Faxina do catálogo ---------------- */
+/* Varredura somente leitura que aponta duplicados prováveis, sem
+   capa/capa quebrada, sem sinopse/nota/ano. Nada apaga sozinho:
+   o cliente seleciona, confirma, ou marca manter/ignorar.
+   Full HD x 4K x cinema não é duplicidade: versões do mesmo
+   título são só informativas. */
+async function vFaxina() {
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Ferramenta</span>
+    <h1>Faxina do catálogo</h1>
+    <p>A faxina <strong>varre filmes e séries</strong> e aponta o que pode estar sujando o catálogo: <strong>duplicados prováveis, sem capa ou capa quebrada, sem sinopse, sem nota e sem ano</strong>. <strong>Nada é apagado sozinho</strong>: você seleciona os itens, confere e confirma — ou marca <strong>manter/ignorar</strong> para o item não ser apontado de novo. Mesmo filme em <strong>Full HD, 4K e cinema não é duplicidade</strong>: versões do mesmo título aparecem só como informação, nunca como sugestão de apagar.</p></div>
+  <div class="tool-box"><h3>Varredura</h3>
+    <div class="actions">
+      <button class="btn primary" id="fx-scan">Varrer o catálogo</button>
+      <button class="btn secondary" id="fx-tmdb">Abrir Correção TMDB</button>
+      <button class="btn secondary" id="fx-restore" style="display:none">Restaurar ignorados</button>
+    </div>
+    <p class="sub">A varredura roda em segundo plano e só lê o XUI (inclusive testando se as capas respondem). Pode sair da tela e voltar. Para itens sem sinopse, capa, nota ou ano, a <strong>Correção TMDB</strong> costuma resolver sem apagar nada.</p>
+    <div id="fx-out" style="margin-top:10px"></div>
+    <div id="fx-summary" style="margin-top:12px"></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Achados para você decidir</h3>
+    <div class="actions" id="fx-actions" style="display:none">
+      <button class="btn" id="fx-delete">Apagar selecionados</button>
+      <button class="btn secondary" id="fx-ignore">Manter/ignorar selecionados</button>
+      <span class="sub" id="fx-selected-count"></span>
+    </div>
+    <div id="fx-findings" style="margin-top:12px"><p class="sub">Carregando…</p></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Versões do mesmo título (só informação)</h3>
+    <div id="fx-versions"><p class="sub">Carregando…</p></div>
+  </div>`;
+  const fmtWhen = iso => iso ? new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+  const reasonOrder = ['duplicado', 'sem_capa', 'capa_quebrada', 'sem_sinopse', 'sem_nota', 'sem_ano'];
+  let timer = null;
+  let lastScan = null;
+  function selectedKeys() {
+    return [...new Set([...document.querySelectorAll('.fx-check:checked')].map(c => c.dataset.key))];
+  }
+  function updateSelected() {
+    const n = selectedKeys().length;
+    $('#fx-selected-count').textContent = n ? `${n} item(ns) selecionado(s)` : 'Nenhum item selecionado';
+    $('#fx-delete').disabled = !n;
+    $('#fx-ignore').disabled = !n;
+  }
+  function render(r) {
+    lastScan = r.last_scan;
+    $('#fx-scan').disabled = !!r.running;
+    $('#fx-restore').style.display = r.ignored_total ? '' : 'none';
+    $('#fx-restore').textContent = `Restaurar ignorados (${r.ignored_total})`;
+    const job = r.job || {};
+    const phaseLabel = { lendo: 'Lendo filmes e séries do XUI', capas: 'Testando as capas', analisando: 'Analisando duplicados e metadados', concluido: 'Concluído' };
+    if (r.running) {
+      $('#fx-summary').innerHTML = `<p class="sub"><strong>${phaseLabel[job.phase] || 'Varrendo o catálogo'}${job.total ? `: ${job.done} de ${job.total} capas (${job.percent}%)` : '…'}</strong></p>
+        <div class="progress-track"><div class="progress-fill" style="width:${job.percent || 5}%"></div></div>`;
+    } else if (!lastScan) {
+      $('#fx-summary').innerHTML = '<p class="sub">Nenhuma varredura ainda. Clique em <strong>Varrer o catálogo</strong> para ver os achados.</p>';
+      $('#fx-findings').innerHTML = '<p class="sub">Os achados aparecem aqui depois da varredura.</p>';
+      $('#fx-versions').innerHTML = '<p class="sub">As versões do mesmo título aparecem aqui depois da varredura.</p>';
+      $('#fx-actions').style.display = 'none';
+      return;
+    } else {
+      const s = lastScan;
+      $('#fx-summary').innerHTML = `
+        <div class="totals" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">
+          <div class="total"><div class="num">${s.total_items}</div><div class="lbl">itens varridos (${s.movies} filmes, ${s.series} séries)</div></div>
+          <div class="total"><div class="num ${s.findings_total ? 'amber' : 'green'}">${s.findings_total}</div><div class="lbl">achados para decidir</div></div>
+          <div class="total"><div class="num">${s.counts.duplicado || 0}</div><div class="lbl">duplicados prováveis</div></div>
+          <div class="total"><div class="num">${(s.counts.sem_capa || 0) + (s.counts.capa_quebrada || 0)}</div><div class="lbl">problemas de capa</div></div>
+        </div>
+        <p class="sub">Última varredura: ${fmtWhen(s.at)}${s.ignored_total ? ` · ${s.ignored_total} item(ns) ignorados por você (não são apontados)` : ''}${s.findings_truncated ? ' · mostrando os primeiros achados da lista; resolva e varra de novo para ver o restante' : ''}</p>`;
+    }
+    if (!lastScan) return;
+    const s = lastScan;
+    if (s.clean || !s.findings.length) {
+      $('#fx-findings').innerHTML = '<div class="msg show ok">🎉 Catálogo limpo: nenhum achado na última varredura.</div>';
+      $('#fx-actions').style.display = 'none';
+    } else {
+      $('#fx-actions').style.display = '';
+      const byKey = {};
+      s.findings.forEach(f => { byKey[f.key] = f; });
+      $('#fx-findings').innerHTML = reasonOrder.map(reason => {
+        const items = s.findings.filter(f => f.reasons.includes(reason));
+        if (!items.length) return '';
+        return `<h4 style="margin:16px 0 6px">${esc(s.reason_labels[reason] || reason)} (${items.length})</h4>` +
+          items.map(f => `<div class="epg-row"><label style="display:flex;gap:10px;align-items:flex-start;cursor:pointer">
+            <input type="checkbox" class="fx-check" data-key="${esc(f.key)}" style="margin-top:4px">
+            <span><span class="title">${esc(f.name)} <span class="tag ${f.kind === 'movie' ? 'info' : 'same'}">${f.kind === 'movie' ? 'filme' : 'série' + (f.episodes ? ' · ' + f.episodes + ' episódio(s)' : '')}</span></span>
+            <span class="meta" style="display:block">${esc(f.category)} · qualidade: ${esc(f.quality)}${f.year ? ' · ' + f.year : ''}${f.rating ? ' · nota ' + String(f.rating).replace('.', ',') : ''} · motivos: ${f.reasons.map(x => esc(s.reason_labels[x] || x)).join(', ')}${f.duplicate_group ? `<br>Grupo com ${f.duplicate_group.count} itens equivalentes${f.duplicate_group.others.length ? ': ' + f.duplicate_group.others.map(esc).join(' · ') : ''}` : ''}</span></span>
+          </label></div>`).join('');
+      }).join('');
+      document.querySelectorAll('.fx-check').forEach(c => {
+        c.onchange = () => {
+          document.querySelectorAll(`.fx-check[data-key="${CSS.escape(c.dataset.key)}"]`)
+            .forEach(other => { other.checked = c.checked; });
+          updateSelected();
+        };
+      });
+      updateSelected();
+    }
+    $('#fx-versions').innerHTML = s.versions && s.versions.length
+      ? '<p class="sub">Estes títulos existem em mais de uma qualidade. Isso é normal e <strong>não é duplicidade</strong> — ficam aqui só para você saber.</p>' +
+        s.versions.map(v => `<div class="epg-row"><div>
+          <div class="title">${esc(v.name)}</div>
+          <div class="meta">Versões: ${v.items.map(i => `${esc(i.quality)} (${esc(i.category)})`).join(' · ')}</div>
+        </div></div>`).join('')
+      : '<p class="sub">Nenhum título em versões de qualidade diferentes na última varredura.</p>';
+  }
+  async function load() {
+    try {
+      const r = await api('/api/tools/catalog-cleanup');
+      render(r);
+      if (r.running && !timer) timer = setInterval(load, 3000);
+      else if (!r.running && timer) { clearInterval(timer); timer = null; }
+    } catch (e) { $('#fx-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  }
+  $('#fx-scan').onclick = async () => {
+    $('#fx-scan').disabled = true;
+    try {
+      await api('/api/tools/catalog-cleanup/scan', { method: 'POST', body: '{}' });
+      $('#fx-out').innerHTML = '<p class="sub">Varrendo o catálogo em segundo plano — pode sair da tela e voltar. Nada será apagado.</p>';
+      load();
+    } catch (e) { $('#fx-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; $('#fx-scan').disabled = false; }
+  };
+  $('#fx-tmdb').onclick = () => show('tmdb');
+  $('#fx-restore').onclick = async () => {
+    if (!confirm('Restaurar os itens ignorados? Eles voltam a poder ser apontados na próxima varredura. Nada é apagado.')) return;
+    try {
+      await api('/api/tools/catalog-cleanup/restore-ignored', { method: 'POST', body: '{}' });
+      $('#fx-out').innerHTML = '<div class="msg show ok">Ignorados restaurados. Varra o catálogo de novo para vê-los.</div>';
+      load();
+    } catch (e) { $('#fx-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  $('#fx-ignore').onclick = async () => {
+    const keys = selectedKeys();
+    if (!keys.length) return;
+    const byKey = {};
+    (lastScan.findings || []).forEach(f => { byKey[f.key] = f; });
+    try {
+      const r = await api('/api/tools/catalog-cleanup/ignore', { method: 'POST', body: JSON.stringify({ items: keys.map(k => ({ key: k, name: byKey[k] ? byKey[k].name : '' })) }) });
+      $('#fx-out').innerHTML = `<div class="msg show ok">${r.added} item(ns) marcados como manter/ignorar. Varra de novo para atualizar a lista.</div>`;
+      load();
+    } catch (e) { $('#fx-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  $('#fx-delete').onclick = async () => {
+    const keys = selectedKeys();
+    if (!keys.length) return;
+    const byKey = {};
+    (lastScan.findings || []).forEach(f => { byKey[f.key] = f; });
+    const names = keys.map(k => byKey[k] ? `${byKey[k].name} (${byKey[k].kind === 'movie' ? 'filme' : 'série'})` : k);
+    const preview = names.slice(0, 10).join('\n• ') + (names.length > 10 ? `\n…e mais ${names.length - 10}` : '');
+    if (!confirm(`Apagar ${keys.length} item(ns) selecionado(s) do XUI?\n\n• ${preview}\n\nSérie apaga junto os episódios dela. Os itens saem dos buquês e não têm volta pelo painel.`)) return;
+    $('#fx-delete').disabled = true;
+    try {
+      const r = await api('/api/tools/catalog-cleanup/delete', { method: 'POST', body: JSON.stringify({ keys, confirm: true }) });
+      $('#fx-out').innerHTML = `<div class="msg show ok">${r.deleted} item(ns) apagados, só os que você selecionou e confirmou.${r.missing ? ` ${r.missing} já não existiam e foram pulados.` : ''}</div>`;
+      load();
+    } catch (e) { $('#fx-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; updateSelected(); }
+  };
+  load();
 }
 
 /* ---------------- Limpeza de linhas ---------------- */

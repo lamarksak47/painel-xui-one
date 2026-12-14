@@ -646,6 +646,13 @@ _SEED_RELEASE_NOTES = [
      "disponibilidade medida pelo monitor de canais. É a tela "
      "para saber qual fonte vale o que você paga por ela. "
      "Mantenha o monitor ligado para os números crescerem."),
+    ("faxina-catalogo-20261214",
+     "Nova ferramenta: Faxina do catálogo",
+     "Em Ferramentas > Faxina do catálogo, a varredura aponta "
+     "duplicados prováveis, itens sem capa ou com capa quebrada, "
+     "sem sinopse, sem nota e sem ano. Nada é apagado sozinho: "
+     "você seleciona, confere e confirma, ou marca manter/ignorar. "
+     "Mesmo filme em Full HD, 4K e cinema não é duplicidade."),
     ("alertas-servidor-20261214",
      "Alertas de servidor e load balancer",
      "Em Monitoramento > Alertas de servidor, ligue os alertas e "

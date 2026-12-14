@@ -32,6 +32,7 @@ from .panel.jogos import (DEFAULT_SPORTS, LEAGUES, SPORT_LABELS,
 from .panel import audience as channel_audience
 from .panel import monitor as channel_monitor
 from .panel import server_alerts
+from .panel import catalog_cleanup
 from .panel import source_quality
 from .panel.linkcheck import domain_delete, domain_preview, run_link_check
 from .panel.lines_cleanup import (lines_preview, lines_stats,
@@ -100,6 +101,7 @@ _HEAVY_LABELS = {
     "move-channels": "mover canais de servidor",
     "channel-monitor": "monitor de canais",
     "server-alerts": "alertas de servidor",
+    "catalog-cleanup": "faxina do catálogo",
 }
 
 
@@ -2063,6 +2065,95 @@ def tool_source_quality(days: int = 30, user=Depends(require_user)):
     return source_quality.report(
         panel_id, days=days, history=state.get("history") or [],
         monitor_enabled=cfg["enabled"])
+
+
+# ---------------- Faxina do catálogo ----------------
+# Varredura somente leitura em segundo plano; apagar só com
+# seleção + confirmação do cliente. Nada é apagado sozinho.
+@router.get("/api/tools/catalog-cleanup")
+def tool_catalog_cleanup_status(user=Depends(require_user)):
+    job = db.running_job("catalog-cleanup")
+    return {"last_scan": catalog_cleanup.load_last_scan(db),
+            "ignored_total": len(catalog_cleanup.load_ignored(db)),
+            "running": bool(job),
+            "job": job}
+
+
+@router.post("/api/tools/catalog-cleanup/scan")
+async def tool_catalog_cleanup_scan(req: Request,
+                                    user=Depends(require_user)):
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    _guard_heavy(body, _heavy_label("catalog-cleanup"),
+                 hard_kinds=("catalog-cleanup",),
+                 hard_message="A faxina já está varrendo o catálogo. "
+                              "Aguarde terminar.")
+    target, _ = get_target()
+    job_id = f"catalog-cleanup-{secrets.token_hex(4)}"
+    db.save_job(job_id, "catalog-cleanup", "", "running", {
+        "tool": "catalog-cleanup", "job_id": job_id,
+        "kind": "catalog-cleanup", "status": "running",
+        "phase": "lendo", "done": 0, "total": 0, "percent": 0})
+    panel_id = CURRENT_PANEL_ID.get()
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        try:
+            catalog_cleanup.run_scan(db, target, job_id=job_id)
+        except Exception as exc:  # noqa: BLE001
+            db.log(f"Faxina do catálogo ERRO: {_sanitize(exc)}",
+                   level="error", job_id=job_id)
+            try:
+                db.save_job(job_id, "catalog-cleanup", "", "error", {
+                    "tool": "catalog-cleanup", "job_id": job_id,
+                    "kind": "catalog-cleanup", "status": "error",
+                    "error": _sanitize(exc)})
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"job_id": job_id, "status": "running"}
+
+
+@router.post("/api/tools/catalog-cleanup/ignore")
+async def tool_catalog_cleanup_ignore(req: Request,
+                                      user=Depends(require_user)):
+    body = await req.json()
+    return {"ok": True,
+            **catalog_cleanup.ignore_items(db, body.get("items") or [])}
+
+
+@router.post("/api/tools/catalog-cleanup/restore-ignored")
+async def tool_catalog_cleanup_restore(req: Request,
+                                       user=Depends(require_user)):
+    return {"ok": True, **catalog_cleanup.restore_ignored(db)}
+
+
+@router.post("/api/tools/catalog-cleanup/delete")
+async def tool_catalog_cleanup_delete(req: Request,
+                                      user=Depends(require_user)):
+    """Apagar selecionados: exige confirmação explícita do cliente
+    no corpo (confirm=true) além da seleção. Sem isso, nada sai."""
+    body = await req.json()
+    if body.get("confirm") is not True:
+        raise HTTPException(
+            400, "Confirme a exclusão para apagar os itens "
+                 "selecionados. Nada foi apagado.")
+    _guard_heavy(body, _heavy_label("catalog-cleanup"),
+                 hard_kinds=("catalog-cleanup",),
+                 hard_message="A faxina está varrendo o catálogo. "
+                              "Aguarde terminar para apagar.")
+    target, _ = get_target()
+    try:
+        return {"ok": True, **catalog_cleanup.delete_selected(
+            db, target, body.get("keys") or [])}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            400, f"Não foi possível apagar: {_sanitize(exc)}")
 
 
 # ---------------- Alertas de servidor e load balancer ----------------
