@@ -4,7 +4,7 @@ const money = cents => (cents/100).toLocaleString('pt-BR',{style:'currency',curr
 const fmtDate = iso => iso ? new Date(iso).toLocaleDateString('pt-BR') : '—';
 const STATUS = {active:'Ativo',expiring:'Perto de vencer',expired:'Vencido',blocked:'Bloqueado',pending:'Aguardando pagamento',paid:'Pago',cancelled:'Cancelado',failed:'Falhou'};
 let PLANS = [], ME = null, PAY = null, payTimer = null, payPoll = null;
-let CONFIRM_TOKEN = '', RESET_TOKEN = '';
+let CONFIRM_TOKEN = '', RESET_TOKEN = '', REFERRAL = null;
 
 async function api(path, opts={}) {
   const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
@@ -75,6 +75,7 @@ function renderPayment() {
   $('#pay-title').textContent = p.kind === 'renewal' ? 'Renovação por Pix' : 'Pagamento Pix';
   $('#pay-summary').innerHTML =
     `Plano <b>${esc(p.plan_name)}</b> · ${p.period_days} dias · <b>${money(p.amount_cents)}</b>` +
+    (p.discount_cents ? `<br>Desconto de indicação aplicado: de ${money(p.original_amount_cents)} por <b>${money(p.amount_cents)}</b>` : '') +
     (p.panel_code ? `<br>Painel ${esc(p.panel_code)}` : '');
   $('#pay-qr').innerHTML = p.pix_qr_base64
     ? `<img alt="QR Code Pix" width="240" height="240" src="data:image/png;base64,${esc(p.pix_qr_base64)}">` : '';
@@ -174,6 +175,7 @@ function renderAccount() {
         <button class="btn secondary small" onclick="resetPanelPassword(${p.id})">Redefinir senha</button>
       </div>
       <label style="display:block;margin-top:14px">Renovar com o plano</label>
+      ${REFERRAL && REFERRAL.discounts_available ? `<p class="muted" style="margin:4px 0">Você tem desconto de indicação de ${REFERRAL.next_discount_percent}%: ele entra sozinho no valor desta renovação.</p>` : ''}
       <div class="row"><select id="renew-plan-${p.id}" style="flex:1;margin:0">
         ${PLANS.map(pl=>`<option value="${pl.id}">${esc(pl.name)} — ${money(pl.price_cents)} / ${pl.period_days} dias</option>`).join('')}
       </select><button class="btn small" onclick="renewPanel(${p.id})">Renovar</button></div>
@@ -188,17 +190,51 @@ function renderAccount() {
       ? `<button class="btn small" onclick="openPaymentById(${p.id})">Pagar Pix</button>` : ''}</td></tr>`).join('')
     || '<tr><td colspan="6" class="muted">Nenhum pagamento ainda.</td></tr>';
 }
+const REF_STATUS = {available:'Disponível',reserved:'Reservado numa cobrança',used:'Usado'};
+function renderReferral() {
+  if (!REFERRAL) return;
+  $('#referral-rule').innerHTML =
+    `Indique o AlpSync pelo seu link: cada cliente que se cadastrar e <b>comprar</b> pelo seu link te dá <b>${REFERRAL.percent}% de desconto</b> na sua próxima renovação. O desconto entra sozinho no valor da renovação, um por vez.` +
+    (REFERRAL.discounts_available
+      ? `<br><b>Você tem ${REFERRAL.discounts_available} desconto(s) de ${REFERRAL.next_discount_percent}% disponível(is)</b> para a próxima renovação.`
+      : '');
+  $('#referral-link').value = REFERRAL.link;
+  const stat = (n, label) => `<div class="stat"><b>${n}</b><span>${label}</span></div>`;
+  $('#referral-stats').innerHTML =
+    stat(REFERRAL.registered, 'Cadastraram pelo seu link') +
+    stat(REFERRAL.purchased, 'Compraram') +
+    stat(REFERRAL.discounts_available, 'Descontos disponíveis') +
+    stat(REFERRAL.discounts_used, 'Descontos usados');
+  $('#referral-history').innerHTML = REFERRAL.history.map(h => `<tr>
+    <td>${esc(h.name)}</td><td>${fmtDate(h.registered_at)}</td>
+    <td>${h.purchased ? 'Comprou' : 'Só cadastrou'}</td>
+    <td>${h.discount_percent ? h.discount_percent + '% · ' + (REF_STATUS[h.discount_status] || h.discount_status) : '—'}</td></tr>`).join('')
+    || '<tr><td colspan="4" class="muted">Ninguém se cadastrou pelo seu link ainda. Compartilhe!</td></tr>';
+}
+async function loadReferral() {
+  try { REFERRAL = await api('/api/account/referrals'); renderReferral(); if (ME) renderAccount(); }
+  catch (e) { /* seção fica no carregando */ }
+}
+$('#referral-copy').addEventListener('click', async () => {
+  const link = $('#referral-link').value;
+  try { await navigator.clipboard.writeText(link); }
+  catch (e) { $('#referral-link').select(); document.execCommand('copy'); }
+  $('#account-msg').textContent = 'Link de indicação copiado. Compartilhe com quem você quer indicar!';
+});
 async function loadAccount() {
   ME = await api('/api/account/me');
   renderAccount();
+  loadReferral();
   $('#nav-auth').innerHTML = '<button class="btn small" onclick="showView(\'account\')">Minha área</button>';
 }
 $('#register-form').addEventListener('submit', async e => {
   e.preventDefault(); $('#register-error').textContent = '';
   const payload = {name:$('#reg-name').value, email:$('#reg-email').value,
-    cpf:$('#reg-cpf').value, whatsapp:$('#reg-whats').value, password:$('#reg-pass').value};
+    cpf:$('#reg-cpf').value, whatsapp:$('#reg-whats').value, password:$('#reg-pass').value,
+    referral_code: localStorage.getItem('alpsync_ref') || ''};
   try {
     const r = await api('/api/account/register', {method:'POST', body:JSON.stringify(payload)});
+    localStorage.removeItem('alpsync_ref');
     await api('/api/account/login', {method:'POST', body:JSON.stringify({email:payload.email, password:payload.password})});
     await loadAccount(); showView('account');
     $('#account-msg').textContent = r.message || 'Conta criada.';
@@ -265,10 +301,16 @@ $('#profile-form').addEventListener('submit', async e => {
   const params = new URLSearchParams(location.search);
   CONFIRM_TOKEN = params.get('confirm_token') || '';
   RESET_TOKEN = params.get('reset_token') || '';
-  if (CONFIRM_TOKEN || RESET_TOKEN)
+  // Link de indicação (?ref=codigo): guarda o código e abre o cadastro.
+  const refCode = (params.get('ref') || '').trim().toLowerCase();
+  if (refCode) localStorage.setItem('alpsync_ref', refCode);
+  if (localStorage.getItem('alpsync_ref'))
+    $('#register-referral-note').classList.remove('hidden');
+  if (CONFIRM_TOKEN || RESET_TOKEN || refCode)
     history.replaceState(null, '', location.pathname);
   await loadPlans();
   try { await loadAccount(); } catch (e) { /* visitante */ }
   if (CONFIRM_TOKEN) showView('confirm');
   else if (RESET_TOKEN) showView('reset');
+  else if (refCode && !ME) showView('register');
 })();

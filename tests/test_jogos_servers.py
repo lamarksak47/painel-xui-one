@@ -109,7 +109,7 @@ def _apply(monkeypatch, server_ids="keep"):
     monkeypatch.setattr(xui, "connect", lambda cfg, password: fake)
     monkeypatch.setattr(
         jogos, "jogos_preview",
-        lambda target, sports=None, server_ids=None: {
+        lambda target, sports=None, server_ids=None, **kw: {
             "date": "2026-12-12", "sports": ["futebol"],
             "games": [{"channel_id": 555, "display_name": "14:20 - A x B",
                        "start": 1797109800}],

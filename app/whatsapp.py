@@ -310,6 +310,13 @@ DEFAULT_TEMPLATES = {
         "Escaneie o QR Code ou use o Pix copia e cola da próxima "
         "mensagem. Assim que o pagamento for confirmado, a liberação "
         "é automática."),
+    "referral_discount": (
+        "Olá, {primeiro_nome}! 🎉 Um cliente indicado por você "
+        "comprou o AlpSync!\n\n"
+        "Você ganhou {percentual}% de desconto na sua próxima "
+        "renovação. O desconto entra sozinho no valor quando você "
+        "renovar pela área do cliente ({link_renovacao}).\n\n"
+        "Continue indicando pelo seu link na área do cliente!"),
     "warn_5": (
         "Olá, {primeiro_nome}! ⏰ Seu painel AlpSync vence em {dias} "
         "dias ({vencimento}).\n\nPainel: {painel}\n\n"
@@ -346,6 +353,7 @@ TEMPLATE_LABELS = {
     "welcome": "Compra confirmada / boas-vindas",
     "pix_charge": "Cobrança Pix (legenda do QR Code)",
     "renewed": "Renovação confirmada",
+    "referral_discount": "Desconto de indicação ganho",
     "warn_5": "Aviso — 5 dias antes",
     "warn_3": "Aviso — 3 dias antes",
     "warn_1": "Aviso — 1 dia antes",
@@ -354,6 +362,7 @@ TEMPLATE_LABELS = {
 }
 TEMPLATE_PLACEHOLDERS = ["nome", "primeiro_nome", "painel", "codigo",
                          "vencimento", "valor", "plano", "dias",
+                         "percentual",
                          "link_renovacao", "pix_copia_e_cola"]
 
 
@@ -394,6 +403,7 @@ def _context(account, panel, payment=None, plan=None, payload=None,
         "valor": _fmt_money(amount_cents) if amount_cents else "",
         "plano": (plan.name if plan else payload.get("plan_name") or ""),
         "dias": str(dias),
+        "percentual": str(payload.get("percent") or ""),
         "link_renovacao": _client_area_url(),
         "pix_copia_e_cola": (payment.pix_qr_code if payment
                              and payment.pix_qr_code
@@ -429,6 +439,30 @@ def _build_messages(s, msg: MessageLog) -> list:
             raise ValueError("Painel da mensagem não encontrado.")
         return [("text", render_template(
             marco, _context(account, panel)))]
+
+    if marco in ("channel_alert", "channel_recovered", "channel_swap",
+              "channel_all_offline", "channel_source_back",
+              "server_alert", "server_recovered"):
+        # Alerta do monitoramento: texto pronto no payload,
+        # para o WhatsApp do dono do painel.
+        try:
+            payload = json.loads(msg.payload or "{}")
+        except Exception:
+            payload = {}
+        text = (payload.get("text") or "").strip()
+        if not text:
+            raise _Skip("alerta do monitor sem texto; não enviado")
+        return [("text", text)]
+
+    if marco == "referral_discount":
+        if not account:
+            raise ValueError("Conta da mensagem não encontrada.")
+        try:
+            payload = json.loads(msg.payload or "{}")
+        except Exception:
+            payload = {}
+        return [("text", render_template(
+            marco, _context(account, None, payload=payload)))]
 
     if marco == "pix_charge":
         return _build_pix_messages(s, msg, account, panel)

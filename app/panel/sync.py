@@ -1124,6 +1124,48 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
 
 
 def report_text(summary: dict) -> str:
+    if str(summary.get("kind") or "").startswith("tmdb-"):
+        label = "filmes" if summary["kind"] == "tmdb-movie" else "séries"
+        lines = [f"Relatório da Correção TMDB — {label}",
+                 f"Job: {summary['job_id']}",
+                 f"Total no XUI: {summary.get('total_all', 0)} | "
+                 f"com falta: {summary.get('missing', 0)} | "
+                 f"completos: {summary.get('complete', 0)}"]
+        if summary["kind"] == "tmdb-series":
+            lines.append(
+                f"Episódios: {summary.get('episodes_total', 0)} no total | "
+                f"{summary.get('episodes_missing', 0)} com falta | "
+                f"{summary.get('episodes_corrected', 0)} corrigidos")
+        lines.append(
+            f"Processados: {summary.get('processed', 0)}/{summary.get('total', 0)} | "
+            f"Corrigidos: {summary.get('corrected', 0)} | "
+            f"Não encontrados no TMDB: {summary.get('not_found', 0)} | "
+            f"Erros: {summary.get('errors', 0)} | "
+            f"Sem alteração: {summary.get('unchanged', 0)}")
+        if summary.get("series_corrected"):
+            lines.append("")
+            lines.append("Corrigido por série:")
+            for e in summary["series_corrected"]:
+                parts = []
+                if e.get("series"):
+                    parts.append("série")
+                if e.get("episodes"):
+                    parts.append(f"{e['episodes']} episódio(s)")
+                lines.append(f"› {e['name']} ({', '.join(parts)})")
+            if summary.get("series_overflow"):
+                lines.append(f"(+ {summary['series_overflow']} outras séries)")
+        if summary.get("not_found_examples"):
+            lines.append("")
+            lines.append("Não encontrados no TMDB (exemplos):")
+            lines.extend(f"• {n}" for n in summary["not_found_examples"])
+        if summary.get("error_examples"):
+            lines.append("")
+            lines.append("Erros (exemplos):")
+            lines.extend(f"• {n}" for n in summary["error_examples"])
+        if summary.get("details"):
+            lines.append("")
+            lines.extend(summary["details"])
+        return "\n".join(lines) + "\n"
     lines = [f"Relatório de sincronia — {summary['kind']} (buquê: {summary['bouquet'] or 'todos'})",
              f"Job: {summary['job_id']}",
              f"Quantidade na lista M3U: {summary['m3u_qty']}",

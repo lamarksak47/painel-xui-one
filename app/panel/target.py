@@ -59,6 +59,12 @@ class LocalTarget:
         rows = self.db.conn.execute(q, args).fetchall()
         return [self._row(r) for r in rows]
 
+    def monitor_scope(self):
+        return None
+
+    def audience_now(self):
+        return None
+
     @staticmethod
     def _row(r):
         return {"id": r["id"], "type": r["type"], "category": r["category"],
@@ -201,6 +207,22 @@ class LocalTarget:
         return None
 
     def update_series_row(self, series_id, fields):
+        return 0
+
+    # -- Correção TMDB no alvo local: sem tabelas do XUI, sem efeito --
+    def tmdb_movies(self):
+        return []
+
+    def tmdb_series(self):
+        return []
+
+    def tmdb_episodes(self):
+        return []
+
+    def update_streams_fields(self, rows):
+        return 0
+
+    def update_series_fields(self, rows):
         return 0
 
     def bouquet_get(self, name):
@@ -427,6 +449,94 @@ class XuiTarget:
                                 "name": r["name"], "icon": r["icon"], "source": src,
                                 "epg_id": r["epg_id"], "series": "", "season": 0, "episode": 0})
                 return out
+        finally:
+            self._release(conn)
+
+
+    def monitor_scope(self):
+        """Quem está assistido/online agora, somente leitura.
+
+        Conferido no XUI real (2026-12-14): lines_live.stream_id
+        liga direto ao canal que o cliente está assistindo (69
+        canais, 99 conexões na leitura) e streams_servers.pid
+        marca o canal rodando no servidor (433 canais; os
+        não-on-demand ficam sempre rodando e os on-demand sobem
+        no clique). Assistido sem pid = cliente clicou e o canal
+        não startou. Só ids de canal saem daqui — nenhum dado do
+        cliente final. Instalação sem uma das tabelas/colunas
+        devolve só o sinal que existir."""
+        conn = self._conn()
+        try:
+            watched, online, signals = set(), set(), []
+            with conn.cursor() as cur:
+                def columns(table):
+                    try:
+                        cur.execute(f"SHOW COLUMNS FROM {table}")
+                        return {r["Field"] for r in cur.fetchall()}
+                    except Exception:
+                        return set()
+                if "stream_id" in columns("lines_live"):
+                    cur.execute(
+                        "SELECT DISTINCT ll.stream_id AS id"
+                        " FROM lines_live ll"
+                        " JOIN streams s ON s.id = ll.stream_id"
+                        " AND s.type = 1"
+                        " WHERE ll.stream_id IS NOT NULL")
+                    watched = {int(r["id"]) for r in cur.fetchall()}
+                    signals.append("assistidos")
+                ss_cols = columns("streams_servers")
+                if {"stream_id", "pid"} <= ss_cols:
+                    cur.execute(
+                        "SELECT DISTINCT ss.stream_id AS id"
+                        " FROM streams_servers ss"
+                        " JOIN streams s ON s.id = ss.stream_id"
+                        " AND s.type = 1"
+                        " WHERE ss.pid IS NOT NULL AND ss.pid <> 0")
+                    online = {int(r["id"]) for r in cur.fetchall()}
+                    signals.append("online")
+            return {"watched_ids": watched, "online_ids": online,
+                    "signals": signals}
+        finally:
+            self._release(conn)
+
+    def audience_now(self):
+        """Espectadores por canal ao vivo AGORA, somente leitura.
+
+        Mesma fonte conferida no XUI real para o monitor
+        (2026-12-14): cada linha de lines_live é uma conexão e
+        stream_id é o canal assistido. Aqui só sai a contagem
+        agregada por canal (nome + categoria + quantos), nenhum
+        dado do cliente final. Instalação sem lines_live/stream_id
+        devolve None (sem fonte), nunca número inventado."""
+        conn = self._conn()
+        try:
+            with conn.cursor() as cur:
+                try:
+                    cur.execute("SHOW COLUMNS FROM lines_live")
+                    cols = {r["Field"] for r in cur.fetchall()}
+                except Exception:
+                    return None
+                if "stream_id" not in cols:
+                    return None
+                cur.execute(
+                    "SELECT ll.stream_id AS id,"
+                    " s.stream_display_name AS name,"
+                    " c.category_name AS category,"
+                    " COUNT(*) AS viewers"
+                    " FROM lines_live ll"
+                    " JOIN streams s ON s.id = ll.stream_id"
+                    " AND s.type = 1"
+                    " LEFT JOIN streams_categories c"
+                    " ON c.id = CAST(REPLACE(REPLACE(s.category_id,"
+                    "'[',''),']','') AS UNSIGNED)"
+                    " WHERE ll.stream_id IS NOT NULL"
+                    " GROUP BY ll.stream_id, s.stream_display_name,"
+                    " c.category_name"
+                    " ORDER BY viewers DESC")
+                return [{"id": int(r["id"]), "name": r["name"] or "",
+                         "category": r["category"] or "",
+                         "viewers": int(r["viewers"])}
+                        for r in cur.fetchall()]
         finally:
             self._release(conn)
 
@@ -800,6 +910,151 @@ class XuiTarget:
         finally:
             self._release(conn)
 
+    # -- Correção TMDB: leitura e escrita só dos campos de metadados --
+    def tmdb_movies(self):
+        """Todos os filmes com os campos que a Correção TMDB avalia."""
+        conn = self._conn()
+        try:
+            out, last_id = [], 0
+            while True:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id, stream_display_name, stream_icon, tmdb_id,"
+                        " year, rating, movie_properties FROM streams"
+                        " WHERE type=2 AND id>%s ORDER BY id LIMIT 50000",
+                        (last_id,))
+                    rows = cur.fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    last_id = r["id"]
+                    out.append({"id": r["id"], "name": r["stream_display_name"] or "",
+                                "icon": r["stream_icon"] or "",
+                                "tmdb_id": r["tmdb_id"], "year": r["year"],
+                                "rating": r["rating"] or 0,
+                                "movie_properties": r["movie_properties"] or ""})
+                if len(rows) < 50000:
+                    break
+            return out
+        finally:
+            self._release(conn)
+
+    def tmdb_series(self):
+        """Todas as séries (streams_series) com os campos de metadados."""
+        conn = self._conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, title, cover, cover_big, tmdb_id, plot, genre,"
+                    " cast, rating, director, release_date, episode_run_time,"
+                    " backdrop_path, youtube_trailer FROM streams_series"
+                    " ORDER BY id")
+                return [{"id": r["id"], "title": r["title"] or "",
+                         "cover": r["cover"] or "", "cover_big": r["cover_big"] or "",
+                         "tmdb_id": r["tmdb_id"], "plot": r["plot"] or "",
+                         "genre": r["genre"] or "", "cast": r["cast"] or "",
+                         "rating": r["rating"] or 0,
+                         "director": r["director"] or "",
+                         "release_date": r["release_date"] or "",
+                         "episode_run_time": r["episode_run_time"] or 0,
+                         "backdrop_path": r["backdrop_path"] or "",
+                         "youtube_trailer": r["youtube_trailer"] or ""}
+                        for r in cur.fetchall()]
+        finally:
+            self._release(conn)
+
+    def tmdb_episodes(self):
+        """Episódios vinculados (streams_episodes + streams type=5) com
+        temporada/número do banco e os metadados atuais do episódio."""
+        conn = self._conn()
+        try:
+            out, last_id = [], 0
+            while True:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT se.id AS link_id, se.series_id, se.season_num,"
+                        " se.episode_num, s.id AS stream_id,"
+                        " s.stream_display_name, s.stream_icon, s.tmdb_id,"
+                        " s.year, s.rating, s.movie_properties,"
+                        " ss.title AS series_title, ss.tmdb_id AS series_tmdb_id,"
+                        " ss.cover AS series_cover"
+                        " FROM streams_episodes se"
+                        " JOIN streams s ON s.id = se.stream_id AND s.type=5"
+                        " LEFT JOIN streams_series ss ON ss.id = se.series_id"
+                        " WHERE se.id>%s ORDER BY se.id LIMIT 50000",
+                        (last_id,))
+                    rows = cur.fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    last_id = r["link_id"]
+                    out.append({"stream_id": r["stream_id"],
+                                "series_id": r["series_id"],
+                                "season": r["season_num"] or 0,
+                                "episode": r["episode_num"] or 0,
+                                "name": r["stream_display_name"] or "",
+                                "icon": r["stream_icon"] or "",
+                                "tmdb_id": r["tmdb_id"], "year": r["year"],
+                                "rating": r["rating"] or 0,
+                                "movie_properties": r["movie_properties"] or "",
+                                "series_title": r["series_title"] or "",
+                                "series_tmdb_id": r["series_tmdb_id"],
+                                "series_cover": r["series_cover"] or ""})
+                if len(rows) < 50000:
+                    break
+            return out
+        finally:
+            self._release(conn)
+
+    def _update_fields_batch(self, table, allowed, rows):
+        """UPDATE em lote só das colunas informadas (agrupa linhas com o
+        mesmo conjunto de campos para usar executemany). rows: dicts com
+        id + campos. Nunca toca em link/categoria/buquê: a lista de
+        colunas permitidas é fechada."""
+        groups = {}
+        for r in rows or []:
+            if not r.get("id"):
+                continue
+            fields = tuple(sorted(k for k in r if k in allowed))
+            if fields:
+                groups.setdefault(fields, []).append(r)
+        if not groups:
+            return 0
+        conn = self._conn()
+        try:
+            n = 0
+            for fields, batch in groups.items():
+                sets = ", ".join(f"{k}=%s" for k in fields)
+                sql = f"UPDATE {table} SET {sets} WHERE id=%s"
+                for i in range(0, len(batch), 200):
+                    chunk = batch[i:i + 200]
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            sql, [tuple(r[k] for k in fields) + (r["id"],)
+                                  for r in chunk])
+                    self._commit(conn)
+                    n += len(chunk)
+            return n
+        finally:
+            self._release(conn)
+
+    def update_streams_fields(self, rows):
+        """Corrige metadados de streams (filmes/episódios) em lote."""
+        return self._update_fields_batch(
+            "streams",
+            {"stream_display_name", "stream_icon", "tmdb_id", "year",
+             "rating", "movie_properties"},
+            rows)
+
+    def update_series_fields(self, rows):
+        """Corrige metadados de streams_series em lote."""
+        return self._update_fields_batch(
+            "streams_series",
+            {"cover", "cover_big", "genre", "plot", "cast", "rating",
+             "director", "release_date", "tmdb_id", "episode_run_time",
+             "backdrop_path", "youtube_trailer"},
+            rows)
+
     def bouquet_get(self, name):
         conn = self._conn()
         try:
@@ -1115,6 +1370,213 @@ class XuiTarget:
                 "without_guide": check["without_guide"],
                 "total_without": check["without_epg"],
                 "dry_run": False}
+
+    # Fontes EPG do sistema cadastradas no XUI (nome + link na
+    # source; o cron do XUI baixa e atualiza a grade sozinho).
+    EPG_SOURCES = [
+        ("AlpSync EPG 1",
+         "https://raw.githubusercontent.com/limaalef/BrazilTVEPG/main/claro.xml"),
+        ("AlpSync EPG 2",
+         "https://raw.githubusercontent.com/limaalef/BrazilTVEPG/main/epg.xml"),
+    ]
+    EPG_LEGACY_NAME = "AlpSync EPG"  # importação anterior -> AlpSync EPG 1
+
+    def epg_import_external(self, guides):
+        """Cadastra as fontes AlpSync EPG 1 e AlpSync EPG 2 no XUI conectado
+        (tabela epg: nome + link na source, days_keep=7, offset=0),
+        do jeito da tela de EPG's do XUI: o próprio XUI baixa a
+        grade pelo link e mantém atualizada no cron dele.
+
+        guides: [{"name", "source", "channels", "programmes"}] na
+        ordem de EPG_SOURCES (grade pode vir vazia se o download
+        falhou aqui — o cadastro acontece do mesmo jeito e o cron
+        do XUI busca pelo link). Com grade, preenche na hora
+        epg_channels/epg_data da fonte, para o Verificar/Aplicar já
+        enxergar os guias sem esperar o cron.
+
+        Idempotente: fonte já cadastrada (pelo nome ou pela source)
+        não duplica, só atualiza a source se mudou. A fonte
+        "AlpSync EPG" da importação anterior migra para AlpSync EPG 1.
+        Fontes que o cliente já tinha nunca são tocadas. Tudo numa
+        transação.
+        """
+        import json as _json
+        import time as _time
+        guides = list(guides or [])
+        by_name = {}
+        for idx, (name, url) in enumerate(self.EPG_SOURCES):
+            guide = guides[idx] if idx < len(guides) else {}
+            by_name[name] = {"name": name, "source": url,
+                             "channels": guide.get("channels") or [],
+                             "programmes": guide.get("programmes") or []}
+        # channel_id cabe em varchar(50) no epg_data: guia e programas
+        # usam o mesmo nome truncado, para o casamento continuar exato.
+        def guide_name(cid):
+            return (cid or "").strip()[:50]
+        now = int(_time.time())
+        from .xui import connect as _connect
+        conn = _connect(self.cfg, self.password)
+        results = []
+        try:
+            with conn.cursor() as cur:
+                names = [n for n, _ in self.EPG_SOURCES]
+                urls = [u for _, u in self.EPG_SOURCES]
+                cur.execute(
+                    "SELECT id, epg_name, epg_file FROM epg"
+                    " WHERE epg_name IN (%s,%s,%s)"
+                    " OR epg_file IN (%s,%s) ORDER BY id",
+                    (*names, self.EPG_LEGACY_NAME, *urls))
+                existing = [dict(r) for r in (cur.fetchall() or [])]
+                claimed = {}
+
+                def claim(name, url, allow_legacy=False):
+                    """Linha já cadastrada desta fonte, sem reusar a
+                    mesma linha para duas fontes. Prioridade: nome,
+                    depois source, depois a fonte antiga (só ALP 1)."""
+                    taken = {id(r) for r in claimed.values()}
+                    for key, value in (("epg_name", name),
+                                       ("epg_file", url)):
+                        for row in existing:
+                            if id(row) not in taken and \
+                                    (row.get(key) or "") == value:
+                                claimed[name] = row
+                                return row
+                    if allow_legacy:
+                        for row in existing:
+                            if id(row) not in taken and \
+                                    (row.get("epg_name") or "") == \
+                                    self.EPG_LEGACY_NAME:
+                                claimed[name] = row
+                                return row
+                    return None
+
+                for idx, (name, url) in enumerate(self.EPG_SOURCES):
+                    guide = by_name[name]
+                    channel_rows = []
+                    seen = set()
+                    for ch in guide["channels"]:
+                        gid = guide_name(ch.get("id"))
+                        if not gid or gid in seen:
+                            continue
+                        seen.add(gid)
+                        channel_rows.append(
+                            (gid, (ch.get("name") or gid).strip()[:256]))
+                    prog_rows = [
+                        (None, (p.get("title") or "")[:255], "",
+                         int(p["start"]), int(p.get("end") or p["start"]),
+                         (p.get("description") or "")[:60000],
+                         guide_name(p.get("channel")))
+                        for p in guide["programmes"]
+                        if guide_name(p.get("channel")) in seen]
+                    has_guide = bool(channel_rows and prog_rows)
+                    data_json = _json.dumps(
+                        {gid: {"display_name": nm, "langs": ["pt"]}
+                         for gid, nm in channel_rows},
+                        ensure_ascii=False)
+                    row = claim(name, url, allow_legacy=(idx == 0))
+                    created = migrated = False
+                    if row:
+                        epg_id = int(row["id"])
+                        migrated = (row.get("epg_name") or "") != name
+                        if has_guide:
+                            cur.execute(
+                                "UPDATE epg SET epg_name=%s, epg_file=%s,"
+                                " last_updated=%s, days_keep=7, `data`=%s,"
+                                " `offset`=0 WHERE id=%s",
+                                (name, url, now, data_json, epg_id))
+                        else:
+                            # Sem grade agora: só o cadastro (nome/link);
+                            # dados atuais ficam, o cron do XUI busca.
+                            cur.execute(
+                                "UPDATE epg SET epg_name=%s, epg_file=%s,"
+                                " days_keep=7, `offset`=0 WHERE id=%s",
+                                (name, url, epg_id))
+                    else:
+                        cur.execute(
+                            "INSERT INTO epg(epg_name, epg_file,"
+                            " last_updated, days_keep, `data`, `offset`)"
+                            " VALUES(%s,%s,%s,7,%s,0)",
+                            (name, url, now if has_guide else 0,
+                             data_json if has_guide else "{}"))
+                        epg_id = int(cur.lastrowid)
+                        created = True
+                    replaced_channels = replaced_programmes = 0
+                    if has_guide:
+                        # Preenchimento imediato: substitui só os
+                        # canais/programas desta fonte.
+                        cur.execute(
+                            "DELETE FROM epg_data WHERE epg_id=%s",
+                            (epg_id,))
+                        replaced_programmes = cur.rowcount
+                        cur.execute(
+                            "DELETE FROM epg_channels WHERE epg_id=%s",
+                            (epg_id,))
+                        replaced_channels = cur.rowcount
+                        cur.executemany(
+                            "INSERT INTO epg_channels(epg_id, channel_id,"
+                            " `name`, langs) VALUES(%s,%s,%s,%s)",
+                            [(epg_id, gid, nm, '["pt"]')
+                             for gid, nm in channel_rows])
+                        rows = [(epg_id, *r[1:]) for r in prog_rows]
+                        for i in range(0, len(rows), 1000):
+                            cur.executemany(
+                                "INSERT INTO epg_data(epg_id, title, lang,"
+                                " `start`, `end`, description, channel_id)"
+                                " VALUES(%s,%s,%s,%s,%s,%s,%s)",
+                                rows[i:i + 1000])
+                    results.append({
+                        "source_id": epg_id, "source_name": name,
+                        "source_url": url, "created_source": created,
+                        "migrated_source": migrated,
+                        "filled": has_guide,
+                        "channels_imported": len(channel_rows)
+                        if has_guide else 0,
+                        "programmes_imported": len(prog_rows)
+                        if has_guide else 0,
+                        "channels_replaced": replaced_channels,
+                        "programmes_replaced": replaced_programmes})
+                # Sobras nossas (duplicadas ou a fonte antiga quando o
+                # ALP 1 já existia): remove sem deixar órfã, apontando
+                # canais já aplicados para a fonte que ficou.
+                claimed_ids = {int(r["id"]) for r in claimed.values()}
+                fallback_id = results[0]["source_id"]
+                removed = 0
+                for row in existing:
+                    rid = int(row["id"])
+                    if rid in claimed_ids:
+                        continue
+                    cur.execute(
+                        "UPDATE streams SET epg_id=%s WHERE epg_id=%s",
+                        (fallback_id, rid))
+                    cur.execute("DELETE FROM epg_data WHERE epg_id=%s",
+                                (rid,))
+                    cur.execute(
+                        "DELETE FROM epg_channels WHERE epg_id=%s",
+                        (rid,))
+                    cur.execute("DELETE FROM epg WHERE id=%s", (rid,))
+                    removed += 1
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+        return {
+            "sources": results,
+            "source_name": " + ".join(r["source_name"] for r in results),
+            "created_source": any(r["created_source"] for r in results),
+            "removed_duplicates": removed,
+            "channels_imported": sum(
+                r["channels_imported"] for r in results),
+            "programmes_imported": sum(
+                r["programmes_imported"] for r in results),
+            "channels_replaced": sum(
+                r["channels_replaced"] for r in results),
+            "programmes_replaced": sum(
+                r["programmes_replaced"] for r in results)}
 
     def wipe_kind(self, kind, categories_in_order):
         """Sincronia do zero: APAGA TODO o conteúdo de um tipo do XUI

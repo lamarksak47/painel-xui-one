@@ -23,7 +23,11 @@ async function api(path, opts = {}) {
       try { body = JSON.parse(opts.body || '{}'); } catch { body = {}; }
       return api(path, { ...opts, _heavyConfirmed: true, body: JSON.stringify({ ...body, confirm_heavy: true }) });
     }
-    const err = new Error((j.detail && j.detail.message) || j.detail || ('Erro ' + r.status));
+    let msg = (j.detail && j.detail.message) || j.detail || ('Erro ' + r.status);
+    if (r.status >= 500 || /internal server error/i.test(String(msg))) {
+      msg = 'Algo deu errado no servidor ao fazer isso. Tente de novo em alguns segundos; se continuar, avise o suporte.';
+    }
+    const err = new Error(msg);
     err.detail = j.detail;
     err.status = r.status;
     throw err;
@@ -65,6 +69,7 @@ async function boot() {
     $('#login-view').classList.add('hidden');
     $('#app-view').classList.remove('hidden');
     show('conexao');
+    refreshNewsBadge();
   } catch {
     $('#login-view').classList.remove('hidden');
     $('#app-view').classList.add('hidden');
@@ -143,11 +148,20 @@ function show(view) {
   // dados preenchem em seguida, em vez de ficar parada na tela antiga
   // enquanto o servidor responde.
   main.innerHTML = '<div class="panel"><p class="sub">Carregando…</p></div>';
-  ({ conexao: vConexao, servidores: vServidores, filmes: () => vSync('movie'), series: () => vSync('series'), canais: () => vSync('channel'), montar: vMontar, epg: vEpg, tmdb: vTmdb, links: vLinks, linkcheck: vLinkCheck, credenciais: vCredenciais, capas: vCapas, organizar: vOrganizar, jogos: vJogos, canaljogos: vCanalJogos, renomear: vRenomear, backup: vBackup, backuptelegram: vBackupTelegram, linhas: vLinhas, log: vLog, relatorio: vRelatorio }[view])();
+  ({ conexao: vConexao, servidores: vServidores, filmes: () => vSync('movie'), series: () => vSync('series'), canais: () => vSync('channel'), montar: vMontar, epg: vEpg, tmdb: vTmdb, links: vLinks, linkcheck: vLinkCheck, monitor: vMonitor, serveralerts: vServerAlerts, audience: vAudience, credenciais: vCredenciais, capas: vCapas, organizar: vOrganizar, movercanais: vMoverCanais, jogos: vJogos, canaljogos: vCanalJogos, renomear: vRenomear, backup: vBackup, backuptelegram: vBackupTelegram, linhas: vLinhas, log: vLog, relatorio: vRelatorio }[view])();
 }
 
 function stepsHtml(items) {
   return `<div class="steps"><ol>${items.map((s, i) => `<li><span class="n">${i + 1}</span><span>${s}</span></li>`).join('')}</ol></div>`;
+}
+
+function botStepsHtml(lastStep) {
+  return `<div class="bot-steps"><p class="sub" style="margin:0 0 8px"><strong>Como ligar:</strong></p>${stepsHtml([
+    'No Telegram, fale com o <strong>@BotFather</strong> e crie um bot com /newbot — ele devolve o token.',
+    'Abra o bot e envie qualquer mensagem (ou adicione o bot no grupo/canal).',
+    'Descubra o chat ID abrindo https://api.telegram.org/botSEU_TOKEN/getUpdates no navegador (procure "chat" com o "id") ou falando com o bot @getmyid_bot.',
+    lastStep
+  ])}</div>`;
 }
 
 /* ---------------- Conexão ---------------- */
@@ -194,7 +208,7 @@ async function vConexao() {
   <div id="code-out" style="margin-top:12px"></div></div>
   </div>
   <div class="panel" style="margin-top:14px"><div class="panel-head"><div class="head-left">
-    <div><h2>Acesso SSH (para reiniciar servidores)</h2><p class="sub">Opcional. Usado só pelo botão Reiniciar de cada servidor. A senha fica guardada criptografada.</p></div></div>
+    <div><h2>Acesso SSH (para reiniciar servidores)</h2><p class="sub">Opcional. Usado só pelo botão Reiniciar de cada servidor. A senha fica guardada criptografada. Vale só para este painel (${esc(conn.panel_code || '')}) — cada painel tem o seu SSH, um não interfere no outro.</p></div></div>
     <span class="pill ${conn.has_ssh_password ? 'ok' : ''}">${conn.has_ssh_password ? 'Configurado' : 'Não configurado'}</span></div>
   <div class="form-grid">
     <div class="field"><label>Host SSH</label><input id="s-host" type="text" value="${esc(conn.ssh_host || '')}" placeholder="${esc(conn.host || 'IP da máquina do XUI One')}"></div>
@@ -353,8 +367,8 @@ async function vSync(kind) {
     api('/api/telegram').catch(() => null)
   ]);
   const cfg0 = saved0.config || null;
-  // Telegram: token e chat ID são compartilhados; o liga/desliga é por tipo.
-  const tgCfg = tg0 || { configured: false, chat_id: '', token_tail: '', enabled: {} };
+  // Telegram: bot central do AlpSync; o liga/desliga é por tipo.
+  const tgCfg = tg0 || { enabled: {}, central: null, destinations: null };
   let tgEnabled = { ...(tgCfg.enabled || {}) };
   state.sync = state.sync || {};
   const S = state.sync[kind] = { url: cfg0?.url || '', data: null, mappings: { ...(cfg0?.mappings || {}) }, selected: new Set(cfg0?.selected || []), bouquet: cfg0?.bouquet || '', source: cfg0?.source || 'm3u', adult: { ...(cfg0?.adult || {}) }, adultBouquet: cfg0?.adult_bouquet || '', xuiAdult: {}, mode: cfg0?.mode === 'fresh' ? 'fresh' : 'update' };
@@ -388,16 +402,18 @@ async function vSync(kind) {
     <div class="chips">${bq.bouquets.map(x => `<span class="chip"><b>${esc(x)}</b></span>`).join('')}</div>
     ${kind !== 'channel' && adultBqs.length ? `<div class="field" style="margin-top:14px"><label>Buquê para categorias adultas</label><select id="sync-adult-bouquet"><option value="">Mesmo buquê principal</option>${adultBqs.map(x => `<option ${x === S.adultBouquet ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select><p class="sub" style="margin-top:6px">Categorias marcadas como Adulto vão somente para este buquê; as demais vão para o buquê principal.</p></div>` : ''}
     <div class="panel" style="margin-top:14px"><h3>Notificação no Telegram</h3>
-      <p class="sub">Quando a sincronia terminar, o bot envia o resultado no Telegram. Se não estiver configurado, a sincronia continua normal, sem aviso.</p>
+      <p class="sub">Quando a sincronia terminar com itens novos adicionados, o bot do AlpSync envia o resultado para o seu Telegram (privado, grupo ou canal). Sem adição nova, não envia nada (o log e o relatório registram tudo). Erro ou aborto sempre avisam. Você só recebe os avisos <strong>deste painel</strong>.</p>
       <label class="select-all"><input type="checkbox" id="tg-enabled" ${tgEnabled[kind] ? 'checked' : ''}> Enviar aviso no Telegram quando esta sincronia terminar</label>
-      <div class="field" style="margin-top:10px"><label>Token do bot</label>
-        <div style="display:flex;gap:8px"><input id="tg-token" type="password" autocomplete="off" placeholder="Cole o token do bot aqui" style="flex:1"><button type="button" class="btn secondary" id="tg-show">Mostrar</button></div>
-        <p class="sub" id="tg-status">${tgCfg.configured ? `Token configurado (••••${esc(tgCfg.token_tail)}) · Chat ID ${esc(tgCfg.chat_id)} — preencha o token só para trocar.` : 'Nenhum bot configurado ainda.'}</p></div>
-      <div class="field"><label>Chat ID</label><input id="tg-chat" type="text" autocomplete="off" placeholder="ex.: 123456789 (ou -1001234567890 para grupo/canal)" value="${esc(tgCfg.chat_id || '')}"></div>
-      <div class="actions"><button type="button" class="btn secondary" id="tg-save">Salvar bot do Telegram</button>
-      <button type="button" class="btn secondary" id="tg-test">Testar envio</button></div>
-      <div id="tg-out" style="margin-top:10px"></div>
-      <p class="sub" style="margin-top:10px">Como ligar: 1) No Telegram, fale com o <strong>@BotFather</strong> e crie um bot com /newbot — ele devolve o token. 2) Abra o bot e envie qualquer mensagem (ou adicione o bot no grupo/canal). 3) Descubra o chat ID abrindo https://api.telegram.org/botSEU_TOKEN/getUpdates no navegador (procure "chat" com o "id") ou falando com o bot @getmyid_bot. 4) Cole o token e o chat ID aqui, marque a caixa acima e clique em Salvar — depois em Testar envio para conferir.</p></div>
+      <p class="sub" id="tg-central-status" style="margin-top:10px">${tgCfg.central && tgCfg.central.configured ? `Bot do AlpSync: <strong>@${esc(tgCfg.central.username)}</strong> — conecte o seu Telegram abaixo.` : 'O bot do Telegram do AlpSync ainda não foi configurado pelo administrador. Assim que ele estiver ativo, o botão de conectar libera aqui. A sincronia continua normal, sem aviso.'}</p>
+      <div id="tg-destinations" style="margin-top:10px"></div>
+      <div class="actions" style="margin-top:10px">
+        <button type="button" class="btn primary" id="tg-connect" ${tgCfg.central && tgCfg.central.configured ? '' : 'disabled'}>Conectar Telegram</button>
+        <button type="button" class="btn secondary" id="tg-test-bot">Testar bot</button>
+        <button type="button" class="btn secondary" id="tg-refresh">Atualizar destinos</button>
+        <button type="button" class="btn secondary" id="tg-save-enabled">Salvar avisos</button>
+      </div>
+      <div id="tg-connect-out" style="margin-top:10px"></div>
+      <div id="tg-out" style="margin-top:10px"></div></div>
     ${kind !== 'channel' ? `<div class="field" style="margin-top:14px"><label>Passo 3 — Modo da sincronia</label>
     <div class="chips" id="sync-mode">
       <button type="button" class="chip ${S.mode === 'update' ? 'active' : ''}" data-mode="update">Atualização — manter o que já existe</button>
@@ -477,7 +493,7 @@ async function vSync(kind) {
       const auto = byNorm[normCat(c.name)];
       const cur = S.mappings[c.name];
       const selVal = cur !== undefined ? (cur || '') : (auto || '');
-      const checked = S.selected.size ? S.selected.has(c.name) : true;
+      const checked = saved ? S.selected.has(c.name) : true;
       const opts = `<option value="">Criar nova com o mesmo nome</option>` + xui.map(x => `<option value="${esc(x.name)}" ${x.name === selVal ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
       const tag = auto ? `<span class="pill ok">mesmo nome — reaproveita</span>` : `<span class="pill">nova</span>`;
       const isAdult = !!(S.adult[c.name] || (selVal && xuiAdult[normCat(selVal)]));
@@ -611,6 +627,9 @@ async function vSync(kind) {
   function syncMetaHtml(kind, s, total) {
     // Na fase de limpeza (do zero), a barra mostra o que está
     // acontecendo sem inventar números — a limpeza é rápida.
+    if (s.phase === 'baixando_lista') {
+      return { html: '<span><b>Baixando a lista nova</b> do link configurado…</span>', pct: 0, done: 0, tot: 0 };
+    }
     if (s.phase === 'limpeza') {
       return { html: '<span><b>Apagando</b> todo o conteúdo antigo do XUI…</span>', pct: 0, done: 0, tot: 0 };
     }
@@ -660,7 +679,20 @@ async function vSync(kind) {
     return `⏱ ${fmtDur(el)} decorridos · ~${fmtDur((tot - done) / rate)} para terminar`;
   }
 
+  function resetSyncLog() {
+    // Tela de log zerada a cada sincronia nova (pedido do Alan):
+    // log geral (esquerda) e adicionados/atualizados (direita)
+    // começam limpos, mostrando só a execução atual. O histórico
+    // anterior continua guardado nos relatórios/jobs.
+    const lg = $('#sync-log');
+    if (lg) lg.innerHTML = '<div class="log-line"><span class="log-msg">Baixando a lista nova…</span></div>';
+    const at = $('#sync-added-text');
+    if (at) at.textContent = 'Nada adicionado ainda.';
+    currentAddedText = '';
+  }
+
   function pollSync(jobId, total) {
+    resetSyncLog();
     // Mata qualquer poll anterior: sem isso, o timer da tela antiga
     // continuava escrevendo o log de outro kind nesta tela.
     if (window._syncTimer) { clearInterval(window._syncTimer); window._syncTimer = null; }
@@ -683,6 +715,9 @@ async function vSync(kind) {
         $('#sync-meta').innerHTML = _m.html;
         const _st = $('#sync-time'); if (_st) _st.textContent = syncTimeHtml(job.started_at, _m.done, _m.tot, false);
         const lg = $('#sync-log');
+        if (lg && !(s.log && s.log.length) && s.phase === 'baixando_lista') {
+          lg.innerHTML = '<div class="log-line"><span class="log-msg">Baixando a lista nova…</span></div>';
+        }
         if (lg && s.log && s.log.length) {
           const cls = { inserido: 't-insert', atualizado: 't-update', pulado: 't-skip' };
           lg.innerHTML = s.log.slice(-30).reverse().map(e => `<div class="log-line ${cls[e.action] || ''}"><span class="log-tag">${esc(e.action)}</span><span class="log-msg">${esc(e.name)}${e.episodes ? ' (' + (e.episodes === 1 ? '1 ep' : e.episodes + ' eps') + ')' : ''}</span></div>`).join('');
@@ -727,30 +762,79 @@ async function vSync(kind) {
     const ar = await api('/api/auto-sync?kind=' + kind);
     if (ar.config) { $('#auto-enabled').checked = !!ar.config.enabled; $('#auto-time').value = ar.config.time || '03:00'; }
   } catch (e) { /* sem automática salva ainda */ }
-  // Telegram: aviso ao fim da sincronia (token/chat compartilhados,
-  // liga/desliga por tipo). O token nunca volta cheio do servidor.
-  $('#tg-show').onclick = () => {
-    const f = $('#tg-token');
-    const show = f.type === 'password';
-    f.type = show ? 'text' : 'password';
-    $('#tg-show').textContent = show ? 'Ocultar' : 'Mostrar';
+  // Telegram: bot central do AlpSync (destinos deste painel) +
+  // liga/desliga por tipo.
+  const tgOut = (html) => { $('#tg-out').innerHTML = html; };
+  function renderTgDestinations(status) {
+    const dests = (status && status.destinations) || { active: [], pending: [] };
+    const box = $('#tg-destinations');
+    if (!box) return;
+    let html = '';
+    if (dests.pending.length) {
+      html += '<p class="sub"><strong>Destino aguardando confirmação</strong> — confira se é o seu e confirme:</p>' +
+        dests.pending.map(d => `<div class="actions" style="margin-top:6px;align-items:center"><span><strong>${esc(d.title || d.chat_id)}</strong> (${esc(d.chat_type_label)})</span><button type="button" class="btn primary" data-tg-confirm="${d.id}">Confirmar</button><button type="button" class="btn secondary" data-tg-remove="${d.id}">Recusar</button></div>`).join('');
+    }
+    if (dests.active.length) {
+      html += '<p class="sub" style="margin-top:8px"><strong>Destinos conectados</strong> (recebem os avisos deste painel):</p>' +
+        dests.active.map(d => `<div class="actions" style="margin-top:6px;align-items:center"><span>✅ <strong>${esc(d.title || d.chat_id)}</strong> (${esc(d.chat_type_label)})</span><button type="button" class="btn secondary" data-tg-remove="${d.id}">Desvincular</button></div>`).join('');
+    }
+    if (!dests.pending.length && !dests.active.length) {
+      html = '<p class="sub">Nenhum destino conectado ainda. Clique em <strong>Conectar Telegram</strong> para ligar o seu privado, grupo ou canal.</p>';
+    }
+    box.innerHTML = html;
+    box.querySelectorAll('[data-tg-confirm]').forEach(btn => btn.onclick = async () => {
+      try {
+        const r = await api(`/api/telegram/destinations/${btn.dataset.tgConfirm}/confirm`, { method: 'POST' });
+        renderTgDestinations(r.status);
+        tgOut(`<div class="msg show ok">Destino confirmado! O bot já avisou lá que está conectado. Clique em <strong>Testar bot</strong> para conferir.${r.warning ? ' ' + esc(r.warning) : ''}</div>`);
+      } catch (e) { tgOut(`<div class="msg show err">${esc(e.message)}</div>`); }
+    });
+    box.querySelectorAll('[data-tg-remove]').forEach(btn => btn.onclick = async () => {
+      try {
+        const r = await api(`/api/telegram/destinations/${btn.dataset.tgRemove}`, { method: 'DELETE' });
+        renderTgDestinations(r.status);
+        tgOut('<div class="msg show ok">Destino removido. Ele não recebe mais os avisos deste painel.</div>');
+      } catch (e) { tgOut(`<div class="msg show err">${esc(e.message)}</div>`); }
+    });
+  }
+  renderTgDestinations(tgCfg);
+  $('#tg-refresh').onclick = async () => {
+    try {
+      const st = await api('/api/telegram');
+      renderTgDestinations(st);
+      tgOut('<div class="msg show ok">Destinos atualizados.</div>');
+    } catch (e) { tgOut(`<div class="msg show err">${esc(e.message)}</div>`); }
   };
-  $('#tg-save').onclick = async () => {
+  $('#tg-connect').onclick = async () => {
+    $('#tg-connect-out').innerHTML = '<p class="sub">Gerando código de conexão…</p>';
+    try {
+      const r = await api('/api/telegram/connect', { method: 'POST' });
+      $('#tg-connect-out').innerHTML = `
+        <div class="msg show ok">Código gerado — vale por ${r.expires_in_minutes} minutos e só pode ser usado uma vez.</div>
+        ${stepsHtml([
+          `<strong>Privado:</strong> clique em <a href="${esc(r.link)}" target="_blank" rel="noopener">abrir o bot @${esc(r.username)}</a> e aperte <strong>Iniciar</strong> no Telegram.`,
+          `<strong>Grupo ou canal:</strong> adicione o bot <strong>@${esc(r.username)}</strong> como administrador e envie lá dentro: <code>/vincular ${esc(r.code)}</code>`,
+          'Volte aqui e clique em <strong>Atualizar destinos</strong> — o destino aparece aguardando confirmação. Confira o nome e clique em <strong>Confirmar</strong>.',
+          'Depois clique em <strong>Testar bot</strong> para receber a mensagem de teste.'
+        ])}`;
+    } catch (e) { $('#tg-connect-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  $('#tg-test-bot').onclick = async () => {
+    tgOut('<p class="sub">Enviando mensagem de teste pelo bot…</p>');
+    try {
+      const r = await api('/api/telegram/test-bot', { method: 'POST' });
+      const lines = (r.results || []).map(x => `${x.ok ? '✅' : '❌'} <strong>${esc(x.destination.title || x.destination.chat_id)}</strong> (${esc(x.destination.chat_type_label)}): ${esc(x.message)}`).join('<br>');
+      tgOut(`<div class="msg show ${r.ok ? 'ok' : 'err'}">${esc(r.message)}${lines ? '<br>' + lines : ''}</div>`);
+    } catch (e) { tgOut(`<div class="msg show err">${esc(e.message)}</div>`); }
+  };
+  $('#tg-save-enabled').onclick = async () => {
     try {
       const enabled = { ...tgEnabled, [kind]: $('#tg-enabled').checked };
-      const r = await api('/api/telegram', { method: 'POST', body: JSON.stringify({ token: $('#tg-token').value.trim(), chat_id: $('#tg-chat').value.trim(), enabled }) });
+      const r = await api('/api/telegram', { method: 'POST', body: JSON.stringify({ enabled }) });
       tgEnabled = r.status.enabled || {};
-      $('#tg-token').value = '';
-      $('#tg-status').textContent = r.status.configured ? `Token configurado (••••${r.status.token_tail}) · Chat ID ${r.status.chat_id} — preencha o token só para trocar.` : 'Token ainda não configurado.';
-      $('#tg-out').innerHTML = '<div class="msg show ok">Bot do Telegram salvo.</div>';
-    } catch (e) { $('#tg-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
-  };
-  $('#tg-test').onclick = async () => {
-    $('#tg-out').innerHTML = '<p class="sub">Enviando mensagem de teste…</p>';
-    try {
-      const r = await api('/api/telegram/test', { method: 'POST', body: JSON.stringify({ token: $('#tg-token').value.trim(), chat_id: $('#tg-chat').value.trim() }) });
-      $('#tg-out').innerHTML = `<div class="msg show ok">${esc(r.message)}</div>`;
-    } catch (e) { $('#tg-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+      renderTgDestinations(r.status);
+      tgOut('<div class="msg show ok">Avisos do Telegram salvos para esta sincronia.</div>');
+    } catch (e) { tgOut(`<div class="msg show err">${esc(e.message)}</div>`); }
   };
   $('#auto-save').onclick = async () => {
     try {
@@ -802,6 +886,8 @@ async function vSync(kind) {
         if (!confirm(`ATENÇÃO — sincronia DO ZERO: isso vai APAGAR TODOS os ${plural} do XUI One (${n} no banco agora) e TODAS as categorias de ${plural}, e depois sincronizar tudo de novo do zero a partir da lista. As categorias serão recriadas na ordem da lista. Essa ação não pode ser desfeita.\n\nTem certeza que deseja apagar tudo e começar do zero?`)) return;
       }
       $('#sync-run').disabled = true;
+      resetSyncLog();
+      const lp0 = $('#sync-log-panel'); if (lp0) lp0.hidden = false;
       $('#sync-out').innerHTML = '<p class="sub">Iniciando sincronia…</p>';
       const abSel3 = $('#sync-adult-bouquet');
       const r = await api('/api/sync/' + kind, { method: 'POST', body: JSON.stringify({ bouquet: $('#sync-bouquet').value, adult_bouquet: abSel3 ? abSel3.value : '', mappings, adult, selected, source: S.source, url: $('#m3u-url').value.trim(), mode: S.mode }) });
@@ -863,24 +949,6 @@ async function vSync(kind) {
       $('#sync-run').disabled = true;
       $('#sync-out').innerHTML = '<p class="sub">Sincronia em andamento — retomando o progresso…</p>';
       pollSync(running.id, s.total || 0);
-    } else if (mine.length) {
-      const last = mine[0];
-      if (['done', 'aborted', 'error', 'blocked'].includes(last.status)) {
-        const s = JSON.parse(last.summary || '{}');
-        const _m = syncMetaHtml(kind, s, 0);
-        const pw = $('#sync-progress'); pw.classList.add('show');
-        $('#sync-fill').style.width = _m.pct + '%';
-        $('#sync-meta').innerHTML = _m.html;
-        const _st3 = $('#sync-time'); if (_st3) _st3.textContent = syncTimeHtml(last.started_at, _m.done, _m.tot, true);
-        const lp2 = $('#sync-log-panel'); if (lp2) lp2.hidden = false;
-        const lg2 = $('#sync-log');
-        if (lg2 && s.log && s.log.length) {
-          const cls = { inserido: 't-insert', atualizado: 't-update', pulado: 't-skip' };
-          lg2.innerHTML = s.log.slice(-30).reverse().map(e => `<div class="log-line ${cls[e.action] || ''}"><span class="log-tag">${esc(e.action)}</span><span class="log-msg">${esc(e.name)}${e.episodes ? ' (' + (e.episodes === 1 ? '1 ep' : e.episodes + ' eps') + ')' : ''}</span></div>`).join('');
-        }
-        $('#sync-out').innerHTML = renderJobResult(last, s, last.id);
-        renderAdded(last, s);
-      }
     }
   } catch (e) { /* sem jobs ainda */ }
 }
@@ -1429,6 +1497,631 @@ async function vLinkCheck() {
   };
 }
 
+/* ---------------- Monitor de canais ---------------- */
+/* Testa o link principal dos canais ao vivo em ciclos (a partir de
+   1 minuto) e alerta no WhatsApp do dono do painel quando um canal
+   cai (confirmado em checagem rápida no próprio ciclo), quando
+   todas as fontes estão offline e quando volta. Com a troca
+   automática ligada, o primeiro backup vivo assume. */
+async function vMonitor() {
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Monitoramento</span>
+    <h1>Monitor de canais</h1>
+    <p>O monitor testa o <strong>link principal</strong> dos canais <strong>assistidos e online</strong> em ciclos e avisa no <strong>seu WhatsApp</strong> quando um canal cai. Canal que ninguém está assistindo e não está rodando no servidor fica fora: não testa, não alerta e não troca. Se um cliente clicar para assistir e o canal não startar, ele entra no monitoramento e o aviso sai. Quem falha ganha uma <strong>confirmação rápida segundos depois</strong>, dentro do próprio ciclo, para não trocar por uma falha passageira — a varredura é rápida e fatiada: canal confirmado caído já alerta e troca sem esperar a lista inteira terminar. Se <strong>todas as fontes</strong> de um canal estiverem offline, o aviso é outro, dizendo isso. Muitos canais caindo de uma vez chegam num <strong>resumo só</strong>, e o mesmo canal caído não gera alerta repetido. Com a <strong>troca automática</strong> ligada, o primeiro backup vivo assume como principal e o link morto vai para o fim da lista, sem ser apagado.</p></div>
+  <div class="tool-box"><h3>Monitoramento</h3>
+    <div id="mon-whats"></div>
+    <label class="mv-opt mv-opt-master"><span>Monitor ligado</span><span class="mv-switch"><input type="checkbox" id="mon-enabled"><span class="mv-track"></span></span></label>
+    <label class="mv-opt mv-opt-master" style="margin-top:10px"><span>Trocar para o backup automaticamente</span><span class="mv-switch"><input type="checkbox" id="mon-auto-swap"><span class="mv-track"></span></span></label>
+    <p class="sub">Ligado: canal confirmado caído tem os backups testados e o primeiro backup vivo assume como principal. Sem backup vivo, só alerta. Desligado: o monitor só alerta, sem alterar canal nenhum.</p>
+    <div class="field" style="margin-top:12px"><label>Quais canais monitorar</label><select id="mon-scope">
+      <option value="assistidos_online">Só assistidos e online (recomendado)</option>
+      <option value="todos">Todos os canais</option></select></div>
+    <p class="sub" id="mon-scope-info">Assistido é o canal com cliente conectado agora; online é o canal rodando no servidor. Fora disso, o canal não é testado nem gera alerta.</p>
+    <div class="field" style="margin-top:12px"><label>Verificar a cada</label><select id="mon-interval">
+      <option value="1">1 minuto</option><option value="2">2 minutos</option>
+      <option value="5">5 minutos</option><option value="10">10 minutos</option>
+      <option value="20">20 minutos</option><option value="30">30 minutos</option>
+      <option value="60">60 minutos</option></select></div>
+    <p class="sub">A varredura roda em paralelo e em fatias, mostrando o andamento abaixo: canal confirmado caído já alerta e, com a troca ligada, o backup assume na hora, sem esperar todos os canais serem testados. Com muitos canais, o ciclo inteiro pode passar de 1 minuto — o tempo real do último ciclo aparece abaixo e o próximo só começa quando o anterior termina, sem empilhar.</p>
+    <div class="actions">
+      <button class="btn primary" id="mon-save">Salvar</button>
+      <button class="btn secondary" id="mon-run">Verificar agora</button>
+      <button class="btn secondary" id="mon-clear">Limpar logs</button>
+    </div>
+    <div id="mon-out" style="margin-top:10px"></div>
+    <div id="mon-status" style="margin-top:12px"></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Canais caídos agora</h3>
+    <div id="mon-down"><p class="sub">Carregando…</p></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Quedas por fornecedor e canais que mais caíram</h3>
+    <div class="field" style="max-width:260px"><label>Período</label><select id="mon-days">
+      <option value="7">Últimos 7 dias</option><option value="30">Últimos 30 dias</option></select></div>
+    <div id="mon-stats" style="margin-top:12px"><p class="sub">Carregando…</p></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Histórico de alertas e trocas</h3>
+    <div id="mon-history"><p class="sub">Carregando…</p></div>
+  </div>`;
+  const fmtWhen = iso => iso ? new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+  let timer = null;
+  function render(r) {
+    $('#mon-enabled').checked = !!r.config.enabled;
+    $('#mon-auto-swap').checked = !!r.config.auto_swap;
+    $('#mon-scope').value = r.config.scope || 'assistidos_online';
+    const sc = r.scope_now || (r.scope && r.scope.mode !== 'todos' ? r.scope : null);
+    $('#mon-scope-info').innerHTML = (r.config.scope === 'todos')
+      ? 'Monitorando <strong>todos os canais</strong>, inclusive os que ninguém está assistindo.'
+      : (sc ? `Agora: <strong>${sc.in_scope} de ${sc.total_all} canais</strong> no monitoramento (${sc.watched} assistido(s), ${sc.online} online). Assistido é o canal com cliente conectado agora; online é o canal rodando no servidor. Fora disso, o canal não é testado nem gera alerta.`
+            : 'Assistido é o canal com cliente conectado agora; online é o canal rodando no servidor. Fora disso, o canal não é testado nem gera alerta.');
+    if (r.stats) $('#mon-days').value = String(r.stats.days);
+    $('#mon-interval').value = String(r.config.interval_min);
+    $('#mon-whats').innerHTML = r.has_whatsapp
+      ? '<div class="msg show ok">Os alertas vão para o WhatsApp da conta dona deste painel.</div>'
+      : '<div class="msg show warn">Este painel não tem conta com WhatsApp vinculada: o monitor registra os alertas aqui na tela, mas não consegue enviar. Vincule o painel a uma conta com WhatsApp para receber os avisos.</div>';
+    const s = r.last_summary;
+    const pr = r.progress;
+    const fmtDur = sec => sec == null ? '' : sec < 60 ? Math.round(sec) + 's' : Math.floor(sec / 60) + 'min ' + Math.round(sec % 60) + 's';
+    const phaseLabel = { varredura: 'Varrendo os canais', confirmacao: 'Confirmando quem falhou', backups: 'Testando os backups', concluido: 'Concluído', interrompido: 'Ciclo interrompido', erro: 'Erro no ciclo' };
+    const progressHtml = (r.running && pr)
+      ? `<div style="margin:10px 0">
+           <p class="sub"><strong>${phaseLabel[pr.phase] || 'Verificando'}: ${pr.done} de ${pr.total} canais testados (${pr.percent}%)</strong> · ${pr.ok} OK até agora · ${pr.down} caído(s)${pr.swapped ? ` · ${pr.swapped} trocaram p/ backup` : ''} · decorrido ${fmtDur(pr.elapsed_s)}${pr.eta_s ? ` · faltam ~${fmtDur(pr.eta_s)}` : ''}</p>
+           <div class="progress-track"><div class="progress-fill" style="width:${pr.percent}%"></div></div>
+         </div>`
+      : (r.running ? '<p class="sub"><strong>Verificando os canais agora…</strong></p>' : '');
+    $('#mon-status').innerHTML =
+      progressHtml +
+      (r.last_error ? `<div class="msg show err">Último ciclo com erro: ${esc(r.last_error)}</div>` : '') +
+      (s ? `<div class="totals">
+        <div class="total"><div class="num">${s.total}</div><div class="lbl">canais testados${s.total_all != null && s.total_all !== s.total ? ` de ${s.total_all}` : ''}</div></div>
+        <div class="total"><div class="num green">${s.ok}</div><div class="lbl">OK</div></div>
+        <div class="total"><div class="num">${s.down}</div><div class="lbl">caídos</div></div>
+        <div class="total"><div class="num amber">${(s.all_offline || []).length}</div><div class="lbl">todas as fontes offline</div></div>
+        <div class="total"><div class="num green">${(s.swapped || []).length}</div><div class="lbl">trocaram p/ backup</div></div></div>
+        <p class="sub">Última verificação: ${fmtWhen(r.last_run_at)}${s.duration_s != null ? ` · o ciclo levou ${s.duration_s} segundos` : ''}${r.config.enabled ? ` · próxima em até ${r.config.interval_min} minuto(s)` : ' · monitor desligado'}${s.duration_s != null && r.config.enabled && s.duration_s > r.config.interval_min * 60 ? ' · a varredura demorou mais que o intervalo: o próximo ciclo começa quando o anterior termina, sem empilhar' : ''}</p>`
+        : '<p class="sub">Nenhuma verificação ainda. Ligue o monitor e salve, ou clique em Verificar agora.</p>');
+    const rows = (list, label) => list.map(c => `<div class="epg-row"><div>
+      <div class="title">${esc(c.name)}${c.all_offline ? ' — 🚨 todas as fontes offline' : ''}</div>
+      <div class="meta">${esc(c.category || 'Sem categoria')} · ${label} desde ${fmtWhen(c.since)}${c.all_offline ? ` · ${c.sources_total || 0} fonte(s), nenhuma responde` : ''} · ${esc(c.detail || '')}${c.masked ? ' · ' + esc(c.masked) : ''}</div></div></div>`).join('');
+    $('#mon-down').innerHTML =
+      (r.down.length ? rows(r.down, 'caído') : '<div class="msg show ok">Nenhum canal caído agora.</div>') +
+      (r.suspect.length ? `<h4 style="margin:12px 0 6px">Suspeitos (aguardando confirmação)</h4>` + rows(r.suspect, 'suspeito') : '');
+    const st = r.stats || { total_falls: 0, total_swaps: 0, total_all_offline: 0, by_domain: [], ranking: [], days: 30 };
+    if (!st.total_falls && !st.total_swaps && !st.total_all_offline) {
+      $('#mon-stats').innerHTML = `<div class="msg show warn">Ainda não há quedas confirmadas registradas nos últimos ${st.days} dias. Ligue o monitor e deixe ele rodar: o gráfico por fornecedor e o ranking aparecem aqui conforme o histórico cresce.</div>`;
+    } else {
+      const maxFalls = Math.max(1, ...st.by_domain.map(d => d.falls));
+      const bars = st.by_domain.map(d => `<div class="mon-bar-row">
+          <div class="mon-bar-label" title="${esc(d.domain)}">${esc(d.domain)}</div>
+          <div class="mon-bar-track"><div class="mon-bar-fill" style="width:${Math.max(3, Math.round(d.falls / maxFalls * 100))}%"></div></div>
+          <div class="mon-bar-value">${d.falls} queda(s)${d.all_offline ? ` · ${d.all_offline} todas-offline` : ''}${d.swaps ? ` · ${d.swaps} troca(s)` : ''} · ${d.channels} canal(is)</div>
+        </div>`).join('');
+      const rank = st.ranking.map((c, i) => `<div class="epg-row"><div>
+          <div class="title">${i + 1}. ${esc(c.name)}</div>
+          <div class="meta">${esc(c.domain || 'sem domínio')} · ${c.falls} queda(s)${c.all_offline ? ` · ${c.all_offline} vez(es) com todas as fontes offline` : ''}${c.swaps ? ` · ${c.swaps} troca(s) para o backup` : ''} · última em ${fmtWhen(c.last_at)}</div>
+        </div></div>`).join('');
+      $('#mon-stats').innerHTML =
+        `<p class="sub">Últimos ${st.days} dias: <strong>${st.total_falls} queda(s) confirmada(s)</strong>, <strong>${st.total_all_offline || 0} vez(es) com todas as fontes offline</strong> e <strong>${st.total_swaps} troca(s) para o backup</strong>. O gráfico mostra o DNS/fornecedor do link que caiu — é a métrica para saber qual fonte está falhando.</p>
+         <h4 style="margin:12px 0 8px">Quedas por DNS/fornecedor</h4>${bars}
+         <h4 style="margin:16px 0 6px">Canais que mais caíram</h4>${rank}`;
+    }
+    $('#mon-history').innerHTML = r.history.length
+      ? r.history.map(h => `<div class="epg-row"><div>
+          <div class="title">${h.kind === 'swap' ? '🔄 Backup assumiu' : h.kind === 'all_offline' ? '🚨 Todas as fontes offline' : h.kind === 'down' ? '⚠️ Canal(is) caído(s)' : h.kind === 'source_back' ? '✅ Fonte de volta' : '✅ Canal(is) de volta'} — ${fmtWhen(h.at)}</div>
+          <div class="meta">${esc((h.channels || []).join(', '))} · ${h.sent_whatsapp ? 'enviado no WhatsApp' : 'não enviado (sem WhatsApp vinculado)'}${h.kind === 'swap' && h.swaps ? '<br>' + h.swaps.map(w => `${esc(w.name)}: backup da posição ${w.from_position} virou principal (posição ${w.to_position}); link morto foi para a posição ${w.dead_to_position} de ${w.total_links}${w.domain ? ' · caiu: ' + esc(w.domain) : ''}${w.new_domain ? ' · assumiu: ' + esc(w.new_domain) : ''}`).join('<br>') : ''}</div>
+        </div></div>`).join('')
+      : '<p class="sub">Nenhum alerta ainda.</p>';
+    $('#mon-run').disabled = !!r.running;
+    $('#mon-clear').disabled = !!r.running;
+    $('#mon-clear').title = r.running
+      ? 'Aguarde o ciclo terminar para limpar os logs' : '';
+  }
+  async function load() {
+    try {
+      const r = await api('/api/tools/monitor?days=' + encodeURIComponent($('#mon-days').value));
+      render(r);
+      if (r.running && !timer) {
+        timer = setInterval(load, 3000);
+      } else if (!r.running && timer) {
+        clearInterval(timer); timer = null;
+      }
+    } catch (e) { $('#mon-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  }
+  $('#mon-save').onclick = async () => {
+    try {
+      const r = await api('/api/tools/monitor/config', { method: 'POST', body: JSON.stringify({ enabled: $('#mon-enabled').checked, interval_min: +$('#mon-interval').value, auto_swap: $('#mon-auto-swap').checked, scope: $('#mon-scope').value }) });
+      $('#mon-out').innerHTML = `<div class="msg show ok">${r.config.enabled ? `Monitor ligado: verificando a cada ${r.config.interval_min} minuto(s) e alertando no seu WhatsApp${r.config.auto_swap ? ', com troca automática para o backup' : ''}.` : 'Monitor desligado.'}</div>`;
+      load();
+    } catch (e) { $('#mon-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  $('#mon-run').onclick = async () => {
+    $('#mon-run').disabled = true;
+    try {
+      await api('/api/tools/monitor/run', { method: 'POST', body: '{}' });
+      $('#mon-out').innerHTML = '<p class="sub">Verificando os canais em segundo plano — pode sair da tela e voltar.</p>';
+      load();
+    } catch (e) { $('#mon-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; $('#mon-run').disabled = false; }
+  };
+  $('#mon-clear').onclick = async () => {
+    if (!confirm('Limpar os logs do monitor? Isso apaga o histórico de alertas e trocas, os canais caídos/suspeitos exibidos, o resumo da última verificação e o gráfico de quedas, deixando a tela limpa para começar do zero. A configuração do monitor não muda e nenhum canal é alterado.')) return;
+    $('#mon-clear').disabled = true;
+    try {
+      await api('/api/tools/monitor/clear-logs', { method: 'POST', body: '{}' });
+      $('#mon-out').innerHTML = '<div class="msg show ok">Logs limpos. A tela começa do zero na próxima verificação.</div>';
+      load();
+    } catch (e) { $('#mon-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; $('#mon-clear').disabled = false; }
+  };
+  $('#mon-days').onchange = load;
+  load();
+}
+
+/* ---------------- Canais mais assistidos ---------------- */
+/* Audiência por canal ao vivo: coleta automática a cada 5 minutos
+   (só contagem agregada por canal) e ranking Agora/Hoje/7/30 dias
+   com pico, média quando assistido e horário de pico. */
+async function vAudience() {
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Monitoramento</span>
+    <h1>Canais mais assistidos</h1>
+    <p>Quais canais têm <strong>mais gente assistindo</strong> no seu servidor. A coleta é <strong>automática, a cada 5 minutos</strong>, só com a contagem de espectadores por canal — nenhum dado de cliente aparece aqui. O histórico <strong>cresce com o tempo</strong>: o modo <strong>Agora</strong> já mostra o movimento do momento, e os rankings de <strong>Hoje, 7 e 30 dias</strong> vão ficando completos conforme as coletas acumulam. É a tela para saber o que não pode cair de jeito nenhum e onde vale investir.</p></div>
+  <div class="tool-box"><h3>Audiência</h3>
+    <div class="field" style="max-width:280px"><label>Período</label><select id="aud-period">
+      <option value="now">Agora</option>
+      <option value="today" selected>Hoje</option>
+      <option value="7d">Últimos 7 dias</option>
+      <option value="30d">Últimos 30 dias</option></select></div>
+    <div id="aud-out" style="margin-top:12px"><p class="sub">Carregando…</p></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3 id="aud-chart-title">Pico de espectadores por hora</h3>
+    <div id="aud-chart"><p class="sub">Carregando…</p></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Ranking de canais</h3>
+    <div id="aud-ranking"><p class="sub">Carregando…</p></div>
+  </div>`;
+  const fmtWhen = iso => iso ? new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+  const periodLabel = { now: 'agora', today: 'hoje', '7d': 'nos últimos 7 dias', '30d': 'nos últimos 30 dias' };
+  function render(r) {
+    const period = r.period;
+    $('#aud-out').innerHTML = `
+      <div class="totals" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">
+        <div class="total"><div class="num">${r.total_now}</div><div class="lbl">clientes assistindo agora</div></div>
+        <div class="total"><div class="num green">${r.channels_now}</div><div class="lbl">canais com audiência agora</div></div>
+        <div class="total"><div class="num blue">${r.ranking.length ? r.ranking[0].peak : 0}</div><div class="lbl">maior pico ${periodLabel[period]}</div></div>
+      </div>
+      <p class="sub">${r.collecting_since ? `Coleta automática a cada 5 minutos desde ${fmtWhen(r.collecting_since)}${r.last_sample_at ? ` · última coleta ${fmtWhen(r.last_sample_at)}` : ''}.` : 'A coleta automática começou agora: a primeira amostra entra em até 5 minutos.'}${r.now_source === 'sample' ? ' O número de agora veio da última coleta (leitura ao vivo indisponível neste momento).' : ''}</p>`;
+    $('#aud-chart-title').textContent = period === 'today'
+      ? 'Pico de espectadores por hora (hoje)'
+      : period === 'now' ? 'Movimento agora'
+      : `Pico de espectadores por dia (${periodLabel[period]})`;
+    if (period === 'now') {
+      $('#aud-chart').innerHTML = '<p class="sub">No modo Agora o ranking abaixo é o movimento do momento. Escolha Hoje, 7 ou 30 dias para ver o gráfico do período.</p>';
+    } else if (!r.chart.length || r.chart.every(c => !c.viewers)) {
+      $('#aud-chart').innerHTML = `<div class="msg show warn">Ainda não há audiência registrada ${periodLabel[period]}. A coleta roda sozinha a cada 5 minutos: volte em alguns minutos que o gráfico começa a aparecer.</div>`;
+    } else {
+      const max = Math.max(1, ...r.chart.map(c => c.viewers));
+      $('#aud-chart').innerHTML = r.chart.map(c => `<div class="mon-bar-row">
+          <div class="mon-bar-label">${esc(c.label)}</div>
+          <div class="mon-bar-track"><div class="mon-bar-fill" style="width:${c.viewers ? Math.max(3, Math.round(c.viewers / max * 100)) : 0}%"></div></div>
+          <div class="mon-bar-value">${c.viewers} espectador(es) no pico</div>
+        </div>`).join('');
+    }
+    if (!r.ranking.length) {
+      $('#aud-ranking').innerHTML = period === 'now'
+        ? '<div class="msg show warn">Nenhum cliente assistindo a canal ao vivo neste momento. Assim que alguém entrar num canal, ele aparece aqui.</div>'
+        : `<div class="msg show warn">Ainda não há dados ${periodLabel[period]}. A coleta começou agora e roda a cada 5 minutos: volte em alguns minutos para ver os primeiros canais, e em algumas horas o ranking do dia já mostra o movimento real.</div>`;
+      return;
+    }
+    $('#aud-ranking').innerHTML = r.ranking.map((c, i) => `<div class="epg-row"><div>
+        <div class="title">${i + 1}. ${esc(c.name || 'Canal sem nome')}</div>
+        <div class="meta">${esc(c.category || 'Sem categoria')} · <strong>${c.now} assistindo agora</strong>${period === 'now' ? '' : ` · pico de ${c.peak} ${periodLabel[period]} (em ${fmtWhen(c.peak_at)}) · média de ${String(c.average).replace('.', ',')} quando assistido`}</div>
+      </div></div>`).join('');
+  }
+  async function load() {
+    try {
+      const r = await api('/api/tools/audience?period=' + encodeURIComponent($('#aud-period').value));
+      render(r);
+    } catch (e) { $('#aud-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  }
+  $('#aud-period').onchange = load;
+  load();
+}
+
+/* ---------------- Alertas de servidor e load balancer ---------------- */
+async function vServerAlerts() {
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Monitoramento</span>
+    <h1>Alertas de servidor</h1>
+    <p>O painel vigia o <strong>servidor principal e os load balancers</strong> do seu XUI e avisa no <strong>seu WhatsApp</strong> se uma máquina ficar sem responder, parar de mandar leitura ou passar do limite de <strong>CPU, memória ou disco</strong>. O problema só vira alerta depois de <strong>confirmado em verificações seguidas</strong>, para não alertar por pico passageiro. O mesmo problema não gera alerta repetido, e quando normalizar você também é avisado.</p></div>
+  <div class="tool-box"><h3>Alertas</h3>
+    <div id="sa-whats"></div>
+    <label class="mv-opt mv-opt-master"><span>Alertas ligados</span><span class="mv-switch"><input type="checkbox" id="sa-enabled"><span class="mv-track"></span></span></label>
+    <div class="field" style="margin-top:12px"><label>Verificar a cada</label><select id="sa-interval">
+      <option value="1">1 minuto</option><option value="2">2 minutos</option>
+      <option value="5">5 minutos</option><option value="10">10 minutos</option>
+      <option value="20">20 minutos</option><option value="30">30 minutos</option>
+      <option value="60">60 minutos</option></select></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:12px">
+      <div class="field"><label>Limite de CPU (%)</label><input type="number" id="sa-cpu" min="50" max="99"></div>
+      <div class="field"><label>Limite de memória (%)</label><input type="number" id="sa-mem" min="50" max="99"></div>
+      <div class="field"><label>Limite de disco (%)</label><input type="number" id="sa-disk" min="50" max="99"></div>
+    </div>
+    <p class="sub">Disco só é vigiado quando o XUI entrega o uso do disco; se não vier na leitura, a tela mostra que não veio em vez de chutar um número.</p>
+    <div class="actions">
+      <button class="btn primary" id="sa-save">Salvar</button>
+      <button class="btn secondary" id="sa-run">Verificar agora</button>
+    </div>
+    <div id="sa-out" style="margin-top:10px"></div>
+    <div id="sa-status" style="margin-top:12px"></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Servidores na última verificação</h3>
+    <div id="sa-servers"><p class="sub">Carregando…</p></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Histórico de alertas</h3>
+    <div id="sa-history"><p class="sub">Carregando…</p></div>
+  </div>`;
+  const fmtWhen = iso => iso ? new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+  const fmtPct = v => v == null ? 'não veio do XUI' : (+v).toFixed(0) + '%';
+  let timer = null;
+  function render(r) {
+    $('#sa-enabled').checked = !!r.config.enabled;
+    $('#sa-interval').value = String(r.config.interval_min);
+    $('#sa-cpu').value = r.config.cpu_limit;
+    $('#sa-mem').value = r.config.mem_limit;
+    $('#sa-disk').value = r.config.disk_limit;
+    $('#sa-whats').innerHTML = r.has_whatsapp
+      ? '<div class="msg show ok">Os alertas vão para o WhatsApp da conta dona deste painel.</div>'
+      : '<div class="msg show warn">Este painel não tem conta com WhatsApp vinculada: os alertas ficam registrados aqui na tela, mas não conseguem ser enviados. Vincule o painel a uma conta com WhatsApp para receber os avisos.</div>';
+    const s = r.last_summary;
+    $('#sa-status').innerHTML =
+      (r.running ? '<p class="sub"><strong>Verificando os servidores agora…</strong></p>' : '') +
+      (r.last_error ? `<div class="msg show err">Última verificação com erro: ${esc(r.last_error)}</div>` : '') +
+      (s ? `<p class="sub">Última verificação: ${fmtWhen(r.last_run_at)} · ${s.servers} servidor(es) · ${s.active_problems} problema(s) ativo(s)${s.suspect ? ` · ${s.suspect} suspeito(s) aguardando confirmação` : ''}${r.config.enabled ? ` · próxima em até ${r.config.interval_min} minuto(s)` : ' · alertas desligados'}</p>`
+        : '<p class="sub">Nenhuma verificação ainda. Ligue os alertas e salve, ou clique em Verificar agora.</p>');
+    $('#sa-servers').innerHTML = r.servers.length
+      ? r.servers.map(x => {
+          const probs = Object.values(x.problems || {});
+          const active = probs.filter(p => p.active);
+          const suspect = probs.filter(p => !p.active);
+          return `<div class="epg-row"><div>
+            <div class="title">${esc(x.name)} ${x.is_main ? '<span class="tag info">principal</span>' : '<span class="tag same">proxy / LB</span>'} ${x.status == 1 ? badge('online', 'ok') : badge('offline', 'err')}</div>
+            <div class="meta">CPU ${fmtPct(x.cpu)} · memória ${fmtPct(x.mem_percent)} · disco ${fmtPct(x.disk_percent)} · clientes ${x.live_clients ?? '—'} · canais rodando ${x.running_streams ?? '—'}${x.stats_time ? ' · leitura do XUI de ' + fmtWhen(x.stats_time) : ' · sem leitura do XUI'}
+            ${active.length ? '<br>⚠️ ' + active.map(p => esc(p.detail)).join(' · ') + ' (alerta já enviado)' : ''}
+            ${suspect.length ? '<br>Suspeito, aguardando confirmação: ' + suspect.map(p => esc(p.detail)).join(' · ') : ''}
+            ${!probs.length ? '<br>Sem problema na última verificação.' : ''}</div>
+          </div></div>`;
+        }).join('')
+      : '<p class="sub">Nenhum servidor lido ainda. Ligue os alertas ou clique em Verificar agora.</p>';
+    $('#sa-history').innerHTML = r.history.length
+      ? r.history.map(h => `<div class="epg-row"><div>
+          <div class="title">${h.kind === 'problem' ? '⚠️ Problema em servidor' : '✅ Servidor normalizado'} — ${fmtWhen(h.at)}</div>
+          <div class="meta">${(h.items || []).map(i => esc(i.name) + ' — ' + esc(i.detail)).join('<br>')} · ${h.sent_whatsapp ? 'enviado no WhatsApp' : 'não enviado (sem WhatsApp vinculado)'}</div>
+        </div></div>`).join('')
+      : '<p class="sub">Nenhum alerta ainda.</p>';
+    $('#sa-run').disabled = !!r.running;
+  }
+  async function load() {
+    try {
+      const r = await api('/api/tools/server-alerts');
+      render(r);
+      if (r.running && !timer) timer = setInterval(load, 3000);
+      else if (!r.running && timer) { clearInterval(timer); timer = null; }
+    } catch (e) { $('#sa-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  }
+  $('#sa-save').onclick = async () => {
+    try {
+      const r = await api('/api/tools/server-alerts/config', { method: 'POST', body: JSON.stringify({ enabled: $('#sa-enabled').checked, interval_min: +$('#sa-interval').value, cpu_limit: +$('#sa-cpu').value, mem_limit: +$('#sa-mem').value, disk_limit: +$('#sa-disk').value }) });
+      $('#sa-out').innerHTML = `<div class="msg show ok">${r.config.enabled ? `Alertas ligados: verificando a cada ${r.config.interval_min} minuto(s), CPU ${r.config.cpu_limit}%, memória ${r.config.mem_limit}%, disco ${r.config.disk_limit}%.` : 'Alertas desligados.'}</div>`;
+      load();
+    } catch (e) { $('#sa-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+  $('#sa-run').onclick = async () => {
+    $('#sa-run').disabled = true;
+    try {
+      await api('/api/tools/server-alerts/run', { method: 'POST', body: '{}' });
+      $('#sa-out').innerHTML = '<p class="sub">Verificando os servidores em segundo plano — pode sair da tela e voltar.</p>';
+      load();
+    } catch (e) { $('#sa-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; $('#sa-run').disabled = false; }
+  };
+  load();
+}
+
+/* ---------------- Mover canais ---------------- */
+async function vMoverCanais() {
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Ferramenta</span>
+    <h1>Mover canais</h1>
+    <p>Muda em massa em qual servidor os canais rodam, direto no banco, sem travar igual à interface do XUI. Selecione uma categoria inteira, canais escolhidos dentro dela ou tudo, escolha o servidor de destino e confira a prévia antes de aplicar.</p></div>
+  <div class="tool-box"><h3>Servidor de destino</h3>
+    <p class="sub">Mover deixa o canal rodando <strong>exatamente nos servidores marcados aqui</strong> (um ou vários): vínculo em servidor fora do destino sai e o que falta no destino entra, preservando o ON DEMAND de cada canal. Link, nome, categoria e buquê não mudam. Canal que já está no destino é pulado, e canal sem servidor ganha vínculo no destino.</p>
+    <div class="check-grid" id="mv-servers"><p class="sub">Lendo os servidores…</p></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Opções dos canais (igual ao XUI)</h3>
+    <p class="sub">Opcional. Com <strong>Aplicar opções</strong> desligado, só move e não mexe em nenhuma opção. Ligando, valem as chavinhas abaixo em todos os canais selecionados, inclusive nos que já estão no destino. <strong>Direct Source</strong> ligado joga o canal direto e desativa todas as outras opções. <strong>Restart on Edit</strong> restarta os canais ao terminar de aplicar, para quando o <strong>ON DEMAND</strong> está desligado (canal on demand só roda no clique do cliente, não tem processo para restartar). O restart encerra o processo do canal no servidor de destino via SSH e o monitor do XUI sobe de novo — precisa do acesso SSH configurado na tela Conexão.</p>
+    <div id="mv-ssh-warn"></div>
+    <label class="mv-opt mv-opt-master"><span>Aplicar opções</span><span class="mv-switch"><input type="checkbox" id="mv-apply-options"><span class="mv-track"></span></span></label>
+    <div class="mv-options-grid" id="mv-options"><p class="sub">Lendo as opções…</p></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Canais por categoria</h3>
+    <div class="cover-toolbar">
+      <input class="search" id="mv-search" type="search" placeholder="Buscar categoria ou canal…">
+      <label class="select-all"><input type="checkbox" id="mv-all"> Selecionar tudo</label>
+      <button class="btn secondary" id="mv-clear">Limpar seleção</button>
+      <span class="cover-count" id="mv-count"></span>
+    </div>
+    <div id="mv-cats"><p class="sub">Lendo os canais do XUI…</p></div>
+    <div class="actions">
+      <button class="btn secondary" id="mv-preview">Verificar prévia</button>
+      <button class="btn hidden" id="mv-apply">Mover canais</button>
+      <button class="btn secondary hidden" id="mv-abort">Abortar</button>
+    </div>
+    <div id="mv-out" style="margin-top:10px"></div>
+    <div class="progress-wrap" id="mv-progress" style="margin-top:12px"><div class="progress-track"><div class="progress-fill" id="mv-fill" style="width:0%"></div></div>
+    <div class="progress-meta" id="mv-meta"></div></div>
+    <div id="mv-report" style="margin-top:12px"></div>
+  </div>`;
+
+  let data = null;
+  let preview = null;
+  const sel = { all: false, cats: new Set(), channels: new Set(), excluded: new Set() };
+  const dest = new Set();
+  const optState = { on_demand: 1 };
+  let applyOptions = false;
+  const openCats = new Set();
+  const serverName = id => (data.servers.find(s => s.id === id) || {}).name || ('Servidor ' + id);
+  const catName = id => (data.categories.find(c => c.id === id) || {}).name || 'Sem categoria';
+  const covered = ch => sel.all || sel.channels.has(ch.id) || ch.category_ids.some(c => sel.cats.has(c));
+  const isSelected = ch => covered(ch) && !sel.excluded.has(ch.id);
+  const selectedCount = () => data.channels.filter(isSelected).length;
+
+  function invalidate() {
+    preview = null;
+    $('#mv-apply').classList.add('hidden');
+    $('#mv-out').innerHTML = '';
+    $('#mv-count').innerHTML = '<b>' + selectedCount() + '</b> de ' + data.total_channels + ' canais selecionados';
+    $('#mv-all').checked = sel.all;
+  }
+
+  function channelRow(ch) {
+    const servers = ch.server_ids.length ? ch.server_ids.map(serverName).join(', ') : 'sem servidor';
+    return '<label class="mv-channel"><input type="checkbox" data-mv-channel="' + ch.id + '"' + (isSelected(ch) ? ' checked' : '') + '><span class="nm">' + esc(ch.name) + '</span><span class="sv">' + esc(servers) + '</span></label>';
+  }
+
+  function renderCats() {
+    const q = ($('#mv-search').value || '').trim().toLowerCase();
+    const cats = data.categories.filter(c => !q || c.name.toLowerCase().includes(q)
+      || data.channels.some(ch => ch.category_ids.includes(c.id) && ch.name.toLowerCase().includes(q)));
+    if (!cats.length) { $('#mv-cats').innerHTML = '<p class="sub">Nenhuma categoria ou canal encontrado nessa busca.</p>'; return; }
+    $('#mv-cats').innerHTML = cats.map(c => {
+      const members = data.channels.filter(ch => ch.category_ids.includes(c.id));
+      const selectedInCat = members.filter(isSelected).length;
+      const allInCat = members.length > 0 && selectedInCat === members.length;
+      const summary = c.servers.map(s => esc(s.name) + ': ' + s.count).join(' · ')
+        + (c.without_server ? (c.servers.length ? ' · ' : '') + 'sem servidor: ' + c.without_server : '');
+      let channelsHtml = '';
+      if (openCats.has(c.id)) {
+        const visible = q && !c.name.toLowerCase().includes(q)
+          ? members.filter(ch => ch.name.toLowerCase().includes(q)) : members;
+        channelsHtml = '<div class="mv-channels">' + visible.slice(0, 500).map(channelRow).join('')
+          + (visible.length > 500 ? '<p class="sub">Mostrando 500 de ' + visible.length + ' canais — use a busca ou marque a categoria inteira.</p>' : '')
+          + '</div>';
+      }
+      return '<div class="mv-cat"><div class="mv-cat-head">'
+        + '<input type="checkbox" data-mv-cat="' + c.id + '"' + (allInCat ? ' checked' : '') + (selectedInCat > 0 && !allInCat ? ' data-indeterminate="1"' : '') + '>'
+        + '<div><div class="mv-cat-name">' + esc(c.name) + ' <span class="mv-cat-meta">(' + c.count + ' canais' + (selectedInCat ? ', ' + selectedInCat + ' selecionados' : '') + ')</span></div>'
+        + '<div class="mv-cat-meta">Hoje: ' + (summary || '—') + '</div></div>'
+        + '<button class="btn secondary" data-mv-open="' + c.id + '">' + (openCats.has(c.id) ? 'Fechar' : 'Abrir canais') + '</button>'
+        + '</div>' + channelsHtml + '</div>';
+    }).join('');
+    document.querySelectorAll('[data-indeterminate]').forEach(el => { el.indeterminate = true; });
+    document.querySelectorAll('[data-mv-cat]').forEach(el => el.addEventListener('change', () => toggleCat(Number(el.dataset.mvCat), el.checked)));
+    document.querySelectorAll('[data-mv-open]').forEach(el => el.addEventListener('click', () => {
+      const id = Number(el.dataset.mvOpen);
+      if (openCats.has(id)) openCats.delete(id); else openCats.add(id);
+      renderCats();
+    }));
+    document.querySelectorAll('[data-mv-channel]').forEach(el => el.addEventListener('change', () => toggleChannel(Number(el.dataset.mvChannel), el.checked)));
+  }
+
+  function toggleCat(catId, checked) {
+    if (checked) {
+      sel.cats.add(catId);
+      data.channels.filter(ch => ch.category_ids.includes(catId)).forEach(ch => sel.excluded.delete(ch.id));
+    } else {
+      if (sel.all) {
+        // Desmarcar uma categoria do "tudo": vira seleção das outras.
+        sel.all = false;
+        data.categories.forEach(c => { if (c.id !== catId) sel.cats.add(c.id); });
+      }
+      sel.cats.delete(catId);
+      data.channels.filter(ch => ch.category_ids.includes(catId)).forEach(ch => sel.channels.delete(ch.id));
+    }
+    invalidate(); renderCats();
+  }
+
+  function toggleChannel(channelId, checked) {
+    const ch = data.channels.find(c => c.id === channelId);
+    if (checked) {
+      sel.excluded.delete(channelId);
+      if (!covered(ch)) sel.channels.add(channelId);
+    } else {
+      sel.channels.delete(channelId);
+      if (covered(ch)) sel.excluded.add(channelId);
+    }
+    invalidate(); renderCats();
+  }
+
+  function selectionPayload() {
+    return { all: sel.all, category_ids: [...sel.cats], channel_ids: [...sel.channels], excluded_channel_ids: [...sel.excluded] };
+  }
+
+  function renderJob(job) {
+    const s = JSON.parse(job.summary || '{}');
+    const tot = s.total || 0, done = s.processed || 0;
+    const pct = tot ? Math.round(done / tot * 100) : (job.status === 'running' ? 0 : 100);
+    $('#mv-progress').classList.add('show');
+    $('#mv-fill').style.width = pct + '%';
+    $('#mv-meta').innerHTML = '<span><b>' + done + '</b> / ' + tot + ' canais (' + pct + '%)</span><span><b>' + (s.moved || 0) + '</b> movidos</span><span><b>' + (s.skipped || 0) + '</b> já estavam no destino</span>';
+    if (job.status !== 'running') {
+      $('#mv-abort').classList.add('hidden');
+      $('#mv-apply').disabled = false;
+      const destNames = (s.destination || []).map(d => d.name).join(', ');
+      $('#mv-report').innerHTML = (job.status === 'aborted' ? '<div class="msg show warn">Mover canais abortado — o que já foi movido fica como está.</div>' : '')
+        + '<div class="msg show ' + (job.status === 'error' ? 'err' : 'ok') + '">Pronto: <b>' + (s.moved || 0) + '</b> canais movidos para <b>' + esc(destNames) + '</b>, <b>' + (s.skipped || 0) + '</b> já estavam no destino, <b>' + (s.created_link || 0) + '</b> ganharam vínculo.'
+        + (s.restart && s.restart.requested ? (s.restart.error ? '<br><b>Restart on Edit não executado:</b> ' + esc(s.restart.error) : '<br><b>Restart on Edit:</b> ' + (s.restart.restarted || 0) + ' processo(s) encerrado(s) em ' + esc((s.restart.servers || []).join(', ') || '—') + ', ' + (s.restart.without_process || 0) + ' sem processo rodando.') : '')
+        + '</div>'
+        + '<div class="actions" style="margin-top:10px"><button class="btn secondary" id="mv-copy-report">Copiar relatório</button><span class="sub" id="mv-copy-out"></span></div>';
+      const cp = $('#mv-copy-report');
+      if (cp) cp.onclick = async () => {
+        try { await navigator.clipboard.writeText(s.report_text || ''); $('#mv-copy-out').textContent = 'Relatório copiado.'; }
+        catch (e) { $('#mv-copy-out').textContent = 'Não foi possível copiar automaticamente.'; }
+      };
+      loadOverview(false);
+    }
+  }
+
+  function pollJob(jobId) {
+    if (window._mvTimer) { clearInterval(window._mvTimer); window._mvTimer = null; }
+    $('#mv-abort').classList.remove('hidden');
+    $('#mv-abort').onclick = async () => {
+      if (!confirm('Abortar o mover canais? Os canais já movidos ficam no destino.')) return;
+      try { await api('/api/jobs/' + jobId + '/abort', { method: 'POST', body: '{}' }); $('#mv-out').innerHTML = '<p class="sub">Abortando…</p>'; }
+      catch (e) { $('#mv-out').innerHTML = '<div class="msg show err">' + esc(e.message) + '</div>'; }
+    };
+    let fails = 0;
+    const timer = setInterval(async () => {
+      try {
+        const job = await api('/api/jobs/' + jobId);
+        fails = 0;
+        renderJob(job);
+        if (job.status !== 'running') { clearInterval(timer); window._mvTimer = null; }
+      } catch (e) {
+        if (++fails >= 5) { clearInterval(timer); window._mvTimer = null; $('#mv-out').innerHTML = '<div class="msg show err">' + esc(e.message) + '</div>'; }
+      }
+    }, 2000);
+    window._mvTimer = timer;
+  }
+
+
+  function optionsPayload() {
+    if (!applyOptions) return {};
+    if (optState.direct_source === 1) return { direct_source: 1 };
+    const out = {};
+    (data.options || []).forEach(o => { out[o.key] = optState[o.key] === 1 ? 1 : 0; });
+    if (out.on_demand === 1) out.restart_on_edit = 0;
+    return out;
+  }
+
+  function renderOptions() {
+    const directOn = applyOptions && optState.direct_source === 1;
+    const restartDim = optState.on_demand === 1;
+    $('#mv-options').innerHTML = (data.options || []).map(o => {
+      const dimmed = !applyOptions || (directOn && o.key !== 'direct_source')
+        || (o.key === 'restart_on_edit' && restartDim);
+      return '<label class="mv-opt' + (dimmed ? ' mv-opt-dim' : '') + '"><span>' + esc(o.label) + '</span>'
+        + '<span class="mv-switch"><input type="checkbox" data-mv-option="' + o.key + '"'
+        + (optState[o.key] === 1 ? ' checked' : '') + (dimmed && o.key !== 'direct_source' ? ' disabled' : (!applyOptions ? ' disabled' : ''))
+        + '><span class="mv-track"></span></span></label>';
+    }).join('') || '<p class="sub">Este XUI não expõe essas opções.</p>';
+    const warn = $('#mv-ssh-warn');
+    if (warn) warn.innerHTML = (applyOptions && optState.restart_on_edit === 1
+      && optState.on_demand !== 1 && !directOn && data && !data.ssh_configured)
+      ? '<div class="msg show warn">Restart on Edit precisa do acesso SSH configurado na tela Conexão. Sem ele, os canais são movidos mas não restartados.</div>' : '';
+    document.querySelectorAll('[data-mv-option]').forEach(el => el.addEventListener('change', () => {
+      optState[el.dataset.mvOption] = el.checked ? 1 : 0;
+      invalidate(); renderOptions();
+    }));
+  }
+
+  async function loadOverview(resetSelection = true) {
+    try {
+      data = await api('/api/tools/move-channels/overview');
+      if (resetSelection) {
+        sel.all = false; sel.cats.clear(); sel.channels.clear(); sel.excluded.clear(); dest.clear();
+      }
+      $('#mv-servers').innerHTML = data.servers.map(s =>
+        '<label class="check-item"><input type="checkbox" data-mv-server="' + s.id + '"' + (dest.has(s.id) ? ' checked' : '') + '> ' + esc(s.name) + (s.is_main ? ' (principal)' : '') + (s.enabled ? '' : ' (desativado)') + '</label>').join('')
+        || '<p class="sub">Nenhum servidor registrado no XUI conectado.</p>';
+      document.querySelectorAll('[data-mv-server]').forEach(el => el.addEventListener('change', () => {
+        const id = Number(el.dataset.mvServer);
+        if (el.checked) dest.add(id); else dest.delete(id);
+        invalidate();
+      }));
+      renderOptions();
+      invalidate(); renderCats();
+    } catch (e) {
+      $('#mv-cats').innerHTML = '<div class="msg show err">' + esc(e.message) + '</div>';
+      $('#mv-servers').innerHTML = '';
+    }
+  }
+
+  $('#mv-apply-options').addEventListener('change', e => {
+    applyOptions = e.target.checked;
+    invalidate(); if (data) renderOptions();
+  });
+  $('#mv-search').addEventListener('input', () => { if (data) renderCats(); });
+  $('#mv-all').addEventListener('change', e => {
+    sel.all = e.target.checked;
+    if (sel.all) { sel.cats.clear(); sel.channels.clear(); sel.excluded.clear(); }
+    invalidate(); renderCats();
+  });
+  $('#mv-clear').onclick = () => {
+    sel.all = false; sel.cats.clear(); sel.channels.clear(); sel.excluded.clear();
+    invalidate(); renderCats();
+  };
+
+  $('#mv-preview').onclick = async () => {
+    preview = null;
+    $('#mv-apply').classList.add('hidden');
+    if (!dest.size) { $('#mv-out').innerHTML = '<div class="msg show warn">Escolha pelo menos um servidor de destino.</div>'; return; }
+    if (!selectedCount()) { $('#mv-out').innerHTML = '<div class="msg show warn">Selecione pelo menos um canal, uma categoria ou tudo.</div>'; return; }
+    $('#mv-out').innerHTML = '<p class="sub">Verificando…</p>';
+    try {
+      const r = await api('/api/tools/move-channels/preview', { method: 'POST', body: JSON.stringify({ selection: selectionPayload(), destination_ids: [...dest], options: optionsPayload() }) });
+      preview = r;
+      const destNames = r.destination.map(d => d.name).join(', ');
+      $('#mv-out').innerHTML = '<div class="msg show warn"><b>' + r.total_selected + '</b> canais selecionados para mover para <b>' + esc(destNames) + '</b>: <b>' + r.to_move + '</b> vão mudar de servidor, <b>' + r.already_there + '</b> já estão no destino e serão pulados'
+        + (r.without_link ? ', <b>' + r.without_link + '</b> estão sem servidor e ganham vínculo no destino' : '') + '.<br>'
+        + 'Categorias: ' + r.categories.map(c => esc(c.name) + ' (' + c.count + '),').join(' ').replace(/,$/, '') + '.<br>'
+        + 'Hoje eles rodam em: ' + (r.current_servers.map(s => esc(s.name) + ': ' + s.count).join(' · ') || 'nenhum servidor') + '.'
+        + ((r.options || []).length ? '<br>Opções: ' + r.options.map(o => esc(o.label) + ' = ' + (o.value ? 'ligado' : 'desligado')).join(', ') + '.' : '')
+        + ((r.options_unavailable || []).length ? '<br>Não aplica neste XUI: ' + r.options_unavailable.map(o => esc(o.label)).join(', ') + '.' : '')
+        + (r.restart && r.restart.requested ? '<br><b>Restart on Edit:</b> ' + r.restart.channels + ' canais serão restartados ao final em ' + esc(r.restart.destination.join(', ')) + (r.restart.warning ? '. <b>' + esc(r.restart.warning) + '</b>' : '.') : '')
+        + '</div>'
+        + (r.examples.length ? '<p class="sub">Exemplos: ' + r.examples.map(esc).join(', ') + (r.total_selected > r.examples.length ? '…' : '') + '</p>' : '');
+      if (r.to_move > 0 || (r.options || []).length) $('#mv-apply').classList.remove('hidden');
+    } catch (e) { $('#mv-out').innerHTML = '<div class="msg show err">' + esc(e.message) + '</div>'; }
+  };
+
+  $('#mv-apply').onclick = async () => {
+    if (!preview || (!preview.to_move && !(preview.options || []).length)) return;
+    const destNames = preview.destination.map(d => d.name).join(', ');
+    const optText = (preview.options || []).length ? ' Opções: ' + preview.options.map(o => o.label + ' = ' + (o.value ? 'ligado' : 'desligado')).join(', ') + '.' : '';
+    if (!confirm('Mover ' + preview.to_move + ' canais para ' + destNames + '? Eles passam a rodar só nesse(s) servidor(es). ' + preview.already_there + ' já estão lá e serão pulados no mover.' + optText)) return;
+    $('#mv-apply').disabled = true;
+    $('#mv-out').innerHTML = '<p class="sub">Movendo em lotes…</p>';
+    try {
+      const r = await api('/api/tools/move-channels/start', { method: 'POST', body: JSON.stringify({ selection: selectionPayload(), destination_ids: [...dest], options: optionsPayload() }) });
+      preview = null;
+      $('#mv-apply').classList.add('hidden');
+      pollJob(r.job_id);
+    } catch (e) {
+      $('#mv-out').innerHTML = '<div class="msg show err">' + esc(e.message) + '</div>';
+      $('#mv-apply').disabled = false;
+    }
+  };
+
+  await loadOverview();
+  // Retoma mover canais em andamento ao abrir a tela.
+  try {
+    const r = await api('/api/jobs');
+    const job = (r.jobs || []).find(j => j.kind === 'move-channels');
+    if (job && job.status === 'running') {
+      renderJob(job);
+      $('#mv-out').innerHTML = '<p class="sub">Mover canais em andamento — retomando o progresso…</p>';
+      pollJob(job.id);
+    }
+  } catch (e) { /* sem job anterior */ }
+}
+
 /* ---------------- Limpeza de linhas ---------------- */
 async function vLinhas() {
   main.innerHTML = `
@@ -1444,7 +2137,7 @@ async function vLinhas() {
   <div class="tool-box"><h3>Limpar linhas antigas</h3>
     <p class="sub">Escolha o critério e verifique a prévia — nada é apagado nela. Apagar é definitivo, sem volta.</p>
     <div class="field"><label>Critério</label>
-      <label class="select-all"><input type="radio" name="ln-criterion" value="expired_days" checked> Vencidas há mais de <input id="ln-days" type="number" min="1" max="36500" value="365" style="width:80px"> dias</label>
+      <label class="select-all"><input type="radio" name="ln-criterion" value="expired_days" checked> Vencidas há mais de <input id="ln-days" type="number" onfocus="this.select()" min="0" max="36500" value="365" style="width:80px"> dias</label>
       <label class="select-all"><input type="radio" name="ln-criterion" value="trials_dead"> Testes vencidos/desativados</label>
       <label class="select-all"><input type="radio" name="ln-criterion" value="disabled"> Desativadas</label></div>
     <div class="actions"><button class="btn secondary" id="ln-preview">Verificar prévia</button>
@@ -1479,7 +2172,7 @@ async function vLinhas() {
   </div>`;
   const CRIT_LABEL = { expired_days: 'vencidas', trials_dead: 'testes vencidos/desativados', disabled: 'desativadas' };
   const criterion = () => document.querySelector('input[name="ln-criterion"]:checked').value;
-  const days = () => Math.max(1, parseInt($('#ln-days').value, 10) || 365);
+  const days = () => { const v = parseInt($('#ln-days').value, 10); return Number.isNaN(v) ? 365 : Math.min(36500, Math.max(0, v)); };
   let preview = null;
 
   async function loadStats() {
@@ -1512,7 +2205,7 @@ async function vLinhas() {
     try {
       const r = await api('/api/tools/lines/preview', { method: 'POST', body: JSON.stringify({ criterion: criterion(), days: days() }) });
       preview = r;
-      if (!r.count) { $('#ln-out').innerHTML = `<div class="msg show">Nenhuma linha entra nesse critério. Nada seria apagado.</div>`; return; }
+      if (!r.count) { const t = r.criterion === 'expired_days' ? `vencidas há mais de ${r.days} dias` : CRIT_LABEL[r.criterion]; $('#ln-out').innerHTML = `<div class="msg show">Nenhuma linha entra nesse critério (${esc(t)}). Nada seria apagado.</div>`; return; }
       const critTxt = r.criterion === 'expired_days' ? `vencidas há mais de ${r.days} dias` : CRIT_LABEL[r.criterion];
       $('#ln-out').innerHTML = `<div class="msg show warn"><b>${r.count}</b> linhas ${esc(critTxt)} seriam apagadas, de um total de <b>${r.total}</b>. Linhas ativas/válidas não entram.</div>` +
         r.examples.map(e => `<div class="epg-row"><div><div class="title">${esc(e.username)}</div><div class="meta">${esc(e.category)} · vencimento: ${esc(e.exp_date)}</div></div></div>`).join('') +
@@ -2397,7 +3090,7 @@ async function vBackupTelegram() {
     <p class="sub" id="bt-status">${cfg.configured ? `Bot configurado (token ••••${esc(cfg.token_tail)} · chat ${esc(cfg.chat_id)}). Deixe o token em branco para manter o salvo.` : 'Bot de backup ainda não configurado.'}</p>
     <div class="actions"><button class="btn secondary" id="bt-save">Salvar bot de backup</button>
       <button class="btn secondary" id="bt-test">Testar envio</button></div>
-    <p class="sub" style="margin-top:10px">Como ligar: 1) No Telegram, fale com o <strong>@BotFather</strong> e crie um bot com /newbot — ele devolve o token. 2) Abra o bot e envie qualquer mensagem (ou adicione o bot no grupo/canal). 3) Descubra o chat ID abrindo https://api.telegram.org/botSEU_TOKEN/getUpdates no navegador (procure "chat" com o "id") ou falando com o bot @getmyid_bot. 4) Cole o token e o chat ID aqui, salve e teste.</p>
+    ${botStepsHtml('Cole o token e o chat ID aqui, salve e teste.')}
     <div id="bt-config-out" style="margin-top:10px"></div>
   </div>
   <div class="panel" style="margin-top:14px"><h3>Fazer backup</h3>
@@ -2603,3 +3296,99 @@ async function vRelatorio() {
   <div class="runs">${jobs.map(j => `<div class="run-row"><span>${esc(j.started_at)} — ${esc(j.bouquet || 'todos')}</span><span>${esc(j.status)}</span></div>`).join('')}</div>`;
 }
 boot();
+
+/* Sugestões: botão flutuante no canto inferior direito. O cliente
+   manda a ideia de funcionalidade e ela chega no administrador;
+   aqui ele vê as que já enviou e o andamento de cada uma. */
+const SUGGESTION_STATUS = { new: 'Recebida', read: 'Lida', reviewing: 'Em análise', done: 'Feita', discarded: 'Não será feita' };
+function suggestionsOpen(open) {
+  const box = $('#suggestions-box');
+  box.classList.toggle('hidden', !open);
+  $('#suggestions-fab').setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) { $('#suggestions-text').focus(); loadMySuggestions(); }
+}
+async function loadMySuggestions() {
+  try {
+    const r = await api('/api/suggestions');
+    const list = r.suggestions || [];
+    $('#suggestions-history').innerHTML = list.length
+      ? `<div class="suggestions-history-title">Suas sugestões enviadas</div>` + list.map(s => `
+        <div class="suggestion-item">
+          <p>${esc(s.text)}</p>
+          <span class="badge">${esc(SUGGESTION_STATUS[s.status] || s.status)}</span>
+          <span class="suggestion-when">${s.created_at ? new Date(s.created_at).toLocaleString('pt-BR') : ''}</span>
+        </div>`).join('')
+      : '';
+  } catch { $('#suggestions-history').innerHTML = ''; }
+}
+$('#suggestions-fab').addEventListener('click', () =>
+  suggestionsOpen($('#suggestions-box').classList.contains('hidden')));
+$('#suggestions-close').addEventListener('click', () => suggestionsOpen(false));
+$('#suggestions-cancel').addEventListener('click', () => suggestionsOpen(false));
+$('#suggestions-text').addEventListener('input', e => {
+  $('#suggestions-count').textContent = e.target.value.length + '/2000';
+});
+$('#suggestions-send').addEventListener('click', async () => {
+  const text = $('#suggestions-text').value.trim();
+  $('#suggestions-error').textContent = '';
+  $('#suggestions-ok').classList.add('hidden');
+  if (text.length < 3) {
+    $('#suggestions-error').textContent = 'Escreva a sua sugestão antes de enviar.';
+    return;
+  }
+  const btn = $('#suggestions-send');
+  btn.disabled = true;
+  try {
+    const r = await api('/api/suggestions', { method: 'POST', body: JSON.stringify({ text }) });
+    $('#suggestions-text').value = '';
+    $('#suggestions-count').textContent = '0/2000';
+    const ok = $('#suggestions-ok');
+    ok.textContent = r.message || 'Sugestão enviada. Obrigado!';
+    ok.classList.remove('hidden');
+    loadMySuggestions();
+  } catch (err) {
+    $('#suggestions-error').textContent = err.message;
+  } finally { btn.disabled = false; }
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !$('#suggestions-box').classList.contains('hidden'))
+    suggestionsOpen(false);
+});
+
+/* Novidades: selo com não lidas; abrir mostra o que mudou e
+   marcar como lido vale só para este painel. */
+async function refreshNewsBadge() {
+  try {
+    const r = await api('/api/release-notes');
+    const badge = $('#news-badge');
+    badge.textContent = r.unread || '';
+    badge.classList.toggle('hidden', !r.unread);
+  } catch { /* selo é só um aviso */ }
+}
+async function loadNews() {
+  const r = await api('/api/release-notes');
+  const notes = r.notes || [];
+  $('#news-list').innerHTML = notes.length ? notes.map(n => `
+    <div class="news-item ${n.read ? '' : 'unread'}">
+      <span class="news-when">${n.published_at ? new Date(n.published_at).toLocaleDateString('pt-BR') : ''}${n.read ? '' : ' · novo'}</span>
+      <h3>${esc(n.title)}</h3><p>${esc(n.body)}</p>
+    </div>`).join('')
+    : '<p style="color:var(--muted)">Nenhuma novidade por aqui ainda.</p>';
+  const badge = $('#news-badge');
+  badge.textContent = r.unread || '';
+  badge.classList.toggle('hidden', !r.unread);
+}
+function newsOpen(open) {
+  $('#news-box').classList.toggle('hidden', !open);
+  $('#news-btn').setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) loadNews().catch(() => {});
+}
+$('#news-btn').addEventListener('click', () =>
+  newsOpen($('#news-box').classList.contains('hidden')));
+$('#news-close').addEventListener('click', () => newsOpen(false));
+$('#news-read-all').addEventListener('click', async () => {
+  try {
+    await api('/api/release-notes/read', { method: 'POST', body: '{}' });
+    await loadNews();
+  } catch { /* tenta de novo ao abrir */ }
+});

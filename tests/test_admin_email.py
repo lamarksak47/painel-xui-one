@@ -171,10 +171,10 @@ def test_recuperacao_completa_derruba_sessoes(ctx, smtp):
                  .filter_by(admin_id=admin_id).one())
         assert token.token_hash and token.token_hash != raw_token
         assert token.expires_at > utcnow_dt()
-        queued = (s.query(models.MessageLog)
+        queued = [r for r in s.query(models.MessageLog)
                   .filter_by(channel="email",
-                             marco="admin_password_reset",
-                             destination=email).all())
+                             marco="admin_password_reset").all()
+                  if r.destination == email]
         assert len(queued) == 1 and queued[0].status == "sent"
         assert raw_token not in (queued[0].payload or "")
         assert raw_token not in (queued[0].detail or "")
@@ -234,11 +234,10 @@ def test_email_desconhecido_resposta_generica(ctx, smtp):
     assert smtp.messages == []
     with models.session() as s:
         assert s.query(models.AdminToken).count() == tokens_before
-        assert not (s.query(models.MessageLog)
+        assert not [r for r in s.query(models.MessageLog)
                     .filter_by(channel="email",
-                               marco="admin_password_reset",
-                               destination="desconhecido@teste.com")
-                    .first())
+                               marco="admin_password_reset").all()
+                    if r.destination == "desconhecido@teste.com"]
 
 
 def test_admin_antigo_sem_email_cadastra_e_entra_por_ele(ctx, smtp):
@@ -309,11 +308,11 @@ def test_limite_de_pedidos_de_recuperacao(ctx, smtp):
         tokens = (s.query(models.AdminToken)
                   .filter_by(admin_id=admin_id).all())
         assert len(tokens) == 1  # um pedido por minuto
-        queued = (s.query(models.MessageLog)
-                  .filter_by(channel="email",
-                             marco="admin_password_reset",
-                             destination=email,
-                             status="queued").count())
+        queued = len([r for r in s.query(models.MessageLog)
+                      .filter_by(channel="email",
+                                 marco="admin_password_reset",
+                                 status="queued").all()
+                      if r.destination == email])
         assert queued == 1
     email_delivery.process_queue()
     assert len(smtp.to(email)) == 1

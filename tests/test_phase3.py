@@ -399,9 +399,9 @@ def test_erro_marca_failed_com_retry_e_espera(ctx, evo):
     # Passada a espera e com a API de volta, envia.
     evo.fail_numbers.discard(number)
     with models.session() as s:
-        for row in (s.query(models.MessageLog)
-                    .filter_by(destination=number, status="failed")
-                    .all()):
+        for row in [r for r in s.query(models.MessageLog)
+                    .filter_by(status="failed").all()
+                    if r.destination == number]:
             row.last_attempt_at = utcnow_dt() - timedelta(hours=2)
         s.commit()
     process()

@@ -322,10 +322,10 @@ def test_confirmacao_de_conta_fluxo_completo(ctx, smtp):
         assert token.token_hash == hashlib.sha256(
             raw.encode()).hexdigest()
         assert token.token_hash != raw
-        queued = (s.query(models.MessageLog)
+        queued = [r for r in s.query(models.MessageLog)
                   .filter_by(channel="email",
-                             marco="account_confirmation",
-                             destination=email).one())
+                             marco="account_confirmation").all()
+                  if r.destination == email][0]
         assert raw not in (queued.payload or "")
         assert raw not in (queued.detail or "")
 
@@ -392,10 +392,10 @@ def test_redefinicao_de_senha_fluxo_completo(ctx, smtp):
     assert r.status_code == 200
     assert "Se houver uma conta" in r.json()["message"]
     with models.session() as s:
-        assert (s.query(models.MessageLog)
-                .filter_by(channel="email", marco="password_reset",
-                           destination="ninguem@teste.com")
-                .count()) == 0
+        assert not [r for r in s.query(models.MessageLog)
+                    .filter_by(channel="email",
+                               marco="password_reset").all()
+                    if r.destination == "ninguem@teste.com"]
 
     r = client.post("/api/account/forgot-password", headers=ROOT,
                     json={"email": email})
@@ -561,8 +561,9 @@ def test_sem_smtp_mantem_na_fila_e_depois_envia(ctx, monkeypatch):
     result = process()
     assert result["configured"] is False and result["sent"] == 0
     with models.session() as s:
-        rows = (s.query(models.MessageLog)
-                .filter_by(channel="email", destination=email).all())
+        rows = [r for r in s.query(models.MessageLog)
+                .filter_by(channel="email").all()
+                if r.destination == email]
         assert rows and all(r.status == "queued" for r in rows)
         assert all((r.attempts or 0) == 0 for r in rows)
     configure_smtp(ctx)
@@ -586,8 +587,9 @@ def test_falha_retry_limitado_e_email_fora_nao_quebra(ctx, smtp):
     assert renewed["panel"]["expires_at"] > panel["expires_at"]
     process()
     with models.session() as s:
-        rows = (s.query(models.MessageLog)
-                .filter_by(channel="email", destination=email).all())
+        rows = [r for r in s.query(models.MessageLog)
+                .filter_by(channel="email").all()
+                if r.destination == email]
         assert rows and all(r.status == "failed" for r in rows)
         assert all(FAKE_PASS not in (r.last_error or "") for r in rows)
         welcome_id = [r.id for r in rows if r.marco == "welcome"][0]

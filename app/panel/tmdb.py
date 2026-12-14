@@ -22,6 +22,15 @@ QUALITY_RE = re.compile(
 SEP_RE = re.compile(r"[-–—:|]\s*$")
 
 
+class TmdbError(Exception):
+    """Falha de comunicação/autenticação com o TMDB (diferente de
+    'não encontrado', que devolve None). status = HTTP, quando houver."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
 def clean_title(name: str):
     """'O Menino [Lançamento] 4K' -> ('O Menino', None).
     Devolve (título limpo, ano ou None)."""
@@ -50,10 +59,30 @@ def _similar_enough(query: str, result: dict) -> bool:
     return False
 
 
+def _get_json(api_key, path, params=None, language="pt-BR", timeout=10):
+    """GET na API do TMDB; levanta TmdbError em falha HTTP/rede."""
+    try:
+        r = requests.get(
+            f"https://api.themoviedb.org/3{path}",
+            params={"api_key": api_key, "language": language or "pt-BR",
+                    **(params or {})},
+            timeout=timeout, headers={"User-Agent": "Painel-XUI-One/1.0 (tmdb)"})
+        r.raise_for_status()
+        return r.json() or {}
+    except TmdbError:
+        raise
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        raise TmdbError(f"TMDB respondeu com erro ({status or exc}).",
+                        status=status) from exc
+
+
 def search_tmdb(api_key: str, title: str, year=None, media_type="movie",
-                language="pt-BR", timeout=10):
+                language="pt-BR", timeout=10, raise_errors=False):
     """Busca o conteúdo no TMDB e devolve o melhor resultado, ou None.
-    media_type: 'movie' ou 'tv'."""
+    media_type: 'movie' ou 'tv'. Com raise_errors, falha de comunicação
+    levanta TmdbError em vez de virar None (a Correção TMDB precisa
+    separar 'não encontrado' de 'erro')."""
     clean, y = clean_title(title)
     if year is None:
         year = y
@@ -61,16 +90,16 @@ def search_tmdb(api_key: str, title: str, year=None, media_type="movie",
         return None
     kind = "movie" if media_type == "movie" else "tv"
     try:
-        r = requests.get(
-            f"https://api.themoviedb.org/3/search/{kind}",
-            params={"api_key": api_key, "language": language or "pt-BR",
-                    "query": clean, "include_adult": "false",
+        data = _get_json(
+            api_key, f"/search/{kind}",
+            params={"query": clean, "include_adult": "false",
                     **({"year": year} if kind == "movie" and year else {}),
                     **({"first_air_date_year": year} if kind == "tv" and year else {})},
-            timeout=timeout, headers={"User-Agent": "Painel-XUI-One/1.0 (tmdb)"})
-        r.raise_for_status()
-        results = (r.json() or {}).get("results") or []
-    except Exception:
+            language=language, timeout=timeout)
+        results = data.get("results") or []
+    except TmdbError:
+        if raise_errors:
+            raise
         return None
     for res in results[:5]:
         if not isinstance(res, dict):
@@ -87,6 +116,95 @@ def search_tmdb(api_key: str, title: str, year=None, media_type="movie",
                 "overview": res.get("overview") or "",
             }
     return None
+
+
+def _credits(data):
+    credits = data.get("credits") or {}
+    cast = ", ".join(c.get("name") or "" for c in (credits.get("cast") or [])[:10]
+                     if c.get("name"))
+    director = ", ".join(c.get("name") or "" for c in (credits.get("crew") or [])
+                         if c.get("job") == "Director" and c.get("name"))
+    if not director:
+        director = ", ".join(c.get("name") or ""
+                             for c in (data.get("created_by") or []) if c.get("name"))
+    return cast, director
+
+
+def tmdb_details(api_key: str, tmdb_id, media_type="movie",
+                 language="pt-BR", timeout=10):
+    """Detalhes completos de um filme/série pelo TMDB id: sinopse,
+    elenco, diretor, gênero, duração, nota, capa e data. Devolve dict
+    normalizado ou None (id inexistente). Falha de comunicação levanta
+    TmdbError."""
+    kind = "movie" if media_type == "movie" else "tv"
+    try:
+        data = _get_json(api_key, f"/{kind}/{tmdb_id}",
+                         params={"append_to_response": "credits,videos"},
+                         language=language, timeout=timeout)
+    except TmdbError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    if not data.get("id"):
+        return None
+    cast, director = _credits(data)
+    runtime = data.get("runtime") or 0
+    if not runtime and data.get("episode_run_time"):
+        runtime = (data["episode_run_time"] or [0])[0] or 0
+    trailer = ""
+    for v in ((data.get("videos") or {}).get("results") or []):
+        if v.get("site") == "YouTube" and v.get("key"):
+            trailer = v["key"]
+            break
+    return {
+        "tmdb_id": str(data.get("id") or ""),
+        "title": data.get("title") or data.get("name") or "",
+        "original_title": data.get("original_title") or data.get("original_name") or "",
+        "backdrop_path": data.get("backdrop_path") or "",
+        "poster_path": data.get("poster_path") or "",
+        "release_date": data.get("release_date") or data.get("first_air_date") or "",
+        "vote_average": data.get("vote_average") or 0,
+        "overview": data.get("overview") or "",
+        "genre": ", ".join(g.get("name") or "" for g in (data.get("genres") or [])
+                           if g.get("name")),
+        "cast": cast, "director": director,
+        "runtime": int(runtime or 0), "trailer": trailer,
+    }
+
+
+def tmdb_season_episodes(api_key: str, series_tmdb_id, season,
+                         language="pt-BR", timeout=10):
+    """Episódios de uma temporada: {número do episódio: metadados}
+    (nome, sinopse, foto, data de exibição, nota, duração). Uma só
+    chamada por temporada. Temporada inexistente devolve {}."""
+    try:
+        data = _get_json(api_key,
+                         f"/tv/{series_tmdb_id}/season/{int(season)}",
+                         language=language, timeout=timeout)
+    except TmdbError as exc:
+        if exc.status == 404:
+            return {}
+        raise
+    out = {}
+    for ep in data.get("episodes") or []:
+        num = ep.get("episode_number")
+        if num is None:
+            continue
+        director = ", ".join(c.get("name") or "" for c in (ep.get("crew") or [])
+                             if c.get("job") == "Director" and c.get("name"))
+        cast = ", ".join(c.get("name") or "" for c in (ep.get("guest_stars") or [])[:10]
+                         if c.get("name"))
+        out[int(num)] = {
+            "tmdb_id": str(ep.get("id") or ""),
+            "name": ep.get("name") or "",
+            "overview": ep.get("overview") or "",
+            "still_path": ep.get("still_path") or "",
+            "air_date": ep.get("air_date") or "",
+            "vote_average": ep.get("vote_average") or 0,
+            "runtime": int(ep.get("runtime") or 0),
+            "director": director, "cast": cast,
+        }
+    return out
 
 
 def tmdb_image(path: str, size: str = "w600_and_h900_bestv2") -> str:

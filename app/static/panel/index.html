@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/panel/style.css?v=20261212-api-jogos">
+<link rel="stylesheet" href="/static/panel/style.css?v=20261214-mais-assistidos">
 </head>
 <body>
 <div id="login-view" class="hidden">
@@ -71,6 +71,10 @@
     <button class="nav-item" data-view="series"><span class="dot"></span>Séries</button>
     <button class="nav-item" data-view="canais"><span class="dot"></span>Canais</button>
     <button class="nav-item" data-view="montar"><span class="dot"></span>Montar canais</button>
+    <div class="nav-section">Monitoramento</div>
+    <button class="nav-item" data-view="monitor"><span class="dot"></span>Monitor de canais</button>
+    <button class="nav-item" data-view="serveralerts"><span class="dot"></span>Alertas de servidor</button>
+    <button class="nav-item" data-view="audience"><span class="dot"></span>Canais mais assistidos</button>
     <div class="nav-section">Ferramentas</div>
     <button class="nav-item" data-view="epg"><span class="dot"></span>EPG</button>
     <button class="nav-item" data-view="tmdb"><span class="dot"></span>Correção TMDB</button>
@@ -79,6 +83,7 @@
     <button class="nav-item" data-view="credenciais"><span class="dot"></span>Usuário/senha das fontes</button>
     <button class="nav-item" data-view="capas"><span class="dot"></span>Trocar capas</button>
     <button class="nav-item" data-view="organizar"><span class="dot"></span>Organizar categorias</button>
+    <button class="nav-item" data-view="movercanais"><span class="dot"></span>Mover canais</button>
     <button class="nav-item" data-view="jogos"><span class="dot"></span>Jogos do dia</button>
     <button class="nav-item" data-view="canaljogos"><span class="dot"></span>Canal de jogos</button>
     <button class="nav-item" data-view="renomear"><span class="dot"></span>Renomear em massa</button>
@@ -93,10 +98,40 @@
     </div>
   </aside>
   <main>
-    <div class="session-bar"><div class="session-info"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg><span>Acesso protegido <span class="who">· <span id="me-label"></span></span></span></div></div>
+    <div class="session-bar"><div class="session-info"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg><span>Acesso protegido <span class="who">· <span id="me-label"></span></span></span></div><button id="news-btn" type="button" aria-haspopup="dialog" aria-expanded="false">Novidades <span id="news-badge" class="news-badge hidden"></span></button></div>
+    <div id="news-box" class="hidden" role="dialog" aria-modal="false" aria-labelledby="news-title">
+      <div class="suggestions-head"><div><h2 id="news-title">Novidades</h2>
+      <p>O que mudou no AlpSync. A atualização já está valendo, você não precisa aplicar nada.</p></div>
+      <button id="news-close" type="button" aria-label="Fechar novidades">×</button></div>
+      <div id="news-list"></div>
+      <div class="suggestions-actions"><button class="btn" id="news-read-all" type="button">Marcar como lido</button></div>
+    </div>
     <div id="main"></div>
   </main>
+  <button id="suggestions-fab" type="button" aria-haspopup="dialog" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.4 1 2.3h6c0-.9.4-1.8 1-2.3A7 7 0 0 0 12 2z"/></svg>
+    <span>Sugestões</span>
+  </button>
+  <div id="suggestions-box" class="hidden" role="dialog" aria-modal="false" aria-labelledby="suggestions-title">
+    <div class="suggestions-head">
+      <div>
+        <h2 id="suggestions-title">Sugestões</h2>
+        <p>Sentiu falta de alguma funcionalidade? Conte para a gente. A sua ideia pode virar recurso para todos os clientes.</p>
+      </div>
+      <button id="suggestions-close" type="button" aria-label="Fechar sugestões">×</button>
+    </div>
+    <label for="suggestions-text">Sua sugestão</label>
+    <textarea id="suggestions-text" rows="4" maxlength="2000" placeholder="Ex.: queria uma função que..."></textarea>
+    <div class="suggestions-meta"><span id="suggestions-count">0/2000</span></div>
+    <div class="ok-msg hidden" id="suggestions-ok"></div>
+    <div class="err-msg" id="suggestions-error"></div>
+    <div class="suggestions-actions">
+      <button class="btn secondary" id="suggestions-cancel" type="button">Cancelar</button>
+      <button class="btn" id="suggestions-send" type="button">Enviar sugestão</button>
+    </div>
+    <div id="suggestions-history"></div>
+  </div>
 </div>
-<script src="/static/panel/app.js?v=20261212-api-jogos"></script>
+<script src="/static/panel/app.js?v=20261214-mais-assistidos"></script>
 </body>
 </html>

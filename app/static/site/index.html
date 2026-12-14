@@ -6,7 +6,7 @@
 <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=20261212-logo"><link rel="icon" type="image/png" sizes="64x64" href="/static/favicon.png?v=20261212-logo">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/shared.css?v=20261212-logo">
+<link rel="stylesheet" href="/static/shared.css?v=20261212-visual-tech">
 </head>
 <body>
 <header class="top"><div class="wrap top-in">
@@ -62,6 +62,7 @@
 
 <div id="view-register" class="hidden"><div class="wrap"><div class="card form-card">
   <h2>Criar conta</h2>
+  <p class="muted hidden" id="register-referral-note">Você chegou por um link de indicação. Crie sua conta e aproveite o AlpSync!</p>
   <form id="register-form">
     <label>Nome completo</label><input id="reg-name" required autocomplete="name">
     <label>E-mail</label><input id="reg-email" type="email" required autocomplete="email">
@@ -130,6 +131,16 @@
   </div>
   <h3>Meus painéis</h3>
   <div class="grid" id="my-panels"></div>
+  <h3 style="margin-top:32px">Indicação</h3>
+  <div class="card" id="referral-card">
+    <p id="referral-rule" class="muted">Carregando sua indicação…</p>
+    <label>Seu link de indicação</label>
+    <div class="row"><input id="referral-link" readonly style="flex:1;margin:0">
+      <button class="btn small" id="referral-copy" type="button">Copiar link</button></div>
+    <div class="stats" id="referral-stats" style="margin-top:16px"></div>
+    <div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>Indicado</th><th>Cadastro</th><th>Situação</th><th>Desconto</th></tr></thead>
+    <tbody id="referral-history"></tbody></table></div>
+  </div>
   <h3 style="margin-top:32px">Comprar outro painel</h3>
   <div class="grid" id="buy-plans"></div>
   <h3 style="margin-top:32px">Histórico de pagamentos</h3>
@@ -173,6 +184,6 @@
 </div></div>
 
 <footer><div class="wrap"><span class="footer-brand"><img class="brand-logo small" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync</span> — sincronizador para XUI One. <span id="support-info"></span></div></footer>
-<script src="/static/site/app.js?v=20261212-painel-avulso"></script>
+<script src="/static/site/app.js?v=20261212-indicacao"></script>
 </body>
 </html>

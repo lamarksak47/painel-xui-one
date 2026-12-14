@@ -17,7 +17,7 @@ import threading
 import requests
 
 from .db import get_fernet
-from .sync import added_text, report_text
+from .sync import added_text
 
 SETTING_KEY = "telegram_bot"
 API_BASE = "https://api.telegram.org"
@@ -172,11 +172,16 @@ def build_messages(kind, summary):
     """Monta o que será enviado ao fim do job. Devolve uma lista de
     ações: (\"msg\", texto) ou (\"doc\", legenda, nome_arquivo, conteúdo).
 
-    - Erro/aborto/bloqueio: um aviso curto.
-    - Concluída: resumo (totais) + o texto de \"Adicionados e
-      atualizados\" no formato que o Alan já usa. Curto vai numa só
-      mensagem; médio é dividido em partes; muito grande vai o resumo
-      por mensagem e o relatório completo como documento."""
+    - Erro/aborto: um aviso curto.
+    - Concluída sem item novo (0 inseridos) ou bloqueada pela trava
+      de quantidade: não envia nada — pedido do Alan em 13/12/2026,
+      o canal do Telegram só recebe quando há adição para listar.
+      Log e relatório no painel registram tudo normalmente.
+    - Concluída com adição: só o texto de \"Adicionados e atualizados\"
+      no formato que o Alan já usa, sem cabeçalho de resumo com totais
+      (pedido dele em 13/12/2026). Curto vai numa só mensagem; médio é
+      dividido em partes; muito grande vai como documento, também sem
+      o cabeçalho."""
     label = KIND_LABEL.get(kind, kind)
     st = (summary or {}).get("status") or ""
     date = (summary or {}).get("finished_date") or ""
@@ -189,39 +194,25 @@ def build_messages(kind, summary):
             detail = f" — {details[-1]}"
         return [("msg", f"❌ Sincronia de {label} terminou com erro{(' em ' + date) if date else ''}{detail}")]
     if st == "blocked":
-        return [("msg", f"⏸️ Sincronia de {label} bloqueada pela trava de quantidade: lista e alvo têm a mesma quantidade, nada foi alterado.")]
-    # Concluída.
+        return []
+    # Concluída: só avisa quando houve item novo adicionado.
     ins = (summary or {}).get("inserted", 0)
-    upd = (summary or {}).get("updated", 0)
-    skip = (summary or {}).get("skipped", 0)
-    header = [f"✅ Sincronia de {label} concluída{(' — ' + date) if date else ''}",
-              f"Inseridos: {ins} | Atualizados: {upd} | Pulados: {skip}"]
-    corr = (summary or {}).get("correction_total") or 0
-    if corr:
-        header.append(f"Correções de itens já existentes: {corr}")
-    wiped = (summary or {}).get("wiped") or {}
-    if (summary or {}).get("mode") == "fresh" and wiped:
-        header.append(f"Modo do zero: apagados {wiped.get('streams', 0)} streams, "
-                      f"{wiped.get('series_rows', 0)} séries e "
-                      f"{wiped.get('categories_deleted', 0)} categorias antigas.")
-    header_text = "\n".join(header)
+    if not ins:
+        return []
     try:
         details_text = added_text(kind, summary or {})
     except Exception:
         details_text = ""
-    full = (header_text + "\n\n" + details_text).strip()
+    full = details_text.strip()
     if len(full) <= CHUNK_LIMIT:
-        return [("msg", full)]
+        return [("msg", full)] if full else []
     if len(full) <= DOC_THRESHOLD:
         return [("msg", part) for part in split_text(full)]
-    # Muito grande: resumo por mensagem + relatório completo em arquivo.
-    try:
-        doc_text = report_text(summary or {})
-    except Exception:
-        doc_text = full
+    # Muito grande: a própria lista vai como documento, sem cabeçalho
+    # de resumo com totais.
     fname = f"relatorio-{label}-{date.replace('/', '-') or 'sincronia'}.txt"
-    return [("msg", header_text + "\n\n📎 Relatório completo em anexo (lista muito grande para mensagem)."),
-            ("doc", f"Relatório completo — sincronia de {label} {date}", fname, doc_text)]
+    return [("doc", f"Relatório completo — sincronia de {label} {date}",
+             fname, full + "\n")]
 
 
 def _deliver(db, data_dir, summary):
@@ -235,6 +226,8 @@ def _deliver(db, data_dir, summary):
         return False
     try:
         actions = build_messages(kind, summary)
+        if not actions:
+            return False
         for action in actions:
             if action[0] == "msg":
                 send_message(cfg["token"], cfg["chat_id"], action[1])

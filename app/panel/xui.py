@@ -76,17 +76,43 @@ def read_overview(cfg: dict, password: str) -> dict:
             live_by_server = {r["server_id"]: r["n"] for r in cur.fetchall()}
             cur.execute("SELECT geoip_country_code, COUNT(*) AS n FROM lines_live GROUP BY geoip_country_code ORDER BY n DESC")
             geo = [{"country": r["geoip_country_code"] or "??", "count": r["n"]} for r in cur.fetchall()]
+            # Colunas de disco variam entre instalações do XUI: só lê
+            # as que existirem, sem inventar métrica que não veio.
+            cur.execute("SHOW COLUMNS FROM servers_stats")
+            stats_cols = {r["Field"] for r in cur.fetchall()}
+            disk_cols = [c for c in ("total_disk_used", "disk_used",
+                                     "total_disk_used_percent",
+                                     "disk_used_percent", "disk_percent")
+                         if c in stats_cols]
+            extra = (", " + ", ".join(disk_cols)) if disk_cols else ""
             for s in servers:
-                cur.execute("SELECT cpu, cpu_cores, total_mem, total_mem_used, total_mem_used_percent, total_disk_space, uptime, connections, users, streams, total_running_streams, bytes_sent, bytes_received, time FROM servers_stats WHERE server_id=%s ORDER BY time DESC LIMIT 1", (s["id"],))
+                cur.execute("SELECT cpu, cpu_cores, total_mem, total_mem_used, total_mem_used_percent, total_disk_space, uptime, connections, users, streams, total_running_streams, bytes_sent, bytes_received, time" + extra + " FROM servers_stats WHERE server_id=%s ORDER BY time DESC LIMIT 1", (s["id"],))
                 st = cur.fetchone() or {}
+                disk_percent = None
+                for c in ("total_disk_used_percent", "disk_used_percent",
+                          "disk_percent"):
+                    if st.get(c) is not None:
+                        disk_percent = st[c]
+                        break
+                if disk_percent is None:
+                    used = st.get("total_disk_used", st.get("disk_used"))
+                    total = st.get("total_disk_space")
+                    if used is not None and total:
+                        disk_percent = round(used / total * 100, 1)
+                stats_time = st.get("time")
                 s["metrics"] = {
                     "cpu": st.get("cpu"), "cpu_cores": st.get("cpu_cores"),
                     "mem_used_percent": st.get("total_mem_used_percent"),
                     "mem_used": st.get("total_mem_used"), "mem_total": st.get("total_mem"),
-                    "disk_total": st.get("total_disk_space"), "uptime": st.get("uptime"),
+                    "disk_total": st.get("total_disk_space"),
+                    "disk_used_percent": disk_percent,
+                    "uptime": st.get("uptime"),
                     "connections": st.get("connections"), "users": st.get("users"),
                     "streams": st.get("streams"), "running_streams": st.get("total_running_streams"),
                     "bytes_sent": st.get("bytes_sent"), "bytes_received": st.get("bytes_received"),
+                    "stats_time": (stats_time.isoformat()
+                                   if hasattr(stats_time, "isoformat")
+                                   else stats_time),
                 }
                 s["live_clients"] = live_by_server.get(s["id"], 0)
                 s["running_streams"] = st.get("total_running_streams") or 0

@@ -177,6 +177,8 @@ def start_checkout(account_id, plan_id, kind, panel_id=None) -> dict:
         except CheckoutError:
             row.provider = "mercadopago"
             row.status = "failed"
+            services._release_discount(
+                s, row, "falha ao criar a cobrança Pix")
             s.add(AuditLog(actor="system", action="pix.create_failed",
                            detail=f"pedido {row.id} ({row.kind})"))
             s.commit()
@@ -216,6 +218,9 @@ def regenerate_pix(account_id, payment_id) -> dict:
                     "message": "A cobrança atual ainda está válida."}
         account = s.get(Account, account_id)
         plan = s.get(Plan, pay.plan_id)
+        # Desconto devolvido no vencimento é reservado de novo para
+        # este mesmo pedido (ou o valor volta ao preço cheio).
+        services.ensure_discount_for_regenerated_pix(s, pay)
         old_provider_id = pay.provider_payment_id or "none"
         # Libera o id antigo antes de gravar o novo (coluna única).
         pay.provider_payment_id = None
@@ -226,6 +231,8 @@ def regenerate_pix(account_id, payment_id) -> dict:
                            f"{old_provider_id}")
         except CheckoutError:
             pay.status = "failed"
+            services._release_discount(
+                s, pay, "falha ao gerar novo Pix")
             s.add(AuditLog(actor="system", action="pix.regenerate_failed",
                            detail=f"pedido {pay.id}"))
             s.commit()
@@ -276,11 +283,14 @@ def _apply_provider_status(pay_id, data, actor) -> dict:
             if pay.status == "pending":
                 pay.status = "expired" if status == "cancelled" \
                     else "failed"
+            services._release_discount(
+                s, pay, f"cobrança {status} no Mercado Pago")
             s.add(AuditLog(actor=actor, action=f"pix.{status}",
                            detail=f"pedido {pay.id}"))
         elif pay.status == "pending" and pay.pix_expires_at \
                 and pay.pix_expires_at <= utcnow_dt():
             pay.status = "expired"
+            services._release_discount(s, pay, "cobrança vencida")
             s.add(AuditLog(actor=actor, action="pix.expired",
                            detail=f"pedido {pay.id} cobrança vencida"))
         s.commit()

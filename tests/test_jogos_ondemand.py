@@ -57,8 +57,12 @@ class FakeCursor:
             self._one = {c: None for c in STREAM_COLS}
             self._one.update({"id": params[0], "type": 1,
                               "stream_display_name": "ESPN 4",
+                              "stream_icon": "https://original.example/logo.png",
                               "stream_source": '["http://fonte/canal"]'})
         elif s.startswith("INSERT INTO streams("):
+            cols = [c.strip("`") for c in
+                    s[s.index("(") + 1:s.index(")")].split(",")]
+            self.conn.stream_inserts.append(dict(zip(cols, params)))
             self.lastrowid = 900001
         elif s.startswith("SELECT * FROM streams_servers WHERE stream_id"):
             # Original em dois servidores: um on demand, outro não.
@@ -93,6 +97,7 @@ class FakeCursor:
 class FakeConn:
     def __init__(self):
         self.queries = []
+        self.stream_inserts = []
         self.server_inserts = []
         self.committed = False
 
@@ -113,7 +118,7 @@ def test_copia_de_jogo_nasce_on_demand(monkeypatch):
     fake = FakeConn()
     monkeypatch.setattr(xui, "connect", lambda cfg, password: fake)
     monkeypatch.setattr(jogos, "jogos_preview",
-                        lambda target, sports=None, server_ids=None: {
+                        lambda target, sports=None, server_ids=None, **kw: {
         "date": "2026-12-12", "sports": ["futebol"],
         "games": [{"channel_id": 555, "display_name": "14:20 - A x B",
                    "start": 1797109800}],
@@ -135,3 +140,27 @@ def test_copia_de_jogo_nasce_on_demand(monkeypatch):
         assert row["stream_status"] == 0
         assert row["pid"] is None
         assert row["stream_started"] is None
+
+
+def _apply_with_cover(monkeypatch, cover_url):
+    fake = FakeConn()
+    monkeypatch.setattr(xui, "connect", lambda cfg, password: fake)
+    monkeypatch.setattr(jogos, "jogos_preview",
+                        lambda target, sports=None, server_ids=None, **kw: {
+        "date": "2026-12-12", "sports": ["futebol"],
+        "games": [{"channel_id": 555, "display_name": "14:20 - A x B",
+                   "start": 1797109800}],
+    })
+    jogos.jogos_apply(SimpleNamespace(cfg={}, password="x"), "CANAIS",
+                      cover_url=cover_url, server_ids=[1])
+    return fake.stream_inserts[0]["stream_icon"]
+
+
+def test_capa_vazia_usa_capa_padrao_do_sistema(monkeypatch):
+    assert _apply_with_cover(monkeypatch, "") == jogos.default_cover_url()
+    assert _apply_with_cover(monkeypatch, "   ") == jogos.default_cover_url()
+
+
+def test_capa_customizada_substitui_a_padrao(monkeypatch):
+    custom = "https://cliente.example/minha-capa.png"
+    assert _apply_with_cover(monkeypatch, custom) == custom

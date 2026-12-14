@@ -59,7 +59,13 @@ def resolve_front(host: str):
 def _page(name: str, status: int = 200) -> HTMLResponse:
     path = os.path.join(STATIC_DIR, name)
     with open(path, encoding="utf-8") as f:
-        return HTMLResponse(f.read(), status_code=status)
+        # HTML nunca em cache: sem isto o navegador pode segurar um
+        # index antigo apontando para assets antigos e a tela nova
+        # "não aparece" mesmo com o deploy aplicado.
+        return HTMLResponse(
+            f.read(), status_code=status,
+            headers={"Cache-Control": "no-store, no-cache, "
+                     "must-revalidate"})
 
 
 class HostRoutingMiddleware(BaseHTTPMiddleware):
@@ -70,9 +76,19 @@ class HostRoutingMiddleware(BaseHTTPMiddleware):
         front, code = resolve_front(host)
         request.state.front = front
         request.state.panel_code = code
-        CURRENT_PANEL_ID.set(None)
-        CURRENT_PANEL_CODE.set(None)
+        # Isolamento entre painéis: o painel da requisição vive só
+        # nesta requisição. Os tokens são restaurados no fim (finally
+        # abaixo) para nenhum resíduo vazar para a próxima requisição
+        # atendida pelo mesmo worker.
+        _tok_id = CURRENT_PANEL_ID.set(None)
+        _tok_code = CURRENT_PANEL_CODE.set(None)
+        try:
+            return await self._dispatch(request, call_next, front, code)
+        finally:
+            CURRENT_PANEL_ID.reset(_tok_id)
+            CURRENT_PANEL_CODE.reset(_tok_code)
 
+    async def _dispatch(self, request: Request, call_next, front, code):
         if front == "panel":
             with models.session() as s:
                 panel = (s.query(models.Panel)

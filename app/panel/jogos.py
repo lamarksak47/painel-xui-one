@@ -664,6 +664,12 @@ def jogos_apply(target, bouquet, cover_url="", limit=None, sports=None,
                                 f"orig={orig['id']}:start={game['start']}")
                 row["order"] = next_order + idx
                 row["added"] = now
+                # Cópia sem direct: só ON DEMAND no servidor
+                # escolhido, mesmo se o original tiver direct.
+                if "direct_source" in row:
+                    row["direct_source"] = 0
+                if "target_container" in row:
+                    row["target_container"] = ""
                 row["custom_sid"] = None
                 row["uuid"] = None
                 cols_sql = ",".join(f"`{c}`" for c in stream_cols)

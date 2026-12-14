@@ -231,6 +231,42 @@ class TenantDB:
                     .limit(limit).all())
             return [self._job_dict(j) for j in rows]
 
+    def running_job(self, kind):
+        """Job em andamento desse tipo, consultado direto no banco
+        (não depende de ele estar entre os últimos N jobs)."""
+        with models.session() as s:
+            j = (s.query(PanelJob)
+                 .filter_by(panel_id=self.panel_id, kind=kind,
+                            status="running")
+                 .order_by(PanelJob.started_at.desc()).first())
+            return self._job_dict(j) if j else None
+
+    def running_jobs(self):
+        """Todos os jobs em andamento DESTE painel (proteção entre
+        funções pesadas: sincronia, TMDB, links, backup etc. não devem
+        rodar juntas sem o cliente confirmar)."""
+        with models.session() as s:
+            rows = (s.query(PanelJob)
+                    .filter_by(panel_id=self.panel_id, status="running")
+                    .order_by(PanelJob.started_at.asc()).all())
+            return [self._job_dict(j) for j in rows]
+
+    # Pedido de aborto persistido: com mais de um worker do uvicorn, o
+    # pedido pode cair num processo e o job estar rodando em outro; o
+    # conjunto em memória (ABORT_REQUESTS) sozinho não alcança o worker.
+    def request_abort(self, job_id):
+        self.set_setting(f"abort:{job_id}", "1")
+
+    def abort_requested(self, job_id):
+        return self.get_setting(f"abort:{job_id}") == "1"
+
+    def clear_abort(self, job_id):
+        with models.session() as s:
+            row = s.get(PanelSetting, (self.panel_id, f"abort:{job_id}"))
+            if row is not None:
+                s.delete(row)
+                s.commit()
+
     # ---- settings / conexão ----
     def set_setting(self, key, value):
         with models.session() as s:

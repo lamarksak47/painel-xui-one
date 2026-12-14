@@ -22,25 +22,28 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
-from . import config, models, premiere_epg, services
+from . import config, models, premiere_epg, services, telegram_bot
 from .panel import backup_telegram as backup_tg
 from .panel import canal_jogos as canal_jg
 from .panel.jogos import (DEFAULT_SPORTS, LEAGUES, SPORT_LABELS,
                           clean_leagues, clean_server_ids, clean_sports,
                           jogos_apply, jogos_clear, jogos_preview,
                           jogos_servers)
+from .panel import audience as channel_audience
+from .panel import monitor as channel_monitor
+from .panel import server_alerts
 from .panel.linkcheck import domain_delete, domain_preview, run_link_check
 from .panel.lines_cleanup import (lines_preview, lines_stats,
                                   run_lines_cleanup)
+from .panel.move_channels import (move_overview, move_preview,
+                                  run_move_channels)
 from .panel.resellers_cleanup import (resellers_preview, resellers_stats,
                                       run_resellers_cleanup)
 from .panel.m3u import fetch_m3u, parse_m3u  # noqa: F401
 from .panel.normalize import normalize, normalize_channel
 from .panel.sync import report_text, run_sync
 from .panel.target import LocalTarget, XuiTarget
-from .panel.telegram import notify_sync_finished
 from .panel.telegram import save_config as tg_save_config
-from .panel.telegram import send_test as tg_send_test
 from .panel.telegram import status as tg_status
 from .security import check_password, get_fernet
 from .tenant_db import (CURRENT_PANEL_CODE, CURRENT_PANEL_ID, TenantDB,
@@ -93,6 +96,9 @@ _HEAVY_LABELS = {
     "m3u-read": "leitura da lista M3U",
     "lines-cleanup": "limpeza de linhas",
     "resellers-cleanup": "limpeza de revendas",
+    "move-channels": "mover canais de servidor",
+    "channel-monitor": "monitor de canais",
+    "server-alerts": "alertas de servidor",
 }
 
 
@@ -233,8 +239,9 @@ def _heavy_endpoint(kind):
 
 
 # ---- Conflito de horário das funções automáticas ----
-# Regra abrangente do Alan: duas automáticas do mesmo painel não
-# podem ficar no mesmo horário. TODA função automática com horário
+# Regra abrangente do Alan: duas automáticas do mesmo painel
+# precisam ficar a pelo menos 30 minutos de distância uma da
+# outra. TODA função automática com horário
 # entra na lista abaixo e chama _check_auto_conflict ao salvar —
 # função automática nova só precisa ser registrada aqui para já
 # nascer coberta pela regra (ver app/panel/auto_schedule.py).
@@ -278,10 +285,11 @@ def _auto_schedule_entries():
 
 
 def _check_auto_conflict(key, label, time, weekday=-1, enabled=True):
-    """Recusa salvar automática em horário já ocupado por outra
-    função deste painel, nomeando a função e sugerindo horário
-    livre. Desligada não ocupa; o próprio horário continua livre
-    para a própria função."""
+    """Recusa salvar automática a menos de 30 minutos de outra
+    função deste painel, nomeando a função vizinha e sugerindo o
+    horário livre mais próximo. Desligada não ocupa nem exige
+    distância; o próprio horário continua livre para a própria
+    função."""
     if not enabled:
         return
     from .panel.auto_schedule import conflict_message
@@ -488,6 +496,112 @@ def status(user=Depends(require_user)):
             "xui_configured": bool(conn.get("host"))}
 
 
+# ---------------- Sugestões ----------------
+SUGGESTION_MAX_CHARS = 2000
+SUGGESTION_MAX_PER_HOUR = 5
+
+
+def _suggestion_dict(row):
+    return {"id": row.id, "text": row.text, "status": row.status,
+            "created_at": row.created_at.isoformat(timespec="seconds")
+            if row.created_at else None}
+
+
+@router.get("/api/suggestions")
+def list_suggestions(user=Depends(require_user)):
+    """Sugestões enviadas por ESTE painel (isolamento absoluto)."""
+    panel = current_panel()
+    with models.session() as s:
+        rows = (s.query(models.Suggestion)
+                .filter_by(panel_id=panel.id)
+                .order_by(models.Suggestion.id.desc()).limit(20).all())
+        return {"suggestions": [_suggestion_dict(r) for r in rows],
+                "max_chars": SUGGESTION_MAX_CHARS}
+
+
+@router.post("/api/suggestions")
+async def create_suggestion(req: Request, user=Depends(require_user)):
+    """Cliente manda uma sugestão de funcionalidade; ela chega na
+    seção Sugestões do administrador, ligada a este painel."""
+    body = await req.json()
+    text = str(body.get("text") or "").strip()
+    if len(text) < 3:
+        raise HTTPException(400, "Escreva a sua sugestão antes de enviar.")
+    if len(text) > SUGGESTION_MAX_CHARS:
+        raise HTTPException(
+            400, f"A sugestão pode ter no máximo {SUGGESTION_MAX_CHARS} "
+                 "caracteres. Resuma um pouco e envie de novo.")
+    panel = current_panel()
+    with models.session() as s:
+        since = models.utcnow() - timedelta(hours=1)
+        recent = (s.query(models.Suggestion)
+                  .filter(models.Suggestion.panel_id == panel.id,
+                          models.Suggestion.created_at >= since).count())
+        if recent >= SUGGESTION_MAX_PER_HOUR:
+            raise HTTPException(
+                429, "Você já enviou várias sugestões na última hora. "
+                     "Aguarde um pouco para enviar outra.")
+        row = models.Suggestion(panel_id=panel.id,
+                                account_id=panel.account_id,
+                                text=text, status="new")
+        s.add(row)
+        s.commit()
+        return {"ok": True,
+                "message": "Sugestão enviada. Obrigado! Ela já chegou "
+                           "para a nossa equipe.",
+                "suggestion": _suggestion_dict(row)}
+
+
+# ---------------- Novidades ----------------
+def _visible_release_notes(s, panel_id):
+    from sqlalchemy import or_
+    return (s.query(models.ReleaseNote)
+            .filter(or_(models.ReleaseNote.audience == "all",
+                        models.ReleaseNote.panel_id == panel_id))
+            .order_by(models.ReleaseNote.published_at.desc(),
+                      models.ReleaseNote.id.desc()).limit(50).all())
+
+
+@router.get("/api/release-notes")
+def list_release_notes(user=Depends(require_user)):
+    """Novidades visíveis para ESTE painel (todas + teste dele),
+    com o que ele já leu. Ler aqui nunca afeta outro painel."""
+    panel = current_panel()
+    with models.session() as s:
+        rows = _visible_release_notes(s, panel.id)
+        read_ids = {r.release_note_id for r in
+                    s.query(models.ReleaseNoteRead)
+                    .filter_by(panel_id=panel.id).all()}
+        notes = [{"id": r.id, "title": r.title, "body": r.body,
+                  "published_at": r.published_at.isoformat(
+                      timespec="seconds") if r.published_at else None,
+                  "read": r.id in read_ids} for r in rows]
+        return {"notes": notes,
+                "unread": sum(1 for n in notes if not n["read"])}
+
+
+@router.post("/api/release-notes/read")
+async def mark_release_notes_read(req: Request,
+                                  user=Depends(require_user)):
+    """Marca novidades como lidas só para este painel. Sem ids no
+    corpo, marca todas as visíveis."""
+    body = await req.json() if req.headers.get("content-length") else {}
+    panel = current_panel()
+    with models.session() as s:
+        visible = {r.id for r in _visible_release_notes(s, panel.id)}
+        wanted = body.get("ids")
+        ids = visible if not wanted else visible & {
+            int(i) for i in wanted if str(i).isdigit()}
+        already = {r.release_note_id for r in
+                   s.query(models.ReleaseNoteRead)
+                   .filter_by(panel_id=panel.id).all()}
+        for note_id in ids - already:
+            s.add(models.ReleaseNoteRead(panel_id=panel.id,
+                                         release_note_id=note_id))
+        s.commit()
+        return {"ok": True, "unread": len(visible - already - ids)}
+
+
 # ---------------- Conexão ----------------
 @router.get("/api/connection")
 def get_connection(user=Depends(require_user)):
@@ -499,7 +613,8 @@ def get_connection(user=Depends(require_user)):
             "ssh_host": db.get_setting("ssh_host", "") or "",
             "ssh_user": db.get_setting("ssh_user", "root") or "root",
             "ssh_port": int(db.get_setting("ssh_port", "22") or 22),
-            "has_ssh_password": bool(db.get_setting("ssh_password_enc", ""))}
+            "has_ssh_password": bool(db.get_setting("ssh_password_enc", "")),
+            "panel_code": CURRENT_PANEL_CODE.get()}
 
 
 @router.post("/api/connection/test")
@@ -993,53 +1108,17 @@ async def sync_kind(kind: str, req: Request, user=Depends(require_user)):
         mode = "update"
     source = body.get("source") if body.get("source") in ("m3u", "api") else "m3u"
     url = (body.get("url") or "").strip()
-    if source == "api" and kind == "series":
-        # Séries via API: os episódios são buscados dentro do worker.
-        if not url:
-            raise HTTPException(400, "Informe o link da lista para sincronizar via API.")
-        _guard_heavy(body, _heavy_label(kind), hard_kinds=(kind,))
-        job_id = _start_sync_job(kind, bouquet, mappings, selected, source="api", url=url,
-                                 adult_map=adult, adult_bouquet=adult_bouquet, mode=mode)
-        if not job_id:
-            raise HTTPException(409, f"Já existe uma sincronia de {kind} em andamento. "
-                                     "Aguarde terminar ou aborte a atual antes de iniciar outra.")
-        return {"job_id": job_id, "status": "running", "kind": kind,
-                "bouquet": bouquet, "total": 0, "target": get_target()[1]}
-    snap = db.latest_snapshot()
-    if not snap:
-        raise HTTPException(400, "Leia primeiro um link M3U (Ler link) antes de sincronizar.")
-    items = json.loads(snap["items_json"])
-    from .panel.m3u import M3UItem, M3UList
-    lst = M3UList([M3UItem(**it) for it in items])
-    # Trava de quantidade: checada de forma síncrona (rápida) antes de
-    # rodar em segundo plano, para não devolver "running" quando bloqueado.
-    # No modo do zero ela não se aplica: o alvo será apagado e virará 0.
-    from .panel.sync import KIND_ITEMS
-    all_items = getattr(lst, KIND_ITEMS[kind])
-    sel_items = [i for i in all_items if selected is None or (i.group or "Sem categoria") in set(selected)]
-    if kind == "series":
-        m3u_qty = len({i.series or i.name for i in sel_items})
-    else:
-        m3u_qty = len(sel_items)
-    target, tkind = get_target()
-    target_qty = target.counts()[{"movie": "movie", "series": "series", "channel": "channel"}[kind]]
-    if mode != "fresh" and m3u_qty == target_qty:
-        job_id = f"sync-{kind}-{secrets.token_hex(4)}"
-        summary = {"job_id": job_id, "kind": kind, "bouquet": bouquet,
-                   "m3u_qty": m3u_qty, "target_qty_before": target_qty,
-                   "total": len(sel_items), "processed": 0,
-                   "inserted": 0, "updated": 0, "skipped": 0,
-                   "not_selected": len(all_items) - len(sel_items),
-                   "categories_reused": 0, "categories_created": 0,
-                   "blocked_by_quantity_gate": True, "status": "blocked",
-                   "details": [f"Trava de quantidade: lista e alvo têm a mesma quantidade "
-                               f"de {kind} ({m3u_qty}). Sincronia não executada."]}
-        db.save_job(job_id, kind, bouquet, "blocked", summary)
-        db.log(summary["details"][0], level="warning", job_id=job_id)
-        # Aviso curto no Telegram (se configurado): não atrasa a resposta.
-        notify_sync_finished(db, DATA_DIR, summary, background=True)
-        return {**summary, "target": tkind}
-
+    if not url:
+        # Sem link no pedido: usa o link da última leitura para baixar
+        # a lista nova; sem nenhum link, não há o que sincronizar.
+        snap = db.latest_snapshot()
+        url = (snap or {}).get("url") or ""
+    if not url:
+        raise HTTPException(400, "Informe o link da lista (Ler link) antes de sincronizar.")
+    # A lista é baixada DE NOVO em segundo plano dentro do worker,
+    # antes de comparar quantidades e sincronizar (pedido do Alan:
+    # nunca sincronizar a partir do snapshot antigo). A trava de
+    # quantidade roda lá dentro, já com as contagens da lista nova.
     _guard_heavy(body, _heavy_label(kind), hard_kinds=(kind,))
     job_id = _start_sync_job(kind, bouquet, mappings, selected, source=source, url=url,
                              adult_map=adult, adult_bouquet=adult_bouquet, mode=mode)
@@ -1047,7 +1126,8 @@ async def sync_kind(kind: str, req: Request, user=Depends(require_user)):
         raise HTTPException(409, f"Já existe uma sincronia de {kind} em andamento. "
                                  "Aguarde terminar ou aborte a atual antes de iniciar outra.")
     return {"job_id": job_id, "status": "running", "kind": kind,
-            "bouquet": bouquet, "total": len(sel_items), "target": tkind}
+            "bouquet": bouquet, "total": 0, "target": get_target()[1]}
+
 
 
 # ---------------- Sincronia: job em segundo plano + automática ----------------
@@ -1073,12 +1153,81 @@ def _running_job(kind):
     return None
 
 
+def _save_fresh_snapshot(url, lst):
+    """Guarda a lista recém-baixada como snapshot + resumo da tela."""
+    counts = lst.counts()
+    db.save_snapshot(url, counts, [
+        {"name": i.name, "url": i.url, "group": i.group, "kind": i.kind,
+         "series": i.series, "season": i.season, "episode": i.episode,
+         "tvg_id": i.tvg_id, "tvg_logo": i.tvg_logo, "cover": i.cover,
+         "tmdb_id": i.tmdb_id, "year": i.year, "rating": i.rating,
+         "plot": i.plot, "cast": i.cast, "director": i.director,
+         "genre": i.genre, "release_date": i.release_date,
+         "trailer": i.trailer, "runtime": i.runtime}
+        for i in lst.items])
+    cat_counts = {}
+    for i in lst.items:
+        key = (i.group or "Sem categoria", i.kind)
+        cat_counts[key] = cat_counts.get(key, 0) + 1
+    try:
+        db.set_setting("m3u_summary", json.dumps({
+            "url": url, "counts": counts,
+            "category_counts": [{"name": k[0], "kind": k[1], "count": v}
+                                for k, v in sorted(cat_counts.items())],
+            "series": (lst.series_names or [])[:50],
+            "sample": [{"name": i.name, "group": i.group, "kind": i.kind}
+                       for i in lst.items[:20]],
+            "item_count": len(lst.items)}, ensure_ascii=False))
+    except Exception:
+        pass
+    return counts
+
+
+def _fetch_fresh_list(kind, source, url, job_id=None):
+    """Baixa a lista NOVA antes de sincronizar (manual e automática).
+
+    Pedido do Alan: ao iniciar, o sistema baixa outra M3U nova em
+    segundo plano, compara as quantidades com o banco e só então
+    atualiza o que não tem — nunca sincroniza a partir do snapshot
+    antigo. Se o download falhar, levanta erro claro e a sincronia
+    NÃO roda com a lista velha (nunca fingir que baixou)."""
+    host = urlparse(url or "").hostname or ""
+    if source == "api":
+        from .panel.xtream import fetch_api_items
+        db.log(f"Buscando dados novos na API do provedor ({host}) "
+               "antes de sincronizar...", job_id=job_id)
+        try:
+            lst = fetch_api_items(url, kind)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(
+                f"Não foi possível buscar os dados novos na API do "
+                f"provedor ({_sanitize(exc)}). Sincronia não executada "
+                "com dados antigos; confira o link com o fornecedor.")
+    else:
+        db.log(f"Baixando a lista M3U nova ({host}) antes de "
+               "sincronizar...", job_id=job_id)
+        try:
+            lst = fetch_m3u(url)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(
+                f"Não foi possível baixar a lista M3U nova "
+                f"({_sanitize(exc)}). Sincronia não executada com a "
+                "lista antiga; confira o link com o fornecedor.")
+    counts = _save_fresh_snapshot(url, lst)
+    db.log(f"Lista nova baixada ({source}): {counts['movies']} filmes, "
+           f"{counts['series']} séries ({counts['episodes']} episódios), "
+           f"{counts['channels']} canais. Comparando com o banco...",
+           job_id=job_id)
+    return lst
+
+
 def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
                     adult_map=None, adult_bouquet=None, mode="update",
                     automatic=False):
     """Inicia uma sincronia em segundo plano e devolve o job_id.
-    source="m3u": usa o snapshot da última leitura. source="api": busca
-    os itens na API do provedor dentro do worker (séries: episódios).
+    Toda sincronia (manual e automática) baixa a lista nova do link
+    configurado dentro do worker, antes de comparar quantidades e
+    sincronizar; o snapshot guardado é atualizado com a leitura nova.
     Devolve None se já houver uma sincronia desse tipo em andamento.
     O job é criado no banco ANTES da thread, para a tela nunca dar
     "Relatório não encontrado" enquanto o worker ainda está carregando
@@ -1092,6 +1241,7 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
                 {"job_id": job_id, "kind": kind, "bouquet": bouquet,
                  "status": "running", "total": 0, "processed": 0,
                  "inserted": 0, "updated": 0, "skipped": 0,
+                 "phase": "baixando_lista",
                  "log": [], "details": []})
 
     panel_id = CURRENT_PANEL_ID.get()
@@ -1114,19 +1264,16 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
             return
         SYNC_SEMAPHORE.acquire()
         try:
-            if source == "api":
-                from .panel.xtream import fetch_api_items
-                lst = fetch_api_items(url, kind)
-            else:
+            fetch_url = url
+            if not fetch_url:
                 snap = db.latest_snapshot()
-                if not snap:
-                    raise ValueError("Leia primeiro um link M3U (Ler link) antes de sincronizar.")
-                items = json.loads(snap["items_json"])
-                from .panel.m3u import M3UItem, M3UList
-                lst = M3UList([M3UItem(**it) for it in items])
+                fetch_url = (snap or {}).get("url") or ""
+            if not fetch_url:
+                raise ValueError("Informe o link da lista (Ler link) antes de sincronizar.")
+            lst = _fetch_fresh_list(kind, source, fetch_url, job_id=job_id)
             tgt, _ = get_target()
             summary = run_sync(db, tgt, lst, kind, bouquet, mappings=mappings,
-                               selected=selected, job_id=job_id, url=url,
+                               selected=selected, job_id=job_id, url=fetch_url,
                                adult_map=adult_map, adult_bouquet=adult_bouquet, mode=mode)
         except Exception as exc:  # noqa: BLE001
             db.log(f"Sincronia {kind} ERRO: {_sanitize(exc)}", level="error", job_id=job_id)
@@ -1144,7 +1291,8 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
         finally:
             SYNC_SEMAPHORE.release()
         if summary:
-            notify_sync_finished(db, DATA_DIR, summary)
+            # Bot central, somente para os destinos deste painel.
+            telegram_bot.notify_panel(panel_id, db, DATA_DIR, summary)
 
     threading.Thread(target=_worker, daemon=True).start()
     return job_id
@@ -1181,9 +1329,22 @@ async def save_auto_sync(req: Request, user=Depends(require_user)):
 
 
 # ---------------- Telegram: aviso ao fim da sincronia ----------------
+# Bot central do AlpSync (destinos ligados a ESTE painel). Todo destino é
+# procurado pelo panel_id da requisição: um painel nunca vê, confirma
+# ou recebe aviso do destino de outro.
+def _telegram_status():
+    # Só o liga/desliga por tipo: a configuração antiga de bot
+    # próprio, se existir guardada, não é mostrada nem usada.
+    st = {"enabled": tg_status(db, DATA_DIR)["enabled"]}
+    st["central"] = telegram_bot.status()
+    st["destinations"] = telegram_bot.destinations(
+        CURRENT_PANEL_ID.get())
+    return st
+
+
 @router.get("/api/telegram")
 def get_telegram(user=Depends(require_user)):
-    return tg_status(db, DATA_DIR)
+    return _telegram_status()
 
 
 @router.post("/api/telegram")
@@ -1192,26 +1353,67 @@ async def save_telegram(req: Request, user=Depends(require_user)):
     enabled = body.get("enabled")
     if enabled is not None and not isinstance(enabled, dict):
         raise HTTPException(400, "enabled deve ser um objeto {movie, series, channel}.")
-    st = tg_save_config(db, DATA_DIR,
-                        token=body.get("token") or None,
-                        chat_id=body.get("chat_id"),
-                        enabled=enabled)
-    db.log("Bot do Telegram configurado "
-           f"(chat {st['chat_id'] or '—'}, avisos: "
+    st = tg_save_config(db, DATA_DIR, enabled=enabled)
+    db.log("Telegram: avisos de sincronia salvos "
+           f"(avisos: "
            + ", ".join(k for k, v in st["enabled"].items() if v) + ").")
-    return {"ok": True, "status": st}
+    return {"ok": True, "status": _telegram_status()}
 
 
-@router.post("/api/telegram/test")
-async def test_telegram(req: Request, user=Depends(require_user)):
-    body = await req.json()
-    ok, msg = tg_send_test(db, DATA_DIR,
-                           token=body.get("token") or None,
-                           chat_id=body.get("chat_id") or None)
-    if not ok:
-        raise HTTPException(400, msg)
-    db.log("Telegram: mensagem de teste enviada.")
-    return {"ok": True, "message": msg}
+@router.post("/api/telegram/connect")
+def connect_telegram(user=Depends(require_user)):
+    """Gera o código de pareamento deste painel (uso único)."""
+    try:
+        result = telegram_bot.create_link_code(CURRENT_PANEL_ID.get())
+    except telegram_bot.TelegramBotError as exc:
+        raise HTTPException(400, str(exc))
+    db.log("Telegram: código de conexão gerado para este painel.")
+    return {"ok": True, **result}
+
+
+@router.post("/api/telegram/destinations/{destination_id}/confirm")
+def confirm_telegram_destination(destination_id: int,
+                                 user=Depends(require_user)):
+    try:
+        result = telegram_bot.confirm_destination(
+            CURRENT_PANEL_ID.get(), destination_id)
+    except telegram_bot.TelegramBotError as exc:
+        raise HTTPException(400, str(exc))
+    dest = result["destination"]
+    db.log(f"Telegram: destino confirmado ({dest['title'] or dest['chat_id']}, "
+           f"{dest['chat_type_label']}).")
+    return {"ok": True, **result, "status": _telegram_status()}
+
+
+@router.delete("/api/telegram/destinations/{destination_id}")
+def remove_telegram_destination(destination_id: int,
+                                user=Depends(require_user)):
+    try:
+        result = telegram_bot.remove_destination(
+            CURRENT_PANEL_ID.get(), destination_id)
+    except telegram_bot.TelegramBotError as exc:
+        raise HTTPException(400, str(exc))
+    dest = result["destination"]
+    db.log(f"Telegram: destino removido ({dest['title'] or dest['chat_id']}, "
+           f"{dest['chat_type_label']}).")
+    return {"ok": True, **result, "status": _telegram_status()}
+
+
+@router.post("/api/telegram/test-bot")
+def test_telegram_bot(user=Depends(require_user)):
+    """Botão "Testar bot": envia para os destinos ativos deste
+    painel e mostra o resultado por destino."""
+    try:
+        result = telegram_bot.send_test(CURRENT_PANEL_ID.get())
+    except telegram_bot.TelegramBotError as exc:
+        raise HTTPException(400, str(exc))
+    db.log("Telegram: teste do bot central enviado "
+           f"({sum(1 for r in result['results'] if r['ok'])} de "
+           f"{len(result['results'])} destino(s)).")
+    return result
+
+
+
 
 
 # ---------------- Ferramentas ----------------
@@ -1464,6 +1666,544 @@ async def tool_domain_delete(req: Request, user=Depends(require_user)):
         raise HTTPException(400, str(exc))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, f"Não foi possível apagar: {_sanitize(exc)}")
+
+
+# ---------------- Monitor de canais ----------------
+# Testa o link principal dos canais ao vivo em ciclos (a partir de
+# 1 minuto); quem falha é confirmado em checagem rápida dentro do
+# próprio ciclo e gera alerta no WhatsApp do dono do painel
+# (fila/Evolution). Todas as fontes offline gera alerta próprio.
+# Com a troca automática ligada, o primeiro backup vivo assume
+# como principal (só stream_source é escrito).
+_MONITOR_THREADS = {}
+_MONITOR_THREAD_LOCK = threading.Lock()
+
+def _acquire_panel_lock(name, panel_id):
+    """Trava de arquivo por painel: os dois workers do uvicorn não
+    podem rodar o mesmo ciclo ao mesmo tempo (a trava em memória
+    só vale dentro de um processo). Devolve o arquivo travado ou
+    None se outro worker já está com o ciclo."""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        lock_file = open(os.path.join(
+            DATA_DIR, f"{name}-{panel_id}.lock"), "a+")
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock_file
+    except (BlockingIOError, OSError):
+        return None
+
+
+
+def _monitor_enqueue(panel_id, marco, text, detail="Alerta do monitor de canais."):
+    """Enfileira o alerta no WhatsApp do dono deste painel.
+    Sem conta vinculada ou sem WhatsApp: devolve False e o alerta
+    fica só no histórico do painel, sem quebrar o ciclo."""
+    with models.session() as s:
+        panel = s.get(models.Panel, panel_id)
+        account = (s.get(models.Account, panel.account_id)
+                   if panel and panel.account_id else None)
+        if not account or not (account.whatsapp or "").strip():
+            return False
+        s.add(models.MessageLog(
+            account_id=account.id, panel_id=panel_id,
+            channel="whatsapp", marco=marco,
+            # expires_on é a chave de dedupe da fila: aqui vai um
+            # carimbo único por alerta (epoch, 10 dígitos).
+            expires_on=str(int(time.time())),
+            destination=account.whatsapp,
+            detail=detail,
+            payload=json.dumps({"text": text}, ensure_ascii=False)))
+        s.commit()
+    return True
+
+
+def _monitor_has_whatsapp(panel_id):
+    with models.session() as s:
+        panel = s.get(models.Panel, panel_id)
+        account = (s.get(models.Account, panel.account_id)
+                   if panel and panel.account_id else None)
+        return bool(account and (account.whatsapp or "").strip())
+
+
+def _start_monitor_cycle(panel_id, panel_code, automatic=False):
+    """Dispara um ciclo numa thread do painel. Devolve o job_id ou
+    None se já houver ciclo deste painel rodando (não empilha)."""
+    with _MONITOR_THREAD_LOCK:
+        thread = _MONITOR_THREADS.get(panel_id)
+        if thread is not None and thread.is_alive():
+            return None
+        lock_file = _acquire_panel_lock("channel-monitor", panel_id)
+        if lock_file is None:
+            return None
+        job_id = f"channel-monitor-{secrets.token_hex(4)}"
+
+        def _worker():
+            CURRENT_PANEL_ID.set(panel_id)
+            CURRENT_PANEL_CODE.set(panel_code)
+            db.save_job(job_id, "channel-monitor", "", "running",
+                        {"tool": "channel-monitor", "job_id": job_id,
+                         "kind": "channel-monitor", "status": "running",
+                         "automatic": automatic})
+            try:
+                target, _ = get_target()
+                last_save = [0.0]
+
+                def _progress(info):
+                    # Progresso no job (heartbeat): a tela acompanha
+                    # testados/total e um ciclo morto não fica
+                    # "rodando" para sempre no banco.
+                    if time.monotonic() - last_save[0] < 2:
+                        return
+                    last_save[0] = time.monotonic()
+                    db.save_job(job_id, "channel-monitor", "", "running",
+                                {"tool": "channel-monitor",
+                                 "job_id": job_id,
+                                 "kind": "channel-monitor",
+                                 "status": "running",
+                                 "automatic": automatic,
+                                 "progress": info})
+
+                summary = channel_monitor.run_cycle(
+                    db, target, panel_code=panel_code,
+                    enqueue=lambda marco, text: _monitor_enqueue(
+                        panel_id, marco, text),
+                    progress=_progress)
+                db.save_job(job_id, "channel-monitor", "", "done",
+                            {"tool": "channel-monitor", "job_id": job_id,
+                             "kind": "channel-monitor", "status": "done",
+                             "automatic": automatic, **summary})
+            except Exception as exc:  # noqa: BLE001
+                message = _sanitize(exc)
+                db.log(f"Monitor de canais ERRO: {message}",
+                       level="error", job_id=job_id)
+                try:
+                    state = channel_monitor.load_state(db)
+                    state["last_error"] = message
+                    channel_monitor._save_state(db, state)
+                except Exception:
+                    pass
+                try:
+                    db.save_job(job_id, "channel-monitor", "", "error",
+                                {"tool": "channel-monitor",
+                                 "job_id": job_id,
+                                 "kind": "channel-monitor",
+                                 "status": "error",
+                                 "automatic": automatic,
+                                 "error": message})
+                except Exception:
+                    pass
+            finally:
+                with _MONITOR_THREAD_LOCK:
+                    _MONITOR_THREADS.pop(panel_id, None)
+                try:
+                    lock_file.close()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        _MONITOR_THREADS[panel_id] = thread
+        thread.start()
+        return job_id
+
+
+def _maybe_start_monitor(now=None):
+    """Chamado pelo agendador (por painel). Se o monitor está ligado
+    e o intervalo venceu, dispara o ciclo — mas espera a vez se
+    outra função pesada deste painel estiver rodando, sem empilhar
+    e sem travar o agendador."""
+    try:
+        if not channel_monitor.due(db, now=now):
+            return False
+        panel_id = CURRENT_PANEL_ID.get()
+        panel_code = CURRENT_PANEL_CODE.get() or ""
+        if _monitor_running():
+            return False
+        if _running_heavy_jobs():
+            # Espera a vez: não marca o ciclo como iniciado, o
+            # próximo tick do agendador tenta de novo.
+            return False
+        return bool(_start_monitor_cycle(panel_id, panel_code,
+                                         automatic=True))
+    except Exception:
+        return False
+
+
+def _monitor_running():
+    """Ciclo rodando de verdade? Thread viva neste worker ou job
+    com heartbeat recente no banco (outro worker). Job sem
+    heartbeat há mais de 3 minutos é ciclo interrompido (ex.:
+    atualização no meio): fecha limpo, sem apagar histórico, para
+    não travar a tela nem a trava de atualização."""
+    panel_id = CURRENT_PANEL_ID.get()
+    with _MONITOR_THREAD_LOCK:
+        thread = _MONITOR_THREADS.get(panel_id)
+        if thread is not None and thread.is_alive():
+            return True
+    job = db.running_job("channel-monitor")
+    if not job:
+        return False
+    heartbeat = job.get("finished_at") or job.get("started_at") or ""
+    try:
+        from datetime import datetime as _dt
+        age = (_dt.utcnow() - _dt.fromisoformat(heartbeat)).total_seconds()
+    except Exception:
+        age = 0
+    if age <= 180:
+        return True
+    db.save_job(job["id"], "channel-monitor", "", "error",
+                {"tool": "channel-monitor", "job_id": job["id"],
+                 "kind": "channel-monitor", "status": "error",
+                 "error": "Ciclo interrompido (atualização do sistema "
+                          "ou reinício). O próximo ciclo roda no "
+                          "intervalo configurado."})
+    try:
+        state = channel_monitor.load_state(db)
+        if (state.get("progress") or {}).get("running"):
+            state["progress"] = {**state["progress"],
+                                 "running": False, "phase": "interrompido"}
+            channel_monitor._save_state(db, state)
+    except Exception:
+        pass
+    return False
+
+
+def _monitor_scope_now(panel_id):
+    """Quantos canais estão no escopo agora (assistidos/online),
+    leitura leve com cache curto. Só contagens — nenhum dado de
+    cliente final. Falha de leitura não quebra a tela: devolve
+    None e a tela usa o último ciclo."""
+    key = ("monitor-scope", panel_id)
+    cached = _ttl_get(key, 15)
+    if cached is not None:
+        return cached
+    try:
+        target, tkind = get_target()
+        if tkind != "xui":
+            return None
+        scope = target.monitor_scope()
+        if not scope or not scope.get("signals"):
+            return None
+        counts = target.counts()
+        out = {"total_all": counts.get("channel", 0),
+               "watched": len(scope.get("watched_ids") or []),
+               "online": len(scope.get("online_ids") or []),
+               "in_scope": len((scope.get("watched_ids") or set())
+                               | (scope.get("online_ids") or set())),
+               "signals": scope.get("signals") or []}
+    except Exception:
+        return None
+    _ttl_set(key, out)
+    return out
+
+
+@router.get("/api/tools/monitor")
+def tool_monitor_status(days: int = 30, user=Depends(require_user)):
+    panel_id = CURRENT_PANEL_ID.get()
+    return {**channel_monitor.status(db, days=days),
+            "running": _monitor_running(),
+            "scope_now": _monitor_scope_now(panel_id),
+            "has_whatsapp": _monitor_has_whatsapp(panel_id)}
+
+
+@router.post("/api/tools/monitor/config")
+async def tool_monitor_config(req: Request, user=Depends(require_user)):
+    body = await req.json()
+    try:
+        cfg = channel_monitor.save_config(
+            db, bool(body.get("enabled")),
+            int(body.get("interval_min") or channel_monitor.DEFAULT_INTERVAL),
+            auto_swap=bool(body.get("auto_swap")),
+            scope=str(body.get("scope")
+                      or channel_monitor.DEFAULT_SCOPE))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+    db.log("Monitor de canais "
+           + (f"ligado (a cada {cfg['interval_min']} minutos, "
+              "alertando no WhatsApp"
+              + (", com troca automática para o backup"
+                 if cfg["auto_swap"] else "")
+              + (", só canais assistidos e online)."
+                 if cfg["scope"] != "todos"
+                 else ", todos os canais).")
+              if cfg["enabled"] else "desligado."))
+    return {"ok": True, "config": cfg}
+
+
+@router.post("/api/tools/monitor/clear-logs")
+def tool_monitor_clear_logs(user=Depends(require_user)):
+    """Limpar logs: zera histórico, caídos/suspeitos e o resumo da
+    tela (o gráfico de quedas zera junto). Configuração preservada.
+    Com ciclo rodando, recusa: limpar no meio seria sobrescrito
+    pela próxima fatia do ciclo."""
+    if _monitor_running():
+        raise HTTPException(409, "O monitor está verificando os "
+                                 "canais agora. Aguarde o ciclo "
+                                 "terminar para limpar os logs.")
+    channel_monitor.clear_logs(db)
+    db.log("Logs do monitor de canais limpos pelo painel.")
+    return {"ok": True, **channel_monitor.status(db)}
+
+
+@router.post("/api/tools/monitor/run")
+async def tool_monitor_run(req: Request, user=Depends(require_user)):
+    """Verificar agora: um ciclo manual, com a trava entre funções
+    pesadas valendo como nas outras ferramentas."""
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    _monitor_running()  # fecha ciclo interrompido, se houver
+    _guard_heavy(body, _heavy_label("channel-monitor"),
+                 hard_kinds=("channel-monitor",),
+                 hard_message="O monitor já está verificando os "
+                              "canais. Aguarde terminar.")
+    job_id = _start_monitor_cycle(CURRENT_PANEL_ID.get(),
+                                  CURRENT_PANEL_CODE.get() or "")
+    if not job_id:
+        raise HTTPException(409, "O monitor já está verificando os "
+                                 "canais. Aguarde terminar.")
+    return {"job_id": job_id, "status": "running"}
+
+
+# ---------------- Canais mais assistidos ----------------
+# Amostragem leve (contagem agregada por canal, somente leitura)
+# a cada 5 minutos por painel, gravada no banco do sistema com
+# escopo panel_id. Não roda junto com função pesada do mesmo
+# painel: espera o próximo tick do agendador, sem empilhar.
+_AUDIENCE_THREADS = {}
+_AUDIENCE_THREAD_LOCK = threading.Lock()
+
+
+def _sample_audience(panel_id, panel_code):
+    CURRENT_PANEL_ID.set(panel_id)
+    CURRENT_PANEL_CODE.set(panel_code)
+    try:
+        target, tkind = get_target()
+        rows = target.audience_now() if tkind == "xui" else None
+        # rows=None (sem XUI/sem fonte) e rows=[] (ninguém
+        # assistindo) gravam só o marcador da tentativa: a próxima
+        # coleta é daqui a 5 minutos, sem martelar o XUI.
+        channel_audience.record_sample(panel_id, rows or [])
+    except Exception:
+        try:
+            channel_audience.record_sample(panel_id, [])
+        except Exception:
+            pass
+    finally:
+        CURRENT_PANEL_ID.set(None)
+        CURRENT_PANEL_CODE.set(None)
+
+
+def _maybe_sample_audience(now=None):
+    """Chamado pelo agendador (por painel): se venceu o intervalo
+    de 5 minutos e nenhuma função pesada deste painel está
+    rodando, coleta a audiência numa thread própria."""
+    try:
+        panel_id = CURRENT_PANEL_ID.get()
+        if panel_id is None:
+            return False
+        if not channel_audience.due(panel_id):
+            return False
+        if _running_heavy_jobs():
+            return False
+        with _AUDIENCE_THREAD_LOCK:
+            thread = _AUDIENCE_THREADS.get(panel_id)
+            if thread is not None and thread.is_alive():
+                return False
+            thread = threading.Thread(
+                target=_sample_audience,
+                args=(panel_id, CURRENT_PANEL_CODE.get() or ""),
+                daemon=True, name=f"alpsync-audience-{panel_id}")
+            _AUDIENCE_THREADS[panel_id] = thread
+            thread.start()
+        return True
+    except Exception:
+        return False
+
+
+def _audience_live_now(panel_id):
+    """Leitura atual de espectadores por canal, cache de 30 s.
+    Falha/sem XUI devolve None e a tela usa a última amostra."""
+    key = ("audience-live", panel_id)
+    cached = _ttl_get(key, 30)
+    if cached is not None:
+        return cached
+    try:
+        target, tkind = get_target()
+        if tkind != "xui":
+            return None
+        rows = target.audience_now()
+    except Exception:
+        return None
+    if rows is not None:
+        _ttl_set(key, rows)
+    return rows
+
+
+@router.get("/api/tools/audience")
+def tool_audience(period: str = "today", user=Depends(require_user)):
+    panel_id = CURRENT_PANEL_ID.get()
+    # Abrir a tela também dispara a coleta se ela estiver vencida,
+    # para o histórico começar já na primeira visita.
+    _maybe_sample_audience()
+    return channel_audience.report(
+        panel_id, period=period,
+        live_rows=_audience_live_now(panel_id))
+
+
+# ---------------- Alertas de servidor e load balancer ----------------
+# Mesma leitura somente-leitura da tela Servidores; problema só
+# alerta depois de confirmado em verificações seguidas, no
+# WhatsApp do dono do painel. Sem WhatsApp, fica no histórico.
+_SERVER_ALERT_THREADS = {}
+_SERVER_ALERT_THREAD_LOCK = threading.Lock()
+
+
+def _read_servers_overview():
+    target, kind = get_target()
+    if kind != "xui":
+        raise HTTPException(400, "Conecte o painel ao XUI One para "
+                                 "vigiar os servidores.")
+    conn = db.get_connection()
+    fernet = get_fernet(DATA_DIR)
+    password = fernet.decrypt(conn["password_enc"].encode()).decode()
+    from .panel.xui import read_overview
+    cfg = {"host": conn["host"], "port": conn["port"],
+           "database": conn["database"], "username": conn["username"]}
+    return read_overview(cfg, password)
+
+
+def _start_server_alert_cycle(panel_id, panel_code, automatic=False):
+    with _SERVER_ALERT_THREAD_LOCK:
+        thread = _SERVER_ALERT_THREADS.get(panel_id)
+        if thread is not None and thread.is_alive():
+            return None
+        lock_file = _acquire_panel_lock("server-alerts", panel_id)
+        if lock_file is None:
+            return None
+        job_id = f"server-alerts-{secrets.token_hex(4)}"
+
+        def _worker():
+            CURRENT_PANEL_ID.set(panel_id)
+            CURRENT_PANEL_CODE.set(panel_code)
+            db.save_job(job_id, "server-alerts", "", "running",
+                        {"tool": "server-alerts", "job_id": job_id,
+                         "kind": "server-alerts", "status": "running",
+                         "automatic": automatic})
+            try:
+                overview = _read_servers_overview()
+                summary = server_alerts.run_cycle(
+                    db, server_alerts.normalize_servers(overview),
+                    panel_code=panel_code,
+                    enqueue=lambda marco, text: _monitor_enqueue(
+                        panel_id, marco, text,
+                        detail="Alerta de servidor/load balancer."))
+                db.save_job(job_id, "server-alerts", "", "done",
+                            {"tool": "server-alerts", "job_id": job_id,
+                             "kind": "server-alerts", "status": "done",
+                             "automatic": automatic, **summary})
+            except Exception as exc:  # noqa: BLE001
+                message = _sanitize(exc)
+                db.log(f"Alertas de servidor ERRO: {message}",
+                       level="error", job_id=job_id)
+                try:
+                    state = server_alerts.load_state(db)
+                    state["last_error"] = message
+                    server_alerts._save_state(db, state)
+                except Exception:
+                    pass
+                try:
+                    db.save_job(job_id, "server-alerts", "", "error",
+                                {"tool": "server-alerts",
+                                 "job_id": job_id,
+                                 "kind": "server-alerts",
+                                 "status": "error",
+                                 "automatic": automatic,
+                                 "error": message})
+                except Exception:
+                    pass
+            finally:
+                with _SERVER_ALERT_THREAD_LOCK:
+                    _SERVER_ALERT_THREADS.pop(panel_id, None)
+                try:
+                    lock_file.close()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        _SERVER_ALERT_THREADS[panel_id] = thread
+        thread.start()
+        return job_id
+
+
+def _maybe_start_server_alerts(now=None):
+    """Chamado pelo agendador (por painel), igual ao monitor:
+    espera a vez se outra função pesada estiver rodando."""
+    try:
+        if not server_alerts.due(db, now=now):
+            return False
+        panel_id = CURRENT_PANEL_ID.get()
+        with _SERVER_ALERT_THREAD_LOCK:
+            thread = _SERVER_ALERT_THREADS.get(panel_id)
+            if thread is not None and thread.is_alive():
+                return False
+        if _running_heavy_jobs():
+            return False
+        return bool(_start_server_alert_cycle(
+            panel_id, CURRENT_PANEL_CODE.get() or "", automatic=True))
+    except Exception:
+        return False
+
+
+@router.get("/api/tools/server-alerts")
+def tool_server_alerts_status(user=Depends(require_user)):
+    panel_id = CURRENT_PANEL_ID.get()
+    with _SERVER_ALERT_THREAD_LOCK:
+        thread = _SERVER_ALERT_THREADS.get(panel_id)
+        running = bool(thread is not None and thread.is_alive())
+    return {**server_alerts.status(db), "running": running,
+            "has_whatsapp": _monitor_has_whatsapp(panel_id)}
+
+
+@router.post("/api/tools/server-alerts/config")
+async def tool_server_alerts_config(req: Request,
+                                    user=Depends(require_user)):
+    body = await req.json()
+    try:
+        cfg = server_alerts.save_config(
+            db, bool(body.get("enabled")),
+            int(body.get("interval_min")
+                or server_alerts.DEFAULT_INTERVAL),
+            cpu_limit=body.get("cpu_limit", 90),
+            mem_limit=body.get("mem_limit", 90),
+            disk_limit=body.get("disk_limit", 90))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+    db.log("Alertas de servidor "
+           + (f"ligados (a cada {cfg['interval_min']} minutos, "
+              f"CPU {cfg['cpu_limit']}%, memória {cfg['mem_limit']}%, "
+              f"disco {cfg['disk_limit']}%)."
+              if cfg["enabled"] else "desligados."))
+    return {"ok": True, "config": cfg}
+
+
+@router.post("/api/tools/server-alerts/run")
+async def tool_server_alerts_run(req: Request,
+                                 user=Depends(require_user)):
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    _guard_heavy(body, _heavy_label("server-alerts"),
+                 hard_kinds=("server-alerts",),
+                 hard_message="Os alertas de servidor já estão "
+                              "verificando. Aguarde terminar.")
+    job_id = _start_server_alert_cycle(CURRENT_PANEL_ID.get(),
+                                       CURRENT_PANEL_CODE.get() or "")
+    if not job_id:
+        raise HTTPException(409, "Os alertas de servidor já estão "
+                                 "verificando. Aguarde terminar.")
+    return {"job_id": job_id, "status": "running"}
 
 
 def _lines_target():
@@ -1747,6 +2487,175 @@ async def tool_categories_order(req: Request, user=Depends(require_user)):
     result = target.set_category_order(kind, ids)
     db.log(f"Organizar categorias ({kind}): ordem salva em {result['updated']} categorias")
     return {"ok": True, **result}
+
+
+# ---------------- Mover canais ----------------
+def _move_target():
+    target, tkind = get_target()
+    if tkind != "xui":
+        raise HTTPException(400, "Conecte o painel ao XUI One para "
+                                 "mover canais de servidor.")
+    return target
+
+
+@router.get("/api/tools/move-channels/overview")
+def tool_move_channels_overview(user=Depends(require_user)):
+    """Mover canais: categorias de canais com contagem e resumo de
+    onde rodam hoje, servidores registrados e os canais para a
+    seleção. Somente leitura."""
+    target = _move_target()
+    try:
+        out = move_overview(target)
+        out["ssh_configured"] = bool(
+            db.get_setting("ssh_password_enc", ""))
+        return out
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível ler os canais: "
+                                 f"{_sanitize(exc)}")
+
+
+@router.post("/api/tools/move-channels/preview")
+async def tool_move_channels_preview(req: Request,
+                                     user=Depends(require_user)):
+    """Prévia do mover canais: quantos canais, de quais categorias,
+    para qual servidor, quantos já estão lá. Não altera nada."""
+    body = await req.json()
+    target = _move_target()
+    try:
+        return move_preview(
+            target, body.get("selection"),
+            body.get("destination_ids"), body.get("options"),
+            ssh_configured=bool(db.get_setting("ssh_password_enc", "")))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível verificar: "
+                                 f"{_sanitize(exc)}")
+
+
+def _channel_restarter():
+    """Restart on Edit: encerra o processo (pid) do canal no
+    servidor de destino via SSH, para o monitor do XUI subir o
+    canal de novo. Sem SSH configurado, retorna (None, False) e o
+    relatório diz que não restartou, sem fingir."""
+    ssh_pw_enc = db.get_setting("ssh_password_enc", "")
+    if not ssh_pw_enc:
+        return None, False
+    conn = db.get_connection() or {}
+    fernet = get_fernet(DATA_DIR)
+    ssh_password = fernet.decrypt(ssh_pw_enc.encode()).decode()
+    ssh_host_cfg = (db.get_setting("ssh_host", "") or "").strip()
+    ssh_user = (db.get_setting("ssh_user", "root") or "root").strip()
+    try:
+        ssh_port = int(db.get_setting("ssh_port", "22") or 22)
+    except ValueError:
+        ssh_port = 22
+    target, _kind = get_target()
+    from .panel.xui import read_overview
+    ov = read_overview(target.cfg, target.password)
+    servers = {int(srv["id"]): srv for srv in ov["servers"]}
+
+    def restarter(server_id, pids):
+        srv = servers.get(int(server_id)) or {}
+        host = _ssh_host_for(srv, ssh_host_cfg, conn.get("host") or "")
+        if not host:
+            raise RuntimeError("host SSH não determinado para "
+                               f"{srv.get('server_name') or server_id}")
+        import paramiko
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        killed = 0
+        try:
+            client.connect(host, port=ssh_port, username=ssh_user,
+                           password=ssh_password, timeout=15,
+                           banner_timeout=15, auth_timeout=15)
+            clean = [int(p) for p in pids if int(p) > 0]
+            for i in range(0, len(clean), 200):
+                chunk = clean[i:i + 200]
+                cmd = ("for p in " + " ".join(str(p) for p in chunk)
+                       + "; do kill -TERM $p 2>/dev/null && echo $p; "
+                         "done; true")
+                _stdin, stdout, _stderr = client.exec_command(
+                    cmd, timeout=60)
+                out = stdout.read().decode(errors="replace")
+                stdout.channel.recv_exit_status()
+                killed += len([ln for ln in out.splitlines()
+                               if ln.strip().isdigit()])
+        finally:
+            client.close()
+        return killed
+
+    return restarter, True
+
+
+@router.post("/api/tools/move-channels/start")
+async def tool_move_channels_start(req: Request,
+                                   user=Depends(require_user)):
+    """Mover canais em massa direto no banco, em lotes, em segundo
+    plano com progresso salvo. A tela confirma antes com os números
+    da prévia; a trava de funções pesadas vale como nas outras."""
+    body = await req.json()
+    selection = body.get("selection")
+    destination_ids = body.get("destination_ids")
+    options = body.get("options")
+    target = _move_target()
+    try:
+        # Valida seleção/destino já na largada (prévia rápida), para
+        # não nascer job condenado a erro.
+        move_preview(target, selection, destination_ids, options,
+                     ssh_configured=bool(
+                         db.get_setting("ssh_password_enc", "")))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível verificar: "
+                                 f"{_sanitize(exc)}")
+    _guard_heavy(body, _heavy_label("move-channels"),
+                 hard_kinds=("move-channels",),
+                 hard_message="Já existe um mover canais em andamento. "
+                              "Aguarde terminar ou aborte o atual.")
+    job_id = f"move-channels-{secrets.token_hex(4)}"
+    db.save_job(job_id, "move-channels", "", "running",
+                {"tool": "move_channels", "job_id": job_id,
+                 "kind": "move-channels", "status": "running",
+                 "total": 0, "processed": 0, "moved": 0, "skipped": 0,
+                 "log": [], "details": []})
+    panel_id = CURRENT_PANEL_ID.get()
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        try:
+            tgt, _ = get_target()
+            restarter = None
+            ssh_ok = bool(db.get_setting("ssh_password_enc", ""))
+            if (options or {}).get("restart_on_edit") in (1, True, "1"):
+                try:
+                    restarter, _ok = _channel_restarter()
+                except Exception:  # noqa: BLE001
+                    restarter = None
+            run_move_channels(db, tgt, selection, destination_ids,
+                              job_id, options, restarter=restarter,
+                              ssh_configured=ssh_ok)
+        except Exception as exc:  # noqa: BLE001
+            db.log(f"Mover canais ERRO: {_sanitize(exc)}",
+                   level="error", job_id=job_id)
+            try:
+                db.save_job(job_id, "move-channels", "", "error",
+                            {"tool": "move_channels", "job_id": job_id,
+                             "kind": "move-channels", "status": "error",
+                             "total": 0, "processed": 0, "moved": 0,
+                             "skipped": 0, "log": [],
+                             "details": [f"Erro ao mover canais: "
+                                         f"{_sanitize(exc)}"],
+                             "report_text": "Erro ao mover canais: "
+                                            f"{_sanitize(exc)}"})
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"job_id": job_id, "status": "running"}
 
 
 # ---------------- Jogos do dia ----------------

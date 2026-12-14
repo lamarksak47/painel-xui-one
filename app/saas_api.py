@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 
 from . import (config, email_delivery, fut_api, machine_metrics,
-               models, pix_checkout, services, whatsapp)
+               models, pix_checkout, services, telegram_bot, whatsapp)
 from .models import (Account, AccountSession, AdminSession, AdminUser,
                      AuditLog, MessageLog, Panel, Payment, Plan)
 from .security import (check_password, hash_password, new_session_token,
@@ -90,7 +90,8 @@ async def register(req: Request):
     try:
         acc = services.create_account(
             body.get("name"), body.get("email"), body.get("cpf"),
-            body.get("whatsapp"), body.get("password"))
+            body.get("whatsapp"), body.get("password"),
+            referral_code=body.get("referral_code") or body.get("ref"))
     except services.ServiceError as exc:
         _err(exc)
     # A confirmação por e-mail já foi enfileirada; ela não bloqueia
@@ -132,7 +133,7 @@ async def account_login(req: Request):
     body = await req.json()
     email = (body.get("email") or "").strip().lower()
     with models.session() as s:
-        acc = s.query(Account).filter_by(email=email).first()
+        acc = s.query(Account).filter_by(email_bidx=services.blind_index(email, 'email')).first()
         if not acc or not check_password(body.get("password", ""),
                                          acc.password_hash):
             raise HTTPException(401, "E-mail ou senha inválidos.")
@@ -196,6 +197,15 @@ async def account_update(req: Request, acc=Depends(require_account)):
 def resend_confirmation(acc=Depends(require_account)):
     try:
         return services.resend_account_confirmation(acc.id)
+    except services.ServiceError as exc:
+        _err(exc)
+
+
+@site_router.get("/api/account/referrals")
+def account_referrals(acc=Depends(require_account)):
+    """Indicação: link pessoal, números, descontos e histórico."""
+    try:
+        return {"ok": True, **services.referral_summary(acc.id)}
     except services.ServiceError as exc:
         _err(exc)
 
@@ -277,6 +287,29 @@ async def mercadopago_webhook(req: Request):
     payment = result.get("payment") or {}
     return {"ok": True, "payment_id": payment.get("id"),
             "status": payment.get("status")}
+
+
+@site_router.post("/webhooks/telegram")
+async def telegram_webhook(req: Request):
+    """Webhook do bot central do Telegram. Só aceita chamada com o
+    segredo registrado no setWebhook (header
+    X-Telegram-Bot-Api-Secret-Token); sem ele, 403. Código de
+    pareamento inválido/expirado/usado é recusado sem vazar
+    informação e o endpoint responde 200 para o Telegram não ficar
+    reenviando o mesmo update."""
+    secret = req.headers.get("x-telegram-bot-api-secret-token", "")
+    if not telegram_bot.webhook_secret_ok(secret):
+        raise HTTPException(403, "Não autorizado.")
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    try:
+        telegram_bot.handle_update(body)
+    except Exception:
+        # Nunca derrubar o webhook por um update estranho.
+        pass
+    return {"ok": True}
 
 
 @site_router.post("/api/account/panels/{panel_id}/reset-password")
@@ -451,6 +484,45 @@ def admin_accounts(q: str = "", adm=Depends(require_admin)):
             d["status"] = acc.status
             out.append(d)
         return {"accounts": out}
+
+
+@admin_router.put("/api/admin/accounts/{account_id}")
+async def admin_account_update(account_id: int, req: Request,
+                               adm=Depends(require_admin)):
+    """Edita nome, e-mail, CPF e WhatsApp do cliente (sem senha)."""
+    body = await req.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Dados inválidos.")
+    if "password" in body:
+        raise HTTPException(
+            400, "A senha do cliente não é alterada por aqui.")
+    try:
+        account = services.update_account_admin(
+            adm.username, account_id, body.get("name"),
+            body.get("email"), body.get("cpf"), body.get("whatsapp"))
+    except services.ServiceError as exc:
+        _err(exc)
+    with models.session() as s:
+        account["panels"] = (s.query(Panel)
+                             .filter_by(account_id=account_id).count())
+    return {"ok": True, "account": account}
+
+
+@admin_router.delete("/api/admin/accounts/{account_id}")
+async def admin_account_delete(account_id: int, req: Request,
+                               adm=Depends(require_admin)):
+    """Exclui o cliente; painéis são desvinculados e mantidos.
+
+    Exige confirmação explícita no corpo ({"confirm": true}), que
+    a tela só envia depois da confirmação forte com nome, e-mail
+    e o destino dos painéis vinculados."""
+    body = await req.json() if await req.body() else {}
+    if not isinstance(body, dict) or body.get("confirm") is not True:
+        raise HTTPException(400, "Confirme a exclusão do cliente.")
+    try:
+        return services.delete_account_admin(adm.username, account_id)
+    except services.ServiceError as exc:
+        _err(exc)
 
 
 @admin_router.get("/api/admin/panels")
@@ -710,6 +782,26 @@ async def admin_plan_update(plan_id: int, req: Request,
         return {"ok": True, "plan": services.plan_dict(plan)}
 
 
+@admin_router.get("/api/admin/referrals")
+def admin_referrals(adm=Depends(require_admin)):
+    """Financeiro de indicações: indicação x normal, descontos
+    gerados/usados/pendentes e quem indicou quem."""
+    return {"ok": True, **services.admin_referrals()}
+
+
+@admin_router.put("/api/admin/referrals/settings")
+async def admin_referral_settings(req: Request,
+                                  adm=Depends(require_admin)):
+    """Porcentagem do desconto de indicação (promoção do mês).
+    Vale para descontos gerados a partir da alteração."""
+    body = await req.json()
+    try:
+        return services.set_referral_percent(
+            adm.username, body.get("percent"))
+    except services.ServiceError as exc:
+        _err(exc)
+
+
 @admin_router.get("/api/admin/payments")
 def admin_payments(status: str = "", adm=Depends(require_admin)):
     with models.session() as s:
@@ -740,6 +832,7 @@ def admin_payment_cancel(payment_id: int, adm=Depends(require_admin)):
         if pay.status == "paid":
             raise HTTPException(400, "Pagamento já confirmado não cancela.")
         pay.status = "cancelled"
+        services._release_discount(s, pay, "pedido cancelado no admin")
         s.add(AuditLog(actor=adm.username, action="payment.cancel",
                        detail=f"pagamento {pay.id}"))
         s.commit()
@@ -764,6 +857,9 @@ def admin_settings(adm=Depends(require_admin)):
     settings["email_template_labels"] = email_delivery.TEMPLATE_LABELS
     settings["email_placeholders"] = \
         email_delivery.TEMPLATE_PLACEHOLDERS
+    # Bot central do Telegram: status sem token (configurado ou não
+    # + @username), para a seção Bot Telegram do admin.
+    settings["telegram_bot"] = telegram_bot.status()
     return {"settings": settings}
 
 
@@ -775,6 +871,13 @@ async def admin_settings_save(req: Request, adm=Depends(require_admin)):
     if not isinstance(raw_values, dict) or not raw_values:
         raise HTTPException(400, "Nenhuma configuração para salvar.")
     values = dict(raw_values)
+    # O bot central do Telegram tem endpoint próprio: salvar o token
+    # exige validar no getMe e registrar o webhook, então a gravação
+    # genérica de configurações não aceita essas chaves.
+    if any(k.startswith("telegram_central_") for k in values):
+        raise HTTPException(
+            400, "Use a seção Bot Telegram para salvar "
+                 "o token do bot.")
     if section is not None:
         if not isinstance(section, str) or \
                 section not in services.SETTINGS_SECTIONS:
@@ -924,6 +1027,87 @@ def admin_fut_api_test(adm=Depends(require_admin)):
         raise HTTPException(400, str(exc))
 
 
+@admin_router.post("/api/admin/integrations/telegram-bot")
+async def admin_telegram_bot_save(req: Request,
+                                  adm=Depends(require_admin)):
+    """Salva o token do bot central: valida com getMe, registra o
+    webhook automaticamente e guarda o token criptografado (nunca
+    volta na resposta). Campo em branco mantém o atual."""
+    body = await req.json()
+    token = str(body.get("token") or "").strip()
+    if not token:
+        current = telegram_bot.status()
+        if current["configured"]:
+            return {"ok": True, "telegram_bot": current,
+                    "message": (f"Token mantido — bot "
+                                f"@{current['username']} já está "
+                                f"conectado.")}
+        raise HTTPException(
+            400, "Cole o token do bot criado no @BotFather.")
+    try:
+        st = telegram_bot.configure(token)
+    except telegram_bot.TelegramBotError as exc:
+        raise HTTPException(400, str(exc))
+    with models.session() as s:
+        s.add(AuditLog(actor=adm.username,
+                       action="telegram_bot.configure",
+                       detail=f"bot @{st['username']}"))
+        s.commit()
+    return {"ok": True, "telegram_bot": st,
+            "message": (f"Bot @{st['username']} conectado e webhook "
+                        f"registrado. Os clientes já podem conectar "
+                        f"o Telegram no painel deles.")}
+
+
+@admin_router.delete("/api/admin/integrations/telegram-bot")
+def admin_telegram_bot_remove(adm=Depends(require_admin)):
+    """Remove o token central e desativa o webhook."""
+    st = telegram_bot.remove()
+    with models.session() as s:
+        s.add(AuditLog(actor=adm.username,
+                       action="telegram_bot.remove",
+                       detail="token removido, webhook desativado"))
+        s.commit()
+    return {"ok": True, "telegram_bot": st,
+            "message": "Bot do Telegram removido e webhook desativado."}
+
+
+@admin_router.post("/api/admin/integrations/telegram-bot/test")
+def admin_telegram_bot_test(adm=Depends(require_admin)):
+    try:
+        return telegram_bot.test_connection()
+    except telegram_bot.TelegramBotError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@admin_router.get("/api/admin/telegram-bot")
+def admin_telegram_bot_overview(adm=Depends(require_admin)):
+    """Seção Bot Telegram: contadores e quem está conectado."""
+    return telegram_bot.admin_overview()
+
+
+@admin_router.delete(
+    "/api/admin/telegram-bot/destinations/{destination_id}")
+def admin_telegram_bot_disconnect(destination_id: int,
+                                  adm=Depends(require_admin)):
+    """Desconecta um destino pelo admin, sem afetar os outros."""
+    try:
+        result = telegram_bot.admin_disconnect(destination_id)
+    except telegram_bot.TelegramBotError as exc:
+        raise HTTPException(404, str(exc))
+    dest = result["destination"]
+    with models.session() as s:
+        s.add(AuditLog(
+            actor=adm.username, action="telegram_bot.disconnect",
+            detail=(f"painel {dest['panel_code']} · "
+                    f"{dest['title'] or dest['chat_id']} "
+                    f"({dest['chat_type_label']})")))
+        s.commit()
+    return {"ok": True, **result,
+            "message": "Destino desconectado. Ele não recebe mais "
+                       "os avisos daquele painel."}
+
+
 @admin_router.post("/api/admin/integrations/evolution/test")
 def admin_evolution_test(adm=Depends(require_admin)):
     """Botão 'testar conexão': estado da instância na Evolution API,
@@ -996,6 +1180,168 @@ def admin_email_process_queue(adm=Depends(require_admin)):
             "message": (f"Fila processada: {result['sent']} enviado(s), "
                         f"{result['failed']} falha(s), "
                         f"{result['skipped']} ignorado(s).")}
+
+
+SUGGESTION_STATUSES = ("new", "read", "reviewing", "done", "discarded")
+
+
+@admin_router.get("/api/admin/suggestions")
+def admin_suggestions(status: str = "", adm=Depends(require_admin)):
+    """Sugestões enviadas pelos clientes de dentro do painel."""
+    with models.session() as s:
+        q = s.query(models.Suggestion)
+        if status in SUGGESTION_STATUSES:
+            q = q.filter(models.Suggestion.status == status)
+        rows = q.order_by(models.Suggestion.id.desc()).limit(200).all()
+        panels = {p.id: p for p in s.query(Panel).filter(
+            Panel.id.in_([r.panel_id for r in rows])).all()} if rows else {}
+        accounts = {a.id: a for a in s.query(Account).filter(
+            Account.id.in_([r.account_id for r in rows
+                            if r.account_id])).all()} if rows else {}
+        counts = {st: s.query(models.Suggestion)
+                  .filter_by(status=st).count()
+                  for st in SUGGESTION_STATUSES}
+        return {"counts": counts, "suggestions": [
+            {"id": r.id, "text": r.text, "status": r.status,
+             "panel_id": r.panel_id,
+             "panel_code": panels[r.panel_id].code
+             if r.panel_id in panels else None,
+             "account_name": accounts[r.account_id].name
+             if r.account_id in accounts else None,
+             "account_email": accounts[r.account_id].email
+             if r.account_id in accounts else None,
+             "created_at": r.created_at.isoformat(timespec="seconds")
+             if r.created_at else None}
+            for r in rows]}
+
+
+@admin_router.put("/api/admin/suggestions/{suggestion_id}")
+async def admin_suggestion_status(suggestion_id: int, req: Request,
+                                  adm=Depends(require_admin)):
+    body = await req.json()
+    status = str(body.get("status") or "")
+    if status not in SUGGESTION_STATUSES:
+        raise HTTPException(400, "Status de sugestão inválido.")
+    with models.session() as s:
+        row = s.get(models.Suggestion, suggestion_id)
+        if not row:
+            raise HTTPException(404, "Sugestão não encontrada.")
+        row.status = status
+        s.add(AuditLog(actor=adm.email or adm.username,
+                       action="suggestion_status",
+                       detail=f"Sugestão {row.id} marcada como {status}"))
+        s.commit()
+        return {"ok": True, "id": row.id, "status": row.status}
+
+
+# ---------------- Novidades (admin) ----------------
+def _release_note_dict(s, row):
+    panel_code = None
+    if row.panel_id:
+        panel = s.get(Panel, row.panel_id)
+        panel_code = panel.code if panel else None
+    return {"id": row.id, "title": row.title, "body": row.body,
+            "audience": row.audience, "panel_id": row.panel_id,
+            "panel_code": panel_code,
+            "published_at": row.published_at.isoformat(
+                timespec="seconds") if row.published_at else None,
+            "reads": s.query(models.ReleaseNoteRead)
+            .filter_by(release_note_id=row.id).count()}
+
+
+@admin_router.get("/api/admin/release-notes")
+def admin_release_notes(adm=Depends(require_admin)):
+    """Novidades cadastradas e painéis para publicar em teste."""
+    with models.session() as s:
+        rows = (s.query(models.ReleaseNote)
+                .order_by(models.ReleaseNote.published_at.desc(),
+                          models.ReleaseNote.id.desc()).limit(100).all())
+        panels = (s.query(Panel).order_by(Panel.code).all())
+        return {"notes": [_release_note_dict(s, r) for r in rows],
+                "panels": [{"id": p.id, "code": p.code}
+                           for p in panels]}
+
+
+@admin_router.post("/api/admin/release-notes")
+async def admin_release_note_create(req: Request,
+                                    adm=Depends(require_admin)):
+    """Cadastra novidade para todos ou só para um painel de teste."""
+    body = await req.json()
+    title = str(body.get("title") or "").strip()
+    text = str(body.get("body") or "").strip()
+    audience = str(body.get("audience") or "all")
+    if len(title) < 3 or len(text) < 3:
+        raise HTTPException(400, "Informe título e texto da novidade.")
+    if len(title) > 200 or len(text) > 2000:
+        raise HTTPException(400, "Título ou texto longo demais.")
+    if audience not in ("all", "panel"):
+        raise HTTPException(400, "Destino da novidade inválido.")
+    published = models.utcnow()
+    raw_date = str(body.get("published_at") or "").strip()
+    if raw_date:
+        try:
+            published = datetime.fromisoformat(
+                raw_date.replace("Z", "")).replace(tzinfo=None)
+        except ValueError:
+            raise HTTPException(400, "Data da novidade inválida.")
+    with models.session() as s:
+        panel_id = None
+        if audience == "panel":
+            panel = None
+            if body.get("panel_id"):
+                panel = s.get(Panel, int(body["panel_id"]))
+            elif body.get("panel_code"):
+                panel = (s.query(Panel)
+                         .filter_by(code=str(body["panel_code"]).strip())
+                         .first())
+            if not panel:
+                raise HTTPException(
+                    400, "Escolha o painel de teste da novidade.")
+            panel_id = panel.id
+        row = models.ReleaseNote(title=title, body=text,
+                                 audience=audience, panel_id=panel_id,
+                                 published_at=published)
+        s.add(row)
+        s.flush()
+        s.add(AuditLog(actor=adm.email or adm.username,
+                       action="release_note_create",
+                       detail=f"Novidade {row.id} ({audience}): {title}"))
+        s.commit()
+        return {"ok": True, "note": _release_note_dict(s, row)}
+
+
+@admin_router.post("/api/admin/release-notes/{note_id}/publish-all")
+def admin_release_note_publish_all(note_id: int,
+                                   adm=Depends(require_admin)):
+    """Libera para todos uma novidade que estava só em teste."""
+    with models.session() as s:
+        row = s.get(models.ReleaseNote, note_id)
+        if not row:
+            raise HTTPException(404, "Novidade não encontrada.")
+        row.audience = "all"
+        row.panel_id = None
+        s.add(AuditLog(actor=adm.email or adm.username,
+                       action="release_note_publish_all",
+                       detail=f"Novidade {row.id} liberada para todos"))
+        s.commit()
+        return {"ok": True, "note": _release_note_dict(s, row)}
+
+
+@admin_router.delete("/api/admin/release-notes/{note_id}")
+def admin_release_note_delete(note_id: int,
+                              adm=Depends(require_admin)):
+    with models.session() as s:
+        row = s.get(models.ReleaseNote, note_id)
+        if not row:
+            raise HTTPException(404, "Novidade não encontrada.")
+        s.query(models.ReleaseNoteRead).filter_by(
+            release_note_id=note_id).delete()
+        s.delete(row)
+        s.add(AuditLog(actor=adm.email or adm.username,
+                       action="release_note_delete",
+                       detail=f"Novidade {note_id} apagada"))
+        s.commit()
+        return {"ok": True}
 
 
 @admin_router.get("/api/admin/messages")

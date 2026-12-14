@@ -761,7 +761,7 @@ def _fetch_badge_bytes(team, sleep=time.sleep):
     return None
 
 
-def badge_path(team, cache_dir, fetch=None):
+def badge_path(team, cache_dir, fetch=None, negative_ttl=None):
     """Escudo do time na biblioteca compartilhada: primeiro o que
     já está salvo (instantâneo, sem chamada externa, vale para
     todos os painéis); só o que faltar é buscado fora, com calma,
@@ -782,7 +782,7 @@ def badge_path(team, cache_dir, fetch=None):
         png_path, none_path = _badge_cache_paths(cache_dir, team)
         if os.path.exists(none_path) and \
                 time.time() - os.path.getmtime(none_path) \
-                < _BADGE_NEGATIVE_TTL:
+                < (negative_ttl or _BADGE_NEGATIVE_TTL):
             return None
         try:
             raw = (fetch or _fetch_badge_bytes)(team)
@@ -855,54 +855,157 @@ def _has_negative_cache(cache_dir, team):
 
 _PLAYER_API = ("https://www.thesportsdb.com/api/v1/json/123/"
                "searchplayers.php?p=")
+_WIKI_API = "https://en.wikipedia.org/w/api.php?"
+# Foto de lutador: cache negativo curto (1 dia). Card de UFC muda e
+# a fonte pode passar a conhecer o lutador; 7 dias era tempo demais
+# com silhueta. Falha temporária nunca grava cache negativo.
+_FIGHTER_NEGATIVE_TTL = 24 * 3600
 
 
-def _fetch_fighter_bytes(name):
-    """Foto do lutador no TheSportsDB (recorte/cutout de preferência,
-    para compor o pôster). None = fonte respondeu e não conhece;
-    falha temporária levanta _BadgeTransient (sem cache negativo)."""
-    try:
-        data = json.loads(_paced_http_get(
-            _PLAYER_API + urllib.parse.quote(name)))
-        players = data.get("player") or []
-        wanted = normalize(name)
-        best = None
-        for item in players:
-            # Só lutador: nome igual de jogador de futebol não entra
-            # (ex.: Diego Lopes jogador x Diego Lopes lutador).
-            if normalize(item.get("strSport") or "") not in (
-                    "fighting", "mma", "boxing", "kickboxing"):
-                continue
-            photo = item.get("strCutout") or item.get("strThumb")
-            if not photo:
-                continue
-            pname = normalize(item.get("strPlayer") or "")
-            if pname == wanted:
-                best = photo
+def fighter_name_variants(name):
+    """Variações do nome do lutador para procurar a foto: original,
+    sem acento/apelido entre parênteses, primeiro+último nome (sem
+    nome do meio) e hífen virando espaço. Sem repetir."""
+    base = re.sub(r"\([^)]*\)", " ", str(name or "")).strip()
+    base = re.sub(r"\s+", " ", base)
+    variants = []
+    def add(v):
+        v = re.sub(r"\s+", " ", str(v or "")).strip()
+        if v and normalize(v) not in [normalize(x) for x in variants]:
+            variants.append(v)
+    add(base)
+    add(base.replace("-", " "))
+    words = base.replace("-", " ").split()
+    if len(words) > 2:
+        add(f"{words[0]} {words[-1]}")
+    # Sem acento: normalize já tira, mas a busca externa recebe a
+    # forma limpa também.
+    add(normalize(base).title())
+    return variants
+
+
+def _pick_fighter_photo(players, name):
+    """Foto certa entre os resultados: só esporte de luta (nome
+    igual de jogador de futebol não entra, ex. Diego Lopes) e nome
+    igual ao procurado ou a uma variação dele."""
+    wanted = {normalize(v) for v in fighter_name_variants(name)}
+    best = None
+    for item in players or []:
+        if normalize(item.get("strSport") or "") not in (
+                "fighting", "mma", "boxing", "kickboxing"):
+            continue
+        photo = item.get("strCutout") or item.get("strThumb")
+        if not photo:
+            continue
+        pname = normalize(item.get("strPlayer") or "")
+        if pname in wanted:
+            return photo
+        if best is None and any(w in pname or pname in w
+                                for w in wanted if len(w) > 5):
+            best = photo
+    return best
+
+
+def _fetch_fighter_wikipedia(name, sleep=time.sleep):
+    """Segunda fonte da foto: Wikipédia (foto livre do lutador).
+    Só aceita página cujo título é o nome do lutador (com ou sem
+    "(fighter)") e cujo texto diz que é lutador de MMA/UFC — foto
+    de homônimo de outro esporte não entra. None = não achou;
+    falha temporária levanta _BadgeTransient."""
+    query = urllib.parse.urlencode({
+        "action": "query", "format": "json",
+        "generator": "search",
+        "gsrsearch": f"{name} mixed martial artist UFC",
+        "gsrlimit": 5, "prop": "pageimages|extracts",
+        "exintro": 1, "explaintext": 1, "exchars": 400,
+        "piprop": "thumbnail", "pithumbsize": 600})
+    data = json.loads(_paced_http_get(_WIKI_API + query, sleep=sleep))
+    pages = ((data.get("query") or {}).get("pages") or {}).values()
+    wanted = {normalize(v) for v in fighter_name_variants(name)}
+    for page in pages:
+        title = re.sub(r"\([^)]*\)", " ", page.get("title") or "")
+        if normalize(title) not in wanted:
+            continue
+        extract = normalize(page.get("extract") or "")
+        if not any(k in extract for k in (
+                "mixed martial", "ufc", "fighter", "boxer",
+                "kickbox")):
+            continue
+        thumb = (page.get("thumbnail") or {}).get("source")
+        if thumb:
+            raw = _paced_http_get(thumb, sleep=sleep)
+            if len(raw) > 500:
+                return raw
+    return None
+
+
+def _fetch_fighter_bytes(name, sleep=time.sleep):
+    """Foto do lutador com capricho, igual ao escudo dos times:
+    biblioteca primeiro (quem chama), aqui a busca fora — cada
+    variação do nome no TheSportsDB com novas tentativas e espera
+    crescente, e a Wikipédia como segunda fonte. None só quando
+    as fontes responderam e realmente não têm o lutador; falha
+    temporária levanta _BadgeTransient (sem cache negativo)."""
+    transient = False
+    for variant in fighter_name_variants(name):
+        photo_url = None
+        for attempt in range(_BADGE_ATTEMPTS):
+            try:
+                data = json.loads(_paced_http_get(
+                    _PLAYER_API + urllib.parse.quote(variant),
+                    sleep=sleep))
+                photo_url = _pick_fighter_photo(
+                    data.get("player") or [], name)
                 break
-            if best is None and (wanted in pname or pname in wanted):
-                best = photo
-        if not best:
-            return None
-        raw = _paced_http_get(best)
-        return raw if len(raw) > 500 else None
-    except _BadgeTransient:
-        raise
-    except Exception as exc:
-        raise _BadgeTransient(name) from exc
+            except Exception:
+                transient = True
+                if attempt < _BADGE_ATTEMPTS - 1:
+                    sleep(_BADGE_BACKOFF[attempt])
+        if photo_url:
+            for attempt in range(_BADGE_ATTEMPTS):
+                try:
+                    raw = _paced_http_get(photo_url, sleep=sleep)
+                    if len(raw) > 500:
+                        return raw
+                    break
+                except Exception:
+                    transient = True
+                    if attempt < _BADGE_ATTEMPTS - 1:
+                        sleep(_BADGE_BACKOFF[attempt])
+    # Segunda fonte antes de desistir para a silhueta.
+    for attempt in range(_BADGE_ATTEMPTS):
+        try:
+            raw = _fetch_fighter_wikipedia(name, sleep=sleep)
+            if raw:
+                return raw
+            break
+        except Exception:
+            transient = True
+            if attempt < _BADGE_ATTEMPTS - 1:
+                sleep(_BADGE_BACKOFF[attempt])
+    if transient:
+        raise _BadgeTransient(name)
+    return None
 
 
 def fighter_photo_path(name, cache_dir, fetch=None):
-    """Foto do lutador em cache (mesma pasta dos escudos, prefixo
-    próprio). None = sem foto (a tela usa silhueta/iniciais)."""
+    """Foto do lutador na biblioteca compartilhada (mesma pasta dos
+    escudos, prefixo próprio): salvo reaproveita na hora, faltando
+    busca com capricho e salva para as próximas gerações. None =
+    sem foto (a tela usa silhueta/iniciais)."""
     if not name or not cache_dir:
         return None
     return badge_path(f"lutador:{name}", cache_dir,
-                      fetch=fetch or (lambda _n: _fetch_fighter_bytes(name)))
+                      fetch=fetch or (lambda _n: _fetch_fighter_bytes(name)),
+                      negative_ttl=_FIGHTER_NEGATIVE_TTL)
 
 
 def collect_fighter_photos(games, cache_dir, fetch=None,
                            progress_cb=None, abort_cb=None):
+    """Resolve as fotos de todos os lutadores, um a um e sem
+    pressa (gera uma vez por dia), biblioteca primeiro. Quem
+    falhar por motivo temporário ganha segunda rodada no fim,
+    igual aos escudos. progress_cb(resolvidos, total, com foto)."""
     fighters = []
     for game in games or []:
         _event, f1, f2 = parse_fight(game.get("title"))
@@ -912,13 +1015,28 @@ def collect_fighter_photos(games, cache_dir, fetch=None,
     if not fighters or not cache_dir:
         return {}
     results = {}
-    for name in fighters:
-        if abort_cb and abort_cb():
-            raise VideoAborted("Geração do vídeo abortada.")
-        results[name] = fighter_photo_path(name, cache_dir, fetch=fetch)
-        if progress_cb:
-            progress_cb(len(results), len(fighters),
-                        sum(1 for v in results.values() if v))
+    deadline = time.time() + _BADGE_DEADLINE_SECONDS
+    pending = list(fighters)
+    for round_no in (1, 2):
+        still = []
+        for name in pending:
+            if abort_cb and abort_cb():
+                raise VideoAborted("Geração do vídeo abortada.")
+            if time.time() > deadline:
+                results.setdefault(name, None)
+                continue
+            path = fighter_photo_path(name, cache_dir, fetch=fetch)
+            results[name] = path
+            if not path and round_no == 1 and not _has_negative_cache(
+                    cache_dir, f"lutador:{name}"):
+                still.append(name)
+            if progress_cb:
+                progress_cb(len(results), len(fighters),
+                            sum(1 for v in results.values() if v))
+        pending = still
+        if not pending:
+            break
+        time.sleep(5)  # respiro para a fonte antes da segunda rodada
     return results
 
 
@@ -2091,8 +2209,9 @@ def _sync_server_links(cur, stream_id, chosen):
     """Deixa o canal rodando nos servidores ESCOLHIDOS na tela (a
     mesma escolha do Jogos do dia): registra em streams_servers nos
     escolhidos que faltam e tira dos que saíram da escolha, sem
-    duplicar canal. O canal é direct source (.mp4) e fica sempre
-    ON DEMAND nos servidores escolhidos — é o on_demand do vínculo
+    duplicar canal. O canal NÃO é direct source (direct_source=0,
+    sem container marcado): só fica ON DEMAND nos servidores
+    escolhidos — é o on_demand do vínculo
     em streams_servers que o XUI mostra como ON DEMAND (a stream em
     si não tem esse campo). Vínculo novo nasce ON DEMAND clonando a
     linha de um canal existente naquele servidor, e vínculo que já
@@ -2201,8 +2320,11 @@ def upsert_channel_conn(conn, cfg, url, day=None):
             "stream_source": json.dumps([url]),
             "stream_icon": default_cover_url(),
             "notes": f"{MARKER}:{cfg_id}:{day.isoformat()}",
-            "direct_source": 1,
-            "target_container": "mp4",
+            # Sem direct e sem container: só ON DEMAND no servidor
+            # escolhido (pedido do Alan). Canal nosso já existente
+            # com direct marcado é corrigido aqui na atualização.
+            "direct_source": 0,
+            "target_container": "",
         }
         values = {k: v for k, v in values.items() if k in stream_cols}
         created = channel_id is None

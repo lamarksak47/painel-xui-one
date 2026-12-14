@@ -17,9 +17,9 @@ from . import config, models
 from .models import (Account, AccountSession, AccountToken, AdminSession,
                      AdminToken, AdminUser, AuditLog, MessageLog, Panel,
                      PanelRecoveryCode, PanelSession, PanelUser, Payment,
-                     Plan, SystemSetting)
-from .security import (check_password, decrypt_secret, encrypt_secret,
-                       hash_password, token_hash)
+                     Plan, ReferralDiscount, SystemSetting)
+from .security import (blind_index, check_password, decrypt_secret,
+                       encrypt_secret, hash_password, token_hash)
 from .tenant_db import TenantDB, utcnow_dt
 
 _CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # sem caracteres confusos
@@ -59,8 +59,86 @@ def valid_whatsapp(value: str) -> bool:
     return 12 <= len(normalize_whatsapp(value)) <= 13
 
 
+# ---------------- indicação entre clientes ----------------
+# Regra: cada cliente tem um link pessoal; quem se cadastra por ele
+# fica vinculado ao indicador e, na primeira compra paga, gera 1
+# desconto (porcentagem configurável no admin, padrão 10%) para a
+# próxima renovação do indicador. A porcentagem é fotografada no
+# desconto quando ele é gerado: mudar a configuração depois não
+# altera desconto já ganho.
+REFERRAL_DEFAULT_PERCENT = 10
+
+
+def referral_percent() -> int:
+    raw = get_plain_setting("referral_percent")
+    try:
+        percent = int(float(raw))
+    except (TypeError, ValueError):
+        return REFERRAL_DEFAULT_PERCENT
+    return percent if 1 <= percent <= 90 else REFERRAL_DEFAULT_PERCENT
+
+
+def set_referral_percent(actor, percent) -> dict:
+    try:
+        percent = int(percent)
+    except (TypeError, ValueError):
+        raise ServiceError("Informe a porcentagem do desconto.")
+    if not 1 <= percent <= 90:
+        raise ServiceError(
+            "A porcentagem precisa ficar entre 1% e 90%.")
+    save_system_settings({"referral_percent": str(percent)})
+    with models.session() as s:
+        s.add(AuditLog(
+            actor=actor, action="referral.percent_set",
+            detail=f"desconto de indicação definido para {percent}% "
+                   "(vale para descontos gerados a partir de agora)"))
+        s.commit()
+    return {"ok": True, "percent": percent,
+            "message": f"Desconto de indicação de {percent}% salvo. "
+                       "Vale para os descontos gerados a partir de "
+                       "agora; os já ganhos mantêm a porcentagem "
+                       "original."}
+
+
+def _generate_referral_code(s) -> str:
+    for _ in range(100):
+        code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(8))
+        if not s.query(Account).filter_by(referral_code=code).first():
+            return code
+    raise ServiceError("Não foi possível gerar o código de indicação.")
+
+
+def ensure_referral_code(s, account: Account) -> str:
+    """Código pessoal de indicação; contas antigas ganham na
+    primeira vez que a área do cliente pede. Quem chama faz commit."""
+    if not account.referral_code:
+        account.referral_code = _generate_referral_code(s)
+        s.flush()
+    return account.referral_code
+
+
+def referral_link(code: str) -> str:
+    return f"{config.PUBLIC_BASE_URL}/?ref={code}"
+
+
+def _referrer_for_code(s, code, email, cpf_digits):
+    """Quem indicou, pelo código do link. Código inválido é ignorado
+    (não trava o cadastro) e autoindicação não vale: mesmo e-mail
+    ou CPF do indicador não gera vínculo nem desconto."""
+    code = (code or "").strip().lower()
+    if not code:
+        return None
+    referrer = s.query(Account).filter_by(referral_code=code).first()
+    if not referrer or referrer.status == "blocked":
+        return None
+    if referrer.email == email or referrer.cpf == cpf_digits:
+        return None
+    return referrer
+
+
 # ---------------- contas ----------------
-def create_account(name, email, cpf, whatsapp, password) -> Account:
+def create_account(name, email, cpf, whatsapp, password,
+                   referral_code=None) -> Account:
     name = (name or "").strip()
     email = (email or "").strip().lower()
     cpf_digits = re.sub(r"\D", "", cpf or "")
@@ -75,15 +153,25 @@ def create_account(name, email, cpf, whatsapp, password) -> Account:
     if len(password or "") < 8:
         raise ServiceError("A senha precisa ter pelo menos 8 caracteres.")
     with models.session() as s:
-        if s.query(Account).filter_by(email=email).first():
+        if s.query(Account).filter_by(email_bidx=blind_index(email, 'email')).first():
             raise ServiceError("Já existe uma conta com esse e-mail.")
-        if s.query(Account).filter_by(cpf=cpf_digits).first():
+        if s.query(Account).filter_by(cpf_bidx=blind_index(cpf_digits, 'cpf')).first():
             raise ServiceError("Já existe uma conta com esse CPF.")
+        referrer = _referrer_for_code(s, referral_code, email,
+                                      cpf_digits)
         acc = Account(name=name, email=email, cpf=cpf_digits,
                       whatsapp=normalize_whatsapp(whatsapp),
-                      password_hash=hash_password(password))
+                      password_hash=hash_password(password),
+                      referral_code=_generate_referral_code(s),
+                      referred_by_account_id=referrer.id
+                      if referrer else None)
         s.add(acc)
         s.flush()
+        if referrer:
+            s.add(AuditLog(
+                actor="account", action="referral.registered",
+                detail=f"conta {acc.id} cadastrada pelo link de "
+                       f"indicação da conta {referrer.id}"))
         # Confirmação por e-mail enfileirada na mesma transação. Não
         # bloqueia login/compra: só marca a conta ao clicar no link
         # (a especificação pede a confirmação, sem travar o acesso).
@@ -91,6 +179,154 @@ def create_account(name, email, cpf, whatsapp, password) -> Account:
         s.commit()
         s.refresh(acc)
         return acc
+
+
+def _mask_cpf(cpf: str) -> str:
+    digits = re.sub(r"\D", "", cpf or "")
+    return f"***.***.***-{digits[-2:]}" if len(digits) == 11 else "***"
+
+
+def update_account_admin(actor, account_id, name, email, cpf,
+                         whatsapp) -> dict:
+    """Edita cliente pelo admin (nome, e-mail, CPF, WhatsApp).
+
+    Mesmas validações do cadastro; e-mail e CPF únicos entre as
+    outras contas. Senha nunca é mostrada nem trocada por aqui.
+    Trocar o e-mail desmarca a confirmação (o novo endereço ainda
+    não foi confirmado). Auditoria registra o que mudou, com o
+    CPF mascarado."""
+    name = (name or "").strip()
+    email = (email or "").strip().lower()
+    cpf_digits = re.sub(r"\D", "", cpf or "")
+    if len(name) < 3:
+        raise ServiceError("Informe o nome completo.")
+    if not valid_email(email):
+        raise ServiceError("E-mail inválido.")
+    if not valid_cpf(cpf_digits):
+        raise ServiceError("CPF inválido.")
+    if not valid_whatsapp(whatsapp):
+        raise ServiceError("WhatsApp inválido. Use DDD + número.")
+    whatsapp = normalize_whatsapp(whatsapp)
+    with models.session() as s:
+        acc = s.get(Account, account_id)
+        if not acc:
+            raise ServiceError("Cliente não encontrado.")
+        if (s.query(Account)
+                .filter(Account.email_bidx == blind_index(email, 'email'), Account.id != acc.id)
+                .first()):
+            raise ServiceError("Já existe uma conta com esse e-mail.")
+        if (s.query(Account)
+                .filter(Account.cpf_bidx == blind_index(cpf_digits, 'cpf'), Account.id != acc.id)
+                .first()):
+            raise ServiceError("Já existe uma conta com esse CPF.")
+        changes = []
+        if acc.name != name:
+            changes.append("nome alterado")
+            acc.name = name
+        if acc.email != email:
+            changes.append("e-mail alterado")
+            acc.email = email
+            acc.email_confirmed = False
+        if acc.cpf != cpf_digits:
+            changes.append(
+                f"CPF {_mask_cpf(acc.cpf)}→{_mask_cpf(cpf_digits)}")
+            acc.cpf = cpf_digits
+        if acc.whatsapp != whatsapp:
+            changes.append("WhatsApp alterado")
+            acc.whatsapp = whatsapp
+        if changes:
+            s.add(AuditLog(
+                actor=actor, action="account.update",
+                detail=f"cliente #{acc.id}: "
+                       + "; ".join(changes)))
+        s.commit()
+        s.refresh(acc)
+        return {"id": acc.id, "name": acc.name, "email": acc.email,
+                "cpf": acc.cpf, "whatsapp": acc.whatsapp,
+                "email_confirmed": bool(acc.email_confirmed),
+                "created_at": acc.created_at.isoformat(
+                    timespec="seconds"),
+                "changed": bool(changes)}
+
+
+def delete_account_admin(actor, account_id) -> dict:
+    """Exclui cliente pelo admin, sem apagar painel junto.
+
+    Comportamento seguro: os painéis vinculados são DESVINCULADOS
+    e continuam no sistema como avulsos (mesmo endereço, mesmas
+    configurações e vencimento) — painel ativo nunca some junto
+    com a conta. Pagamentos e mensagens ficam como histórico,
+    desvinculados da conta; mensagens ainda na fila são marcadas
+    como não enviadas. Sessões, tokens e códigos de recuperação
+    da conta são apagados. A conta com o e-mail do administrador
+    é protegida e não pode ser excluída por aqui."""
+    with models.session() as s:
+        acc = s.get(Account, account_id)
+        if not acc:
+            raise ServiceError("Cliente não encontrado.")
+        admin_emails = {
+            (row.email or "").strip().lower()
+            for row in s.query(AdminUser).all() if row.email}
+        if config.ADMIN_EMAIL:
+            admin_emails.add(config.ADMIN_EMAIL.strip().lower())
+        if acc.email.strip().lower() in admin_emails:
+            raise ServiceError(
+                "Esta é a conta do administrador e não pode ser "
+                "excluída por aqui.")
+        panels = (s.query(Panel).filter_by(account_id=acc.id)
+                  .order_by(Panel.id).all())
+        panel_codes = [p.code for p in panels]
+        for panel in panels:
+            panel.account_id = None
+        payments = s.query(Payment).filter_by(account_id=acc.id).all()
+        for payment in payments:
+            payment.account_id = None
+        messages = (s.query(MessageLog)
+                    .filter_by(account_id=acc.id).all())
+        for message in messages:
+            if message.status == "queued":
+                message.status = "skipped"
+                message.detail = (message.detail or "") + (
+                    " Conta excluída pelo admin; envio cancelado.")
+            message.account_id = None
+        # Indicações: quem foi indicado por ele perde o vínculo;
+        # descontos dele somem (liberando cobranças reservadas) e
+        # desconto gerado por ele como indicado fica como histórico
+        # desvinculado, sem quebrar a conta do indicador.
+        (s.query(Account)
+         .filter_by(referred_by_account_id=acc.id)
+         .update({"referred_by_account_id": None},
+                 synchronize_session=False))
+        for discount in (s.query(ReferralDiscount)
+                         .filter_by(referrer_account_id=acc.id).all()):
+            if discount.status == "reserved":
+                # Cobrança já emitida com desconto: o desconto fica
+                # desvinculado para não mudar o valor do Pix aberto.
+                discount.referrer_account_id = None
+            else:
+                s.delete(discount)
+        (s.query(ReferralDiscount)
+         .filter_by(referred_account_id=acc.id)
+         .update({"referred_account_id": None},
+                 synchronize_session=False))
+        s.query(PanelRecoveryCode).filter_by(
+            account_id=acc.id).delete()
+        s.query(AccountToken).filter_by(account_id=acc.id).delete()
+        s.query(AccountSession).filter_by(account_id=acc.id).delete()
+        detail = (f"cliente #{acc.id} "
+                  f"excluído; {len(panel_codes)} painel(is) "
+                  f"desvinculado(s) e mantido(s) no sistema"
+                  + (f": {', '.join(panel_codes)}" if panel_codes
+                     else "")
+                  + f"; {len(payments)} pagamento(s) mantido(s) "
+                    "como histórico")
+        s.add(AuditLog(actor=actor, action="account.delete",
+                       detail=detail))
+        s.delete(acc)
+        s.commit()
+        return {"ok": True, "panels_unlinked": len(panel_codes),
+                "panel_codes": panel_codes,
+                "payments_kept": len(payments)}
 
 
 # ---------------- tokens de conta (e-mail) ----------------
@@ -167,7 +403,7 @@ def request_password_reset(email: str) -> dict:
     ou não, para não revelar quais e-mails têm cadastro."""
     email = (email or "").strip().lower()
     with models.session() as s:
-        account = s.query(Account).filter_by(email=email).first() \
+        account = s.query(Account).filter_by(email_bidx=blind_index(email, 'email')).first() \
             if valid_email(email) else None
         if account and account.status != "blocked" \
                 and not _recent_token_request(s, account.id,
@@ -523,7 +759,52 @@ def create_purchase(account_id: int, plan_id: int) -> Payment:
         return pay
 
 
+def _release_discount(s, payment: Payment, reason: str):
+    """Devolve o desconto reservado numa cobrança que não foi paga
+    (vencida, cancelada ou falhou). Quem chama faz o commit."""
+    if not payment.referral_discount_id:
+        return
+    discount = s.get(ReferralDiscount, payment.referral_discount_id)
+    if discount and discount.status == "reserved" \
+            and discount.reserved_payment_id == payment.id:
+        discount.status = "available"
+        discount.reserved_payment_id = None
+        s.add(AuditLog(
+            actor="system", action="referral.discount_released",
+            detail=f"desconto {discount.id} devolvido ({reason}); "
+                   f"pedido {payment.id}"))
+
+
+def release_referral_discount(payment_id: int, reason: str):
+    with models.session() as s:
+        pay = s.get(Payment, payment_id)
+        if pay:
+            _release_discount(s, pay, reason)
+            s.commit()
+
+
+def _expire_stale_renewals(s, account_id: int):
+    """Cobranças de renovação vencidas e ainda pendentes viram
+    expiradas e devolvem o desconto reservado, para ele poder ser
+    usado na renovação nova."""
+    now = utcnow_dt()
+    rows = (s.query(Payment)
+            .filter_by(account_id=account_id, kind="renewal",
+                       status="pending")
+            .filter(Payment.pix_expires_at.isnot(None),
+                    Payment.pix_expires_at <= now).all())
+    for row in rows:
+        row.status = "expired"
+        _release_discount(s, row, "cobrança vencida")
+
+
 def create_renewal(account_id: int, panel_id: int, plan_id: int) -> Payment:
+    """Renovação com desconto de indicação automático: havendo
+    desconto disponível, o mais antigo é reservado nesta cobrança
+    (um por renovação) e o valor já nasce com o desconto — calculado
+    aqui no servidor, nunca pelo navegador. O desconto só é
+    consumido quando o pagamento confirma; cobrança vencida,
+    cancelada ou falha devolve o desconto."""
     with models.session() as s:
         panel = s.get(Panel, panel_id)
         if not panel or panel.account_id != account_id:
@@ -531,13 +812,60 @@ def create_renewal(account_id: int, panel_id: int, plan_id: int) -> Payment:
         plan = s.get(Plan, plan_id)
         if not plan or not plan.active:
             raise ServiceError("Plano não encontrado ou inativo.")
+        _expire_stale_renewals(s, account_id)
+        discount = (s.query(ReferralDiscount)
+                    .filter_by(referrer_account_id=account_id,
+                               status="available")
+                    .order_by(ReferralDiscount.id).first())
+        discount_cents = 0
+        if discount:
+            discount_cents = round(
+                plan.price_cents * (discount.percent or 0) / 100)
+            discount_cents = max(0, min(discount_cents,
+                                        plan.price_cents - 1))
         pay = Payment(account_id=account_id, panel_id=panel.id,
                       plan_id=plan.id, kind="renewal",
-                      amount_cents=plan.price_cents)
+                      amount_cents=plan.price_cents - discount_cents,
+                      discount_cents=discount_cents,
+                      referral_discount_id=discount.id
+                      if discount and discount_cents else None)
         s.add(pay)
+        s.flush()
+        if discount and discount_cents:
+            discount.status = "reserved"
+            discount.reserved_payment_id = pay.id
+            s.add(AuditLog(
+                actor="account", action="referral.discount_reserved",
+                detail=f"desconto {discount.id} ({discount.percent}%) "
+                       f"reservado no pedido {pay.id}"))
         s.commit()
         s.refresh(pay)
         return pay
+
+
+def ensure_discount_for_regenerated_pix(s, pay: Payment):
+    """Ao gerar um Pix novo para o mesmo pedido de renovação: se o
+    desconto tinha sido devolvido no vencimento, tenta reservar o
+    mesmo desconto de novo; se ele já foi usado em outra renovação,
+    o pedido volta ao preço cheio do plano. Quem chama faz commit."""
+    if pay.kind != "renewal" or not pay.referral_discount_id \
+            or not pay.discount_cents:
+        return
+    discount = s.get(ReferralDiscount, pay.referral_discount_id)
+    if discount and discount.status == "reserved" \
+            and discount.reserved_payment_id == pay.id:
+        return
+    if discount and discount.status == "available" \
+            and discount.referrer_account_id == pay.account_id:
+        discount.status = "reserved"
+        discount.reserved_payment_id = pay.id
+        return
+    plan = s.get(Plan, pay.plan_id)
+    pay.amount_cents += pay.discount_cents or 0
+    if plan:
+        pay.amount_cents = plan.price_cents
+    pay.discount_cents = 0
+    pay.referral_discount_id = None
 
 
 def payment_dict(s, pay: Payment) -> dict:
@@ -548,6 +876,9 @@ def payment_dict(s, pay: Payment) -> dict:
                        and pay.pix_expires_at <= utcnow_dt())
     return {"id": pay.id, "kind": pay.kind, "status": pay.status,
             "amount_cents": pay.amount_cents, "amount": pay.amount_cents / 100,
+            "discount_cents": pay.discount_cents or 0,
+            "original_amount_cents": pay.amount_cents
+            + (pay.discount_cents or 0),
             "provider": pay.provider, "plan_id": pay.plan_id,
             "plan_name": plan.name if plan else "",
             "period_days": plan.period_days if plan else None,
@@ -571,7 +902,7 @@ def payment_dict(s, pay: Payment) -> dict:
 
 
 def _queue_message(s, account, panel, channel, marco, detail="",
-                   payment_id=None):
+                   payment_id=None, expires_on=None, payload=None):
     destination = (account.whatsapp if channel == "whatsapp"
                    else account.email) if account else ""
     # expires_on entra na chave única da fila: para eventos de compra/
@@ -581,8 +912,11 @@ def _queue_message(s, account, panel, channel, marco, detail="",
                      panel_id=panel.id if panel else None,
                      payment_id=payment_id,
                      channel=channel, marco=marco,
-                     expires_on=f"p{payment_id}"[:10] if payment_id else "",
-                     destination=destination, detail=detail))
+                     expires_on=expires_on if expires_on is not None
+                     else (f"p{payment_id}"[:10] if payment_id else ""),
+                     destination=destination, detail=detail,
+                     payload=json.dumps(payload, ensure_ascii=False)
+                     if payload else ""))
 
 
 def confirm_payment(payment_id: int, actor: str = "admin") -> dict:
@@ -638,8 +972,61 @@ def confirm_payment(payment_id: int, actor: str = "admin") -> dict:
                            f"Renovação confirmada. Novo vencimento: "
                            f"{panel.expires_at.date().isoformat()}.",
                            payment_id=pay.id)
+        # Primeira compra paga de quem veio por indicação gera o
+        # desconto do indicador (um por indicado, porcentagem
+        # vigente fotografada agora).
+        first_paid = not (s.query(Payment)
+                          .filter_by(account_id=pay.account_id,
+                                     status="paid")
+                          .filter(Payment.id != pay.id).first())
         pay.status = "paid"
         pay.paid_at = now
+        if pay.referral_discount_id:
+            discount = s.get(ReferralDiscount,
+                             pay.referral_discount_id)
+            if discount and discount.status == "reserved" \
+                    and discount.reserved_payment_id == pay.id:
+                discount.status = "used"
+                discount.used_payment_id = pay.id
+                discount.reserved_payment_id = None
+                discount.used_at = now
+                s.add(AuditLog(
+                    actor=actor, action="referral.discount_used",
+                    detail=f"desconto {discount.id} "
+                           f"({discount.percent}%) usado no pedido "
+                           f"{pay.id}"))
+        if first_paid and account and account.referred_by_account_id:
+            referrer = s.get(Account, account.referred_by_account_id)
+            existing = (s.query(ReferralDiscount)
+                        .filter_by(referred_account_id=account.id)
+                        .first())
+            if referrer and referrer.id != account.id \
+                    and referrer.email != account.email \
+                    and referrer.cpf != account.cpf \
+                    and not existing:
+                discount = ReferralDiscount(
+                    referrer_account_id=referrer.id,
+                    referred_account_id=account.id,
+                    source_payment_id=pay.id,
+                    percent=referral_percent(), status="available")
+                s.add(discount)
+                s.flush()
+                s.add(AuditLog(
+                    actor=actor, action="referral.discount_earned",
+                    detail=f"conta {referrer.id} ganhou desconto de "
+                           f"{discount.percent}% pela primeira compra "
+                           f"da conta indicada {account.id} "
+                           f"(pedido {pay.id})"))
+                for channel in ("whatsapp", "email"):
+                    _queue_message(
+                        s, referrer, None, channel,
+                        "referral_discount",
+                        f"Você ganhou {discount.percent}% de desconto "
+                        "na próxima renovação por indicação.",
+                        payment_id=pay.id,
+                        expires_on=f"d{discount.id}"[:10],
+                        payload={"discount_id": discount.id,
+                                 "percent": discount.percent})
         s.add(AuditLog(actor=actor, action="payment.confirm",
                        detail=f"pagamento {pay.id} ({pay.kind}) painel "
                               f"{panel.code}"))
@@ -652,11 +1039,139 @@ def confirm_payment(payment_id: int, actor: str = "admin") -> dict:
         return out
 
 
+def referral_summary(account_id: int) -> dict:
+    """Área do cliente: link pessoal, números e histórico."""
+    with models.session() as s:
+        account = s.get(Account, account_id)
+        if not account:
+            raise ServiceError("Conta não encontrada.")
+        code = ensure_referral_code(s, account)
+        referred = (s.query(Account)
+                    .filter_by(referred_by_account_id=account.id)
+                    .order_by(Account.created_at.desc()).all())
+        discounts = (s.query(ReferralDiscount)
+                     .filter_by(referrer_account_id=account.id)
+                     .order_by(ReferralDiscount.id).all())
+        by_referred = {d.referred_account_id: d for d in discounts}
+        history = []
+        purchased = 0
+        for person in referred:
+            discount = by_referred.get(person.id)
+            bought = discount is not None
+            purchased += 1 if bought else 0
+            history.append({
+                "name": (person.name or "").strip().split(" ")[0],
+                "registered_at": person.created_at.isoformat(
+                    timespec="seconds"),
+                "purchased": bought,
+                "discount_percent": discount.percent if discount
+                else None,
+                "discount_status": discount.status if discount
+                else None,
+            })
+        available = [d for d in discounts if d.status == "available"]
+        s.commit()
+        return {
+            "code": code, "link": referral_link(code),
+            "percent": referral_percent(),
+            "registered": len(referred), "purchased": purchased,
+            "discounts_available": len(available),
+            "discounts_reserved": sum(
+                1 for d in discounts if d.status == "reserved"),
+            "discounts_used": sum(
+                1 for d in discounts if d.status == "used"),
+            "next_discount_percent": available[0].percent
+            if available else None,
+            "history": history,
+        }
+
+
+def admin_referrals() -> dict:
+    """Financeiro de indicações para o admin: o que veio de
+    indicação x vendas normais, descontos e quem indicou quem."""
+    with models.session() as s:
+        discounts = (s.query(ReferralDiscount)
+                     .order_by(ReferralDiscount.id.desc()).all())
+        source_ids = {d.source_payment_id for d in discounts
+                       if d.source_payment_id}
+        paid = s.query(Payment).filter_by(status="paid").all()
+        referral_sales = [p for p in paid if p.id in source_ids]
+        discounted_renewals = [
+            p for p in paid if (p.discount_cents or 0) > 0]
+        referral_payment_ids = ({p.id for p in referral_sales}
+                                | {p.id for p in discounted_renewals})
+        normal_sales = [p for p in paid
+                        if p.id not in referral_payment_ids]
+        rows = []
+        referred_rows = (s.query(Account)
+                         .filter(Account.referred_by_account_id
+                                 .isnot(None))
+                         .order_by(Account.created_at.desc()).all())
+        by_referred = {d.referred_account_id: d for d in discounts}
+        for person in referred_rows:
+            referrer = s.get(Account, person.referred_by_account_id)
+            discount = by_referred.get(person.id)
+            source = s.get(Payment, discount.source_payment_id) \
+                if discount and discount.source_payment_id else None
+            rows.append({
+                "referrer_name": referrer.name if referrer else "—",
+                "referrer_email": referrer.email if referrer else "",
+                "referred_name": person.name,
+                "referred_email": person.email,
+                "registered_at": person.created_at.isoformat(
+                    timespec="seconds"),
+                "purchased": discount is not None,
+                "purchase_amount_cents": source.amount_cents
+                if source else None,
+                "purchase_paid_at": source.paid_at.isoformat(
+                    timespec="seconds") if source and source.paid_at
+                else None,
+                "discount_percent": discount.percent if discount
+                else None,
+                "discount_status": discount.status if discount
+                else None,
+            })
+        return {
+            "percent": referral_percent(),
+            "registered": len(referred_rows),
+            "purchased": sum(1 for r in rows if r["purchased"]),
+            "discounts_generated": len(discounts),
+            "discounts_available": sum(
+                1 for d in discounts if d.status == "available"),
+            "discounts_reserved": sum(
+                1 for d in discounts if d.status == "reserved"),
+            "discounts_used": sum(
+                1 for d in discounts if d.status == "used"),
+            "discounts_pending": sum(
+                1 for d in discounts
+                if d.status in ("available", "reserved")),
+            "discount_cents_used": sum(
+                p.discount_cents or 0 for p in discounted_renewals),
+            "referral_sales_count": len(referral_sales),
+            "referral_revenue_cents": sum(
+                p.amount_cents for p in referral_sales),
+            "discounted_renewals_count": len(discounted_renewals),
+            "discounted_renewals_revenue_cents": sum(
+                p.amount_cents for p in discounted_renewals),
+            "normal_sales_count": len(normal_sales),
+            "normal_revenue_cents": sum(
+                p.amount_cents for p in normal_sales),
+            "total_paid_count": len(paid),
+            "total_revenue_cents": sum(p.amount_cents for p in paid),
+            "rows": rows,
+        }
+
+
 # ---------------- configurações do sistema ----------------
 SECRET_SETTINGS = {"mercadopago_access_token", "mercadopago_public_key",
                    "mercadopago_webhook_secret",
                    "evolution_api_key", "smtp_password",
-                   "fut_api_token"}
+                   "fut_api_token",
+                   # Bot central do Telegram (avisos de sincronia):
+                   # token do bot e segredo do webhook, sempre
+                   # criptografados e mascarados na tela.
+                   "telegram_central_token",
+                   "telegram_central_webhook_secret"}
 PLAIN_SETTINGS = {"mercadopago_force_pix_only",
                   "mercadopago_pix_expiration_minutes",
                   "evolution_url", "evolution_instance",
@@ -667,8 +1182,12 @@ PLAIN_SETTINGS = {"mercadopago_force_pix_only",
                   "smtp_user", "smtp_from", "smtp_from_name",
                   "warning_schedule",
                   "support_whatsapp", "support_email",
-                  "premiere_epg_enabled", "fut_api_base_url"}
+                  "referral_percent",
+                  "premiere_epg_enabled", "fut_api_base_url",
+                  "telegram_central_username",
+                  "telegram_central_name"}
 DEFAULT_PLAIN_SETTINGS = {"mercadopago_force_pix_only": "1",
+                          "referral_percent": "10",
                           "premiere_epg_enabled": "1",
                           "fut_api_base_url":
                               "https://apifut.vr766.com/api/v1"}
@@ -769,6 +1288,17 @@ def get_plain_setting(key: str) -> str:
     with models.session() as s:
         row = s.get(SystemSetting, key)
         return (row.value or "") if row else ""
+
+
+def delete_system_settings(keys):
+    """Apaga configurações do sistema (ex.: remover o token do bot
+    central do Telegram). Chave inexistente é ignorada."""
+    with models.session() as s:
+        for key in keys or []:
+            row = s.get(SystemSetting, key)
+            if row:
+                s.delete(row)
+        s.commit()
 
 
 # ---------------- administrador do sistema ----------------

@@ -287,6 +287,18 @@ DEFAULT_TEMPLATES = {
             "Obrigado por continuar com o AlpSync."
         ),
     },
+    "referral_discount": {
+        "subject": "Você ganhou desconto de indicação no AlpSync 🎉",
+        "body": (
+            "Olá, {primeiro_nome}!\n\n"
+            "Um cliente indicado por você comprou o AlpSync.\n\n"
+            "Você ganhou {percentual}% de desconto na sua próxima "
+            "renovação. O desconto entra sozinho no valor quando "
+            "você renovar pela área do cliente:\n"
+            "{link_renovacao}\n\n"
+            "Continue indicando pelo seu link na área do cliente!"
+        ),
+    },
     "pix_charge": {
         "subject": "Seu Pix AlpSync — plano {plano}",
         "body": (
@@ -365,6 +377,7 @@ TEMPLATE_LABELS = {
     "welcome": "Compra confirmada / boas-vindas",
     "pix_charge": "Cobrança Pix (QR + copia e cola)",
     "renewed": "Renovação confirmada",
+    "referral_discount": "Desconto de indicação ganho",
     "warn_5": "Aviso — 5 dias antes",
     "warn_3": "Aviso — 3 dias antes",
     "warn_1": "Aviso — 1 dia antes",
@@ -659,6 +672,13 @@ def _build_email(s, cfg, msg: MessageLog, recipient: str) -> EmailMessage:
                                     plan=plan)
         action_url = services.panel_url(panel.code)
         action_label = "Abrir meu painel"
+    elif marco == "referral_discount":
+        if not account:
+            raise ValueError("Conta do e-mail não encontrada.")
+        context = whatsapp._context(account, None,
+                                    payload=_payload(msg))
+        action_url = config.PUBLIC_BASE_URL
+        action_label = "Ver minha indicação"
     elif marco == "pix_charge":
         payment, plan, payload, expires_at = _current_pix_charge(s, msg)
         pix_qr_code = payload.get("pix_qr_code") or ""

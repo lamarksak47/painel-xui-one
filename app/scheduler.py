@@ -64,7 +64,8 @@ def _panel_auto_sync(panel_id: int, now: datetime):
             kind, scfg.get("bouquet", ""), scfg.get("mappings") or {},
             scfg.get("selected"), source=scfg.get("source", "m3u"),
             url=scfg.get("url", ""), adult_map=scfg.get("adult") or {},
-            adult_bouquet=scfg.get("adult_bouquet", ""), mode="update")
+            adult_bouquet=scfg.get("adult_bouquet", ""), mode="update",
+            automatic=True)
 
 
 def _warning_schedule() -> dict:
@@ -125,6 +126,11 @@ def tick(now: datetime | None = None):
         try:
             _panel_auto_sync(panel_id, now)
             panel_api._maybe_start_jogos_auto(now)
+            panel_api._maybe_start_canal_jogos_auto(now)
+            panel_api._maybe_start_backup_auto(now)
+            panel_api._maybe_start_monitor(now)
+            panel_api._maybe_start_server_alerts(now)
+            panel_api._maybe_sample_audience(now)
         except Exception:
             pass
     CURRENT_PANEL_ID.set(None)
@@ -173,8 +179,9 @@ def start_scheduler():
                 summary = {}
             summary["status"] = "aborted"
             summary.setdefault("details", []).append(
-                "Sincronia interrompida (sistema reiniciado durante a "
-                "execução).")
+                "Trabalho interrompido (sistema reiniciado durante a "
+                "execução). O que já foi feito fica; é só rodar de novo "
+                "para continuar de onde parou.")
             job.status = "aborted"
             job.summary = json.dumps(summary, ensure_ascii=False)
         s.commit()

@@ -20,10 +20,10 @@ function showSection(name) {
     clearInterval(machineTimer); machineTimer = null;
   }
   document.querySelectorAll('aside .nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === name));
-  for (const v of ['dashboard','accounts','panels','payments','plans','integrations','profile','messages'])
+  for (const v of ['dashboard','accounts','panels','payments','referrals','suggestions','releasenotes','plans','integrations','telegrambot','profile','messages'])
     $('#sec-'+v).classList.toggle('hidden', v !== name);
   ({dashboard:loadDashboard, accounts:loadAccounts, panels:loadPanels,
-    payments:loadPayments, plans:loadPlans, integrations:loadSettings,
+    payments:loadPayments, referrals:loadReferrals, suggestions:loadSuggestions, releasenotes:loadReleaseNotes, plans:loadPlans, integrations:loadSettings, telegrambot:loadTelegramBot,
     profile:loadProfile,
     messages:loadMessages}[name] || (()=>{}))().catch(e => msg(e.message));
 }
@@ -94,15 +94,93 @@ async function loadDashboard() {
     <td><span class="badge ${p.status}">${STATUS[p.status]||p.status}</span></td></tr>`).join('')
     || '<tr><td colspan="5" class="muted">Nenhum painel ainda.</td></tr>';
 }
+let ACCOUNT_ROWS = [];
 async function loadAccounts() {
   const q = encodeURIComponent($('#accounts-q').value || '');
   const {accounts} = await api('/api/admin/accounts?q=' + q);
+  ACCOUNT_ROWS = accounts;
   $('#accounts-body').innerHTML = accounts.map(a => `<tr><td>${esc(a.name)}</td>
     <td>${esc(a.email)}</td><td>${esc(a.whatsapp)}</td><td>${a.panels}</td>
-    <td>${fmtDate(a.created_at)}</td></tr>`).join('')
-    || '<tr><td colspan="5" class="muted">Nenhum cliente.</td></tr>';
+    <td>${fmtDate(a.created_at)}</td>
+    <td><div class="row">
+      <button class="btn secondary small" onclick="editAccount(${a.id})">Editar</button>
+      <button class="btn danger small" onclick="deleteAccount(${a.id})">Excluir</button>
+    </div></td></tr>`).join('')
+    || '<tr><td colspan="6" class="muted">Nenhum cliente.</td></tr>';
 }
 $('#accounts-q').addEventListener('input', () => loadAccounts().catch(()=>{}));
+function editAccount(id) {
+  const a = ACCOUNT_ROWS.find(row => row.id === id);
+  if (!a) return;
+  $('#account-edit-id').value = a.id;
+  $('#account-edit-name').value = a.name || '';
+  $('#account-edit-email').value = a.email || '';
+  $('#account-edit-cpf').value = a.cpf || '';
+  $('#account-edit-whatsapp').value = a.whatsapp || '';
+  $('#account-edit-error').textContent = '';
+  $('#account-edit-modal').classList.remove('hidden');
+  $('#account-edit-name').focus();
+}
+function closeAccountEdit() {
+  $('#account-edit-modal').classList.add('hidden');
+}
+$('#account-edit-cancel').addEventListener('click', closeAccountEdit);
+$('#account-edit-modal').addEventListener('click', e => {
+  if (e.target === e.currentTarget) closeAccountEdit();
+});
+$('#account-edit-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const id = $('#account-edit-id').value;
+  try {
+    await api('/api/admin/accounts/' + id, {method:'PUT', body:JSON.stringify({
+      name: $('#account-edit-name').value,
+      email: $('#account-edit-email').value,
+      cpf: $('#account-edit-cpf').value,
+      whatsapp: $('#account-edit-whatsapp').value})});
+    closeAccountEdit();
+    msg('Cliente atualizado.');
+    await loadAccounts();
+  } catch (err) {
+    $('#account-edit-error').textContent = err.message;
+  }
+});
+let accountDeleteId = null;
+function deleteAccount(id) {
+  const a = ACCOUNT_ROWS.find(row => row.id === id);
+  if (!a) return;
+  accountDeleteId = id;
+  const panelsText = a.panels
+    ? `Ele tem <b>${a.panels} painel(is) vinculado(s)</b>: os painéis <b>não serão apagados</b> — serão desvinculados e continuarão no sistema como avulsos, com o mesmo endereço, configurações e vencimento.`
+    : 'Ele não tem painel vinculado.';
+  $('#account-delete-text').innerHTML =
+    `Excluir o cliente <b>${esc(a.name)}</b> (${esc(a.email)})? ` +
+    `A conta e o acesso dele serão removidos. ${panelsText} ` +
+    'Os pagamentos ficam guardados como histórico. Essa ação não tem volta.';
+  $('#account-delete-error').textContent = '';
+  $('#account-delete-modal').classList.remove('hidden');
+}
+function closeAccountDelete() {
+  $('#account-delete-modal').classList.add('hidden');
+  accountDeleteId = null;
+}
+$('#account-delete-cancel').addEventListener('click', closeAccountDelete);
+$('#account-delete-modal').addEventListener('click', e => {
+  if (e.target === e.currentTarget) closeAccountDelete();
+});
+$('#account-delete-confirm').addEventListener('click', async () => {
+  if (!accountDeleteId) return;
+  try {
+    const r = await api('/api/admin/accounts/' + accountDeleteId,
+      {method:'DELETE', body:JSON.stringify({confirm:true})});
+    closeAccountDelete();
+    msg(r.panels_unlinked
+      ? `Cliente excluído. ${r.panels_unlinked} painel(is) desvinculado(s) e mantido(s) no sistema.`
+      : 'Cliente excluído.');
+    await loadAccounts();
+  } catch (err) {
+    $('#account-delete-error').textContent = err.message;
+  }
+});
 async function loadPanels() {
   const [{panels}, {accounts}, {plans}] = await Promise.all([
     api('/api/admin/panels'), api('/api/admin/accounts'),
@@ -297,7 +375,7 @@ async function loadPayments() {
   $('#payments-body').innerHTML = payments.map(p => `<tr>
     <td>${fmtDate(p.created_at)}</td><td>${esc(p.account_name)}</td>
     <td>${p.kind==='purchase'?'Compra':'Renovação'}</td><td>${esc(p.plan_name)}</td>
-    <td>${p.panel_code?esc(p.panel_code):'—'}</td><td>${money(p.amount_cents)}</td>
+    <td>${p.panel_code?esc(p.panel_code):'—'}</td><td>${money(p.amount_cents)}${p.discount_cents ? `<br><span class="muted">desconto indicação −${money(p.discount_cents)}</span>` : ''}</td>
     <td><span class="badge ${p.status}">${STATUS[p.status]||p.status}</span></td>
     <td>${p.status==='pending' ? `<div class="row">
       <button class="btn small" onclick="confirmPayment(${p.id})">Confirmar</button>
@@ -320,6 +398,40 @@ async function cancelPayment(id) {
   try { await api(`/api/admin/payments/${id}/cancel`, {method:'POST'}); await loadPayments(); }
   catch (e) { alert(e.message); }
 }
+const REF_STATUS = {available:'Disponível',reserved:'Reservado',used:'Usado'};
+async function loadReferrals() {
+  const d = await api('/api/admin/referrals');
+  $('#referral-percent').value = d.percent;
+  const cards = [
+    ['Cadastros por indicação', d.registered],
+    ['Indicados que compraram', d.purchased],
+    ['Vendas de indicação', d.referral_sales_count + ' · ' + money(d.referral_revenue_cents)],
+    ['Vendas normais', d.normal_sales_count + ' · ' + money(d.normal_revenue_cents)],
+    ['Renovações com desconto', d.discounted_renewals_count + ' · ' + money(d.discounted_renewals_revenue_cents)],
+    ['Descontos gerados', d.discounts_generated],
+    ['Descontos usados', d.discounts_used + ' · −' + money(d.discount_cents_used)],
+    ['Descontos pendentes', d.discounts_pending + ' (' + d.discounts_available + ' disponíveis, ' + d.discounts_reserved + ' reservados)'],
+    ['Receita total paga', money(d.total_revenue_cents)],
+  ];
+  $('#referral-stats').innerHTML = cards.map(([k,v]) =>
+    `<div class="stat"><b>${esc(v)}</b><span>${k}</span></div>`).join('');
+  $('#referrals-body').innerHTML = d.rows.map(r => `<tr>
+    <td>${esc(r.referrer_name)}<br><span class="muted">${esc(r.referrer_email)}</span></td>
+    <td>${esc(r.referred_name)}<br><span class="muted">${esc(r.referred_email)}</span></td>
+    <td>${fmtDate(r.registered_at)}</td>
+    <td>${r.purchased ? 'Sim · ' + fmtDate(r.purchase_paid_at) : 'Ainda não'}</td>
+    <td>${r.purchase_amount_cents != null ? money(r.purchase_amount_cents) : '—'}</td>
+    <td>${r.discount_percent ? r.discount_percent + '% · ' + (REF_STATUS[r.discount_status] || r.discount_status) : '—'}</td></tr>`).join('')
+    || '<tr><td colspan="6" class="muted">Nenhuma indicação ainda.</td></tr>';
+}
+$('#referral-percent-form').addEventListener('submit', async e => {
+  e.preventDefault(); $('#referral-percent-error').textContent = '';
+  try {
+    const r = await api('/api/admin/referrals/settings', {method:'PUT',
+      body:JSON.stringify({percent:Number($('#referral-percent').value)})});
+    msg(r.message); await loadReferrals();
+  } catch (err) { $('#referral-percent-error').textContent = err.message; }
+});
 async function loadPlans() {
   const {plans} = await api('/api/admin/plans');
   PLANS = plans;
@@ -446,6 +558,13 @@ async function loadSettings(onlySection = null) {
   $('#set-premiere-epg-enabled').checked =
     settings.premiere_epg_enabled !== '0';
   }
+  if (shouldLoad('telegram_bot')) {
+  $('#set-telegram-token').value = '';
+  const tgBot = settings.telegram_bot || {};
+  $('#telegram-bot-state').textContent = tgBot.configured
+    ? `Bot @${tgBot.username} conectado — os clientes já podem conectar o Telegram no painel deles. Para trocar, cole o token novo e salve.`
+    : 'Bot ainda não configurado — crie o bot no @BotFather, cole o token aqui e salve. Até lá, nada muda para os clientes.';
+  }
   for (const [section, id] of Object.entries(SETTINGS_DIRTY)) {
     if (!shouldLoad(section)) continue;
     const el = document.getElementById(id);
@@ -564,6 +683,74 @@ for (const [cardId, dirtyId] of [
   card.addEventListener('input', show);
   card.addEventListener('change', show);
 }
+
+async function loadTelegramBot() {
+  const r = await api('/api/admin/telegram-bot');
+  const c = r.counts || {};
+  const card = (v, label) => `<div class="stat"><b>${v ?? 0}</b><span>${label}</span></div>`;
+  $('#telegram-bot-stats').innerHTML =
+    card(c.clients, 'Clientes conectados') +
+    card(c.panels, 'Painéis conectados') +
+    card(c.channels, 'Canais conectados') +
+    card(c.privates, 'Privados conectados') +
+    card(c.groups, 'Grupos conectados') +
+    card(c.pending, 'Aguardando confirmação');
+  const dests = r.destinations || [];
+  $('#telegram-bot-empty').textContent = dests.length ? '' :
+    'Nenhum cliente conectou o Telegram ainda. Quando conectarem pelo painel, aparecem aqui.';
+  $('#telegram-bot-destinations').innerHTML = dests.map(d => `<tr>
+    <td>${esc(d.client_name || '—')}${d.client_email ? `<br><span class="muted">${esc(d.client_email)}</span>` : ''}</td>
+    <td>${esc(d.panel_code)}</td>
+    <td>${esc(d.title || d.chat_id)}${d.username ? ` <span class="muted">@${esc(d.username)}</span>` : ''}</td>
+    <td>${esc(d.chat_type_label)}</td>
+    <td>${d.status === 'active' ? 'Conectado' : 'Aguardando confirmação'}</td>
+    <td>${fmtDate(d.confirmed_at || d.created_at)}</td>
+    <td><button class="btn secondary small" type="button" data-tg-disconnect="${d.id}" data-tg-label="${esc(d.title || d.chat_id)}">Desconectar</button></td>
+  </tr>`).join('');
+  document.querySelectorAll('[data-tg-disconnect]').forEach(btn =>
+    btn.addEventListener('click', async () => {
+      if (!confirm(`Desconectar "${btn.dataset.tgLabel}" do bot? Esse destino para de receber os avisos daquele painel. Os outros não são afetados.`)) return;
+      try {
+        const rr = await api('/api/admin/telegram-bot/destinations/' + btn.dataset.tgDisconnect, {method:'DELETE'});
+        msg(rr.message);
+        await loadTelegramBot();
+      } catch (err) { msg(err.message); }
+    }));
+  // Estado do token, igual ao card de configuração abaixo.
+  const tgBot = r.bot || {};
+  $('#telegram-bot-state').textContent = tgBot.configured
+    ? `Bot @${tgBot.username} conectado — os clientes já podem conectar o Telegram no painel deles. Para trocar, cole o token novo e salve.`
+    : 'Bot ainda não configurado — crie o bot no @BotFather, cole o token aqui e salve. Até lá, nada muda para os clientes.';
+}
+
+$('#telegram-bot-save-btn').addEventListener('click', async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  $('#telegram-bot-save-result').textContent = 'Validando o bot e registrando o webhook…';
+  try {
+    const r = await api('/api/admin/integrations/telegram-bot',
+      {method:'POST', body:JSON.stringify({token:$('#set-telegram-token').value})});
+    $('#telegram-bot-save-result').textContent = r.message;
+    msg('Bot do Telegram salvo.');
+    await loadSettings('telegram_bot'); await loadTelegramBot();
+  } catch (err) { $('#telegram-bot-save-result').textContent = err.message; }
+  finally { btn.disabled = false; }
+});
+$('#telegram-bot-test-btn').addEventListener('click', async () => {
+  $('#telegram-bot-test-result').textContent = 'Testando…';
+  try {
+    const r = await api('/api/admin/integrations/telegram-bot/test', {method:'POST'});
+    $('#telegram-bot-test-result').textContent = r.message;
+  } catch (err) { $('#telegram-bot-test-result').textContent = err.message; }
+});
+$('#telegram-bot-remove-btn').addEventListener('click', async () => {
+  if (!confirm('Remover o bot do Telegram? O webhook é desativado e os avisos pelo bot central param.')) return;
+  try {
+    const r = await api('/api/admin/integrations/telegram-bot', {method:'DELETE'});
+    $('#telegram-bot-save-result').textContent = r.message;
+    await loadSettings('telegram_bot'); await loadTelegramBot();
+  } catch (err) { $('#telegram-bot-save-result').textContent = err.message; }
+});
 $('#fut-api-test-btn').addEventListener('click', async () => {
   $('#fut-api-test-result').textContent = 'Testando…';
   try {
@@ -763,6 +950,7 @@ function enterAdmin(me) {
     $('#view-'+v).classList.add('hidden');
   $('#view-app').classList.remove('hidden');
   showSection('dashboard');
+  refreshSuggestionsBadge();
   if (!me.email)
     msg('Cadastre seu e-mail em "Minha conta" para entrar com ele e poder recuperar a senha.');
 }
@@ -779,3 +967,101 @@ function enterAdmin(me) {
   try { const me = await api('/api/admin/me'); enterAdmin(me); }
   catch (e) { /* tela de login */ }
 })();
+
+/* Sugestões dos clientes: chegam do botão flutuante no painel. */
+const SUGGESTION_STATUS = {new:'Nova', read:'Lida', reviewing:'Em análise', done:'Feita', discarded:'Descartada'};
+function updateSuggestionsBadge(counts) {
+  const badge = $('#suggestions-badge');
+  const n = (counts && counts.new) || 0;
+  badge.textContent = n;
+  badge.classList.toggle('hidden', !n);
+}
+async function refreshSuggestionsBadge() {
+  try {
+    const r = await api('/api/admin/suggestions?status=new');
+    updateSuggestionsBadge(r.counts);
+  } catch { /* contador é só um aviso */ }
+}
+async function loadSuggestions() {
+  const filter = $('#suggestions-filter').value;
+  const r = await api('/api/admin/suggestions' + (filter ? '?status=' + filter : ''));
+  updateSuggestionsBadge(r.counts);
+  const c = r.counts || {};
+  $('#suggestions-counts').textContent =
+    `${c.new || 0} nova(s) · ${c.read || 0} lida(s) · ${c.reviewing || 0} em análise · ${c.done || 0} feita(s) · ${c.discarded || 0} descartada(s)`;
+  $('#suggestions-list').innerHTML = (r.suggestions || []).map(s => `
+    <div class="card suggestion-card">
+      <div class="row" style="justify-content:space-between;align-items:flex-start">
+        <span class="suggestion-who"><b>${esc(s.account_name || 'Sem cliente vinculado')}</b>
+          ${s.account_email ? '· ' + esc(s.account_email) : ''}
+          · painel <b>${esc(s.panel_code || s.panel_id)}</b>
+          · ${s.created_at ? new Date(s.created_at).toLocaleString('pt-BR') : ''}</span>
+        <select onchange="setSuggestionStatus(${s.id}, this.value)" aria-label="Status da sugestão">
+          ${Object.entries(SUGGESTION_STATUS).map(([v, label]) =>
+            `<option value="${v}" ${v === s.status ? 'selected' : ''}>${label}</option>`).join('')}
+        </select>
+      </div>
+      <p class="suggestion-text">${esc(s.text)}</p>
+    </div>`).join('')
+    || '<div class="card"><p class="muted" style="margin:0">Nenhuma sugestão por aqui ainda.</p></div>';
+}
+async function setSuggestionStatus(id, status) {
+  try {
+    await api('/api/admin/suggestions/' + id, {method:'PUT', body:JSON.stringify({status})});
+    msg('Sugestão marcada como ' + (SUGGESTION_STATUS[status] || status) + '.');
+    await loadSuggestions();
+  } catch (e) { msg(e.message); }
+}
+$('#suggestions-filter').addEventListener('change', () =>
+  loadSuggestions().catch(e => msg(e.message)));
+
+/* Novidades: cadastro no admin, para todos ou painel de teste. */
+async function loadReleaseNotes() {
+  const r = await api('/api/admin/release-notes');
+  $('#news-panel').innerHTML = (r.panels || []).map(p =>
+    `<option value="${p.id}">${esc(p.code)}</option>`).join('');
+  $('#news-admin-list').innerHTML = (r.notes || []).map(n => `
+    <div class="card suggestion-card">
+      <div class="row" style="justify-content:space-between;align-items:flex-start">
+        <span><b>${esc(n.title)}</b> · ${n.published_at ? new Date(n.published_at).toLocaleDateString('pt-BR') : ''}
+        · ${n.audience === 'all' ? 'todos os painéis' : 'só teste: ' + esc(n.panel_code || n.panel_id)}
+        · ${n.reads || 0} leitura(s)</span>
+        <span class="row">
+          ${n.audience === 'panel' ? `<button class="btn secondary small" onclick="publishNoteAll(${n.id})">Liberar para todos</button>` : ''}
+          <button class="btn secondary small" onclick="deleteNote(${n.id})">Apagar</button>
+        </span>
+      </div>
+      <p class="suggestion-text">${esc(n.body)}</p>
+    </div>`).join('')
+    || '<div class="card"><p class="muted" style="margin:0">Nenhuma novidade cadastrada ainda.</p></div>';
+}
+async function publishNoteAll(id) {
+  try {
+    await api('/api/admin/release-notes/' + id + '/publish-all', {method:'POST'});
+    msg('Novidade liberada para todos os painéis.');
+    await loadReleaseNotes();
+  } catch (e) { msg(e.message); }
+}
+async function deleteNote(id) {
+  if (!confirm('Apagar esta novidade? Ela some do painel dos clientes.')) return;
+  try {
+    await api('/api/admin/release-notes/' + id, {method:'DELETE'});
+    msg('Novidade apagada.');
+    await loadReleaseNotes();
+  } catch (e) { msg(e.message); }
+}
+$('#news-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  $('#news-error').textContent = '';
+  const audience = $('#news-audience').value;
+  try {
+    await api('/api/admin/release-notes', {method:'POST', body:JSON.stringify({
+      title: $('#news-title').value, body: $('#news-body').value,
+      audience, panel_id: audience === 'panel' ? Number($('#news-panel').value) : null,
+      published_at: $('#news-date').value || null})});
+    $('#news-title').value = ''; $('#news-body').value = '';
+    msg(audience === 'all' ? 'Novidade publicada para todos.'
+                           : 'Novidade publicada só para o painel de teste.');
+    await loadReleaseNotes();
+  } catch (err) { $('#news-error').textContent = err.message; }
+});

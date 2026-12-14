@@ -6,7 +6,7 @@
 <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=20261212-logo"><link rel="icon" type="image/png" sizes="64x64" href="/static/favicon.png?v=20261212-logo">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/shared.css?v=20261212-metricas-maquina">
+<link rel="stylesheet" href="/static/shared.css?v=20261213-novidades">
 </head>
 <body>
 <div id="view-login"><div class="wrap"><div class="card form-card">
@@ -58,8 +58,12 @@
     <button class="nav-item" data-view="accounts">Clientes</button>
     <button class="nav-item" data-view="panels">Painéis</button>
     <button class="nav-item" data-view="payments">Vendas e pagamentos</button>
+    <button class="nav-item" data-view="referrals">Indicações</button>
+    <button class="nav-item" data-view="suggestions">Sugestões <span id="suggestions-badge" class="nav-badge hidden"></span></button>
+    <button class="nav-item" data-view="releasenotes">Novidades</button>
     <button class="nav-item" data-view="plans">Planos</button>
     <button class="nav-item" data-view="integrations">Integrações</button>
+    <button class="nav-item" data-view="telegrambot">Bot Telegram</button>
     <button class="nav-item" data-view="profile">Minha conta</button>
     <button class="nav-item" data-view="messages">Mensagens e auditoria</button>
     <button class="btn secondary small" id="logout-btn" style="margin-top:16px">Sair</button>
@@ -81,8 +85,41 @@
 
     <section id="sec-accounts" class="hidden"><h2>Clientes</h2>
       <input id="accounts-q" placeholder="Buscar por nome ou e-mail" style="max-width:360px">
-      <div class="card table-wrap"><table><thead><tr><th>Nome</th><th>E-mail</th><th>WhatsApp</th><th>Painéis</th><th>Desde</th></tr></thead>
+      <div class="card table-wrap"><table><thead><tr><th>Nome</th><th>E-mail</th><th>WhatsApp</th><th>Painéis</th><th>Desde</th><th>Ações</th></tr></thead>
       <tbody id="accounts-body"></tbody></table></div>
+      <div id="account-edit-modal" class="hidden" style="position:fixed;inset:0;background:rgba(4,8,13,.72);z-index:50;display:grid;place-items:center;padding:20px">
+        <div class="card" style="width:min(560px,100%);max-height:90vh;overflow:auto">
+          <h3>Editar cliente</h3>
+          <form id="account-edit-form">
+            <input type="hidden" id="account-edit-id">
+            <label>Nome completo</label>
+            <input id="account-edit-name" required minlength="3" autocomplete="off">
+            <label>E-mail</label>
+            <input id="account-edit-email" type="email" required autocomplete="off">
+            <label>CPF</label>
+            <input id="account-edit-cpf" required autocomplete="off" inputmode="numeric">
+            <label>WhatsApp (com DDD)</label>
+            <input id="account-edit-whatsapp" required autocomplete="off" inputmode="tel">
+            <p class="muted">A senha do cliente não é mostrada nem alterada por aqui.</p>
+            <div class="err" id="account-edit-error"></div>
+            <div class="row">
+              <button class="btn small" id="account-edit-save">Salvar</button>
+              <button type="button" class="btn secondary small" id="account-edit-cancel">Cancelar</button>
+            </div>
+          </form>
+        </div>
+      </div>
+      <div id="account-delete-modal" class="hidden" style="position:fixed;inset:0;background:rgba(4,8,13,.72);z-index:50;display:grid;place-items:center;padding:20px">
+        <div class="card" style="width:min(560px,100%);max-height:90vh;overflow:auto">
+          <h3>Excluir cliente</h3>
+          <p id="account-delete-text"></p>
+          <div class="err" id="account-delete-error"></div>
+          <div class="row">
+            <button class="btn danger small" id="account-delete-confirm">Excluir cliente</button>
+            <button type="button" class="btn secondary small" id="account-delete-cancel">Cancelar</button>
+          </div>
+        </div>
+      </div>
     </section>
 
     <section id="sec-panels" class="hidden"><h2>Painéis</h2>
@@ -173,6 +210,60 @@
       <tbody id="payments-body"></tbody></table></div>
     </section>
 
+    <section id="sec-referrals" class="hidden"><h2>Indicações</h2>
+      <p class="muted">Cada cliente tem um link pessoal de indicação. Quando um indicado faz a primeira compra paga, quem indicou ganha desconto na próxima renovação.</p>
+      <div class="card" style="max-width:560px;margin-bottom:16px">
+        <h3>Porcentagem do desconto</h3>
+        <form id="referral-percent-form">
+          <label>Desconto na próxima renovação de quem indica (%)</label>
+          <div class="row"><input id="referral-percent" type="number" min="1" max="90" step="1" required style="flex:1;margin:0">
+            <button class="btn small">Salvar porcentagem</button></div>
+          <p class="muted">Vale para os descontos gerados a partir da alteração (ex.: promoção do mês). Desconto já ganho mantém a porcentagem de quando foi ganho.</p>
+          <div class="err" id="referral-percent-error"></div>
+        </form>
+      </div>
+      <div class="stats" id="referral-stats"></div>
+      <h3>Quem indicou quem</h3>
+      <div class="card table-wrap"><table><thead><tr><th>Indicou</th><th>Indicado</th><th>Cadastro</th><th>Comprou</th><th>Valor da compra</th><th>Desconto</th></tr></thead>
+      <tbody id="referrals-body"></tbody></table></div>
+    </section>
+
+    <section id="sec-suggestions" class="hidden"><h2>Sugestões dos clientes</h2>
+      <p class="muted">Ideias de funcionalidade enviadas pelo botão flutuante "Sugestões" dentro do painel de cada cliente. Marque o andamento de cada uma; o cliente vê o status no painel dele.</p>
+      <div class="row" style="margin-bottom:16px">
+        <select id="suggestions-filter" style="max-width:280px;margin:0">
+          <option value="">Todas</option>
+          <option value="new">Novas</option>
+          <option value="read">Lidas</option>
+          <option value="reviewing">Em análise</option>
+          <option value="done">Feitas</option>
+          <option value="discarded">Descartadas</option>
+        </select>
+        <span class="muted" id="suggestions-counts"></span>
+      </div>
+      <div id="suggestions-list"></div>
+    </section>
+
+    <section id="sec-releasenotes" class="hidden"><h2>Novidades para os clientes</h2>
+      <p class="muted">Aviso do que mudou, mostrado no painel do cliente com selo de não lido. A atualização já vale para todos; aqui é só o aviso. Para função grande, publique primeiro só para um painel de teste e libere para todos depois.</p>
+      <div class="card" style="max-width:640px"><h3>Nova novidade</h3>
+        <form id="news-form">
+          <label>Título</label><input id="news-title" required maxlength="200" placeholder="Ex.: Nova ferramenta: Mover canais">
+          <label>Texto para o cliente</label><textarea id="news-body" required maxlength="2000" rows="4" placeholder="Explique em linguagem simples o que mudou e onde fica."></textarea>
+          <label>Data</label><input id="news-date" type="date">
+          <label>Publicar para</label>
+          <select id="news-audience">
+            <option value="all">Todos os painéis</option>
+            <option value="panel">Só um painel de teste</option>
+          </select>
+          <label>Painel de teste</label><select id="news-panel"></select>
+          <div class="err" id="news-error"></div>
+          <div class="row"><button class="btn small">Publicar novidade</button></div>
+        </form>
+      </div>
+      <div id="news-admin-list" style="margin-top:16px"></div>
+    </section>
+
     <section id="sec-plans" class="hidden"><h2>Planos</h2>
       <p class="muted">Plano ativo aparece na hora no site de vendas. Preço e período valem para novas compras e renovações.</p>
       <div class="card" style="max-width:560px"><h3 id="plan-form-title">Novo plano</h3>
@@ -190,6 +281,26 @@
       </div>
       <div class="card table-wrap" style="margin-top:16px"><table><thead><tr><th>Nome</th><th>Preço</th><th>Período</th><th>Ativo</th><th>Ações</th></tr></thead>
       <tbody id="plans-body"></tbody></table></div>
+    </section>
+
+    <section id="sec-telegrambot" class="hidden"><h2>Bot Telegram</h2>
+      <p class="muted">Bot central de avisos de sincronia de todos os painéis. Aqui você configura o token e vê quantos clientes e canais estão usando o bot, com controle para desconectar um destino.</p>
+      <div class="stats" id="telegram-bot-stats"></div>
+        <div class="card" id="card-telegram-bot" style="margin-bottom:16px"><h3>Bot do Telegram (AlpSync)</h3>
+          <p class="muted">Bot central de avisos de sincronia de <b>todos os painéis</b>: o cliente conecta o Telegram dele (privado, grupo ou canal) pelo painel, e só recebe os avisos do painel dele. Crie o bot no <b>@BotFather</b> com <code>/newbot</code> (nome <b>AlpSync</b>, usuário <b>@AlpSyncBot</b> se estiver livre), cole o token aqui e clique em Salvar — o sistema valida o bot e registra o webhook sozinho. O token fica guardado criptografado e nunca aparece para os clientes. Enquanto não houver token salvo, nada muda para os clientes.</p>
+          <label>Token do bot (do @BotFather)</label><input id="set-telegram-token" type="password" placeholder="Deixe em branco para manter o atual" autocomplete="new-password">
+          <p class="muted" id="telegram-bot-state"></p>
+          <div class="row"><button class="btn small" id="telegram-bot-save-btn" type="button">Salvar</button>
+            <button class="btn secondary small" id="telegram-bot-test-btn" type="button">Testar conexão</button>
+            <button class="btn secondary small" id="telegram-bot-remove-btn" type="button">Remover bot</button>
+            <span class="muted" id="telegram-bot-save-result"></span>
+            <span class="muted" id="telegram-bot-test-result"></span></div>
+        </div>
+      <div class="card table-wrap" style="margin-top:16px"><h3>Quem está conectado</h3>
+        <table><thead><tr><th>Cliente</th><th>Painel</th><th>Destino</th><th>Tipo</th><th>Status</th><th>Desde</th><th>Ações</th></tr></thead>
+        <tbody id="telegram-bot-destinations"></tbody></table>
+        <p class="muted" id="telegram-bot-empty"></p>
+      </div>
     </section>
 
     <section id="sec-integrations" class="hidden"><h2>Integrações</h2>
@@ -350,6 +461,6 @@
     </section>
   </main>
 </div></div>
-<script src="/static/admin/app.js?v=20261212-api-jogos"></script>
+<script src="/static/admin/app.js?v=20261213-novidades"></script>
 </body>
 </html>

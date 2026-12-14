@@ -439,3 +439,25 @@ Cloudflare, token do Mercado Pago (conta com Pix), número de WhatsApp
 dedicado para a Evolution API, decisão do envio de e-mail (serviço
 de envio ou servidor próprio, com SPF/DKIM/DMARC no DNS) e decisão
 da máquina de produção.
+
+## Novidades e atualização segura
+
+A atualização é abrangente: um código só para todos os painéis, o
+cliente não aplica nada. Para ele saber o que mudou, o painel tem o
+botão **Novidades** com selo de não lidas; marcar como lido vale só
+para aquele painel. O administrador cadastra a novidade em
+Admin → Novidades (título, texto simples, data), para todos ou só
+para um painel de teste primeiro, liberando para todos depois —
+assim função grande nasce em teste e só então abre para todos.
+
+O reinício do serviço nunca pode derrubar sincronia ou função
+pesada de cliente no meio. Antes de reiniciar, o deploy confere a
+trava de atualização segura (`app/deploy_guard.py`): havendo job
+pesado em andamento em qualquer painel, o reinício é recusado ou
+adiado, com registro na auditoria. No servidor, use:
+
+    scripts/deploy-safe.sh [--wait SEGUNDOS]
+
+`--wait` aguarda os trabalhos terminarem antes de reiniciar.
+Forçar só em emergência, com `ALPSYNC_DEPLOY_FORCE=1` (fica
+auditado). Mudança só de tela (estático) não precisa reiniciar.
