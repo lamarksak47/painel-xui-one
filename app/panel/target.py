@@ -45,8 +45,9 @@ class LocalTarget:
 
     def categories(self):
         rows = self.db.conn.execute(
-            "SELECT name, kind FROM staging_categories ORDER BY name").fetchall()
-        return [{"name": r["name"], "kind": r["kind"], "is_adult": False} for r in rows]
+            "SELECT id, name, kind FROM staging_categories ORDER BY name").fetchall()
+        return [{"id": r["id"], "name": r["name"], "kind": r["kind"],
+                 "is_adult": False, "cat_order": r["id"]} for r in rows]
 
     def list_items(self, kind=None, category=None, limit=500):
         q = "SELECT * FROM staging_streams WHERE 1=1"
@@ -91,10 +92,14 @@ class LocalTarget:
         return out
 
     # -- escrita --
-    def ensure_category(self, name, kind, is_adult=False):
+    def ensure_category(self, name, kind, is_adult=False,
+                        typed=False, cat_order=None):
+        # typed=True (categorização automática): só reaproveita
+        # categoria do MESMO tipo; cat_order só vale no XUI.
         existing = self.categories()
         for c in existing:
-            if normalize_category(c["name"]) == normalize_category(name):
+            if normalize_category(c["name"]) == normalize_category(name) \
+                    and (not typed or c["kind"] == kind):
                 return c["name"]  # reaproveita, nunca duplica
         with self.db.conn:
             self.db.conn.execute(
@@ -119,12 +124,9 @@ class LocalTarget:
                 (json.dumps(links), item_id))
 
     def insert_many(self, items):
-        """Insere vários itens de uma série em lote (alvo local)."""
-        n = 0
-        for item in items:
-            self.insert(item)
-            n += 1
-        return n
+        """Insere vários itens de uma série em lote (alvo local).
+        Devolve os ids inseridos, como o alvo XUI."""
+        return [self.insert(item) for item in items]
 
     def update_many(self, pairs):
         """Atualiza o link de vários itens em lote (alvo local).
@@ -248,6 +250,39 @@ class LocalTarget:
     def update_series_fields(self, rows):
         return 0
 
+    # -- logo nas capas (alvo local de teste) --
+    def cover_items(self, kind):
+        """Filmes (um por linha) ou séries agrupadas com a capa atual,
+        para o Refazer capas. Série local não tem linha própria: o id
+        é o do primeiro episódio e episode_ids traz todos."""
+        if kind == "movie":
+            return [{"id": it["id"], "name": it["name"],
+                     "cover": it["icon"] or "", "episode_ids": []}
+                    for it in self.list_items("movie", limit=1000000)]
+        series = {}
+        for it in self.list_items("series", limit=1000000):
+            name = it.get("series") or it["name"]
+            row = series.setdefault(name, {
+                "id": it["id"], "name": name,
+                "cover": it["icon"] or "", "episode_ids": []})
+            if not row["cover"] and it["icon"]:
+                row["cover"] = it["icon"]
+            row["episode_ids"].append(it["id"])
+        return list(series.values())
+
+    def movie_properties_for(self, ids):
+        return {}
+
+    def update_stream_covers(self, rows):
+        n = 0
+        for r in rows or []:
+            self.update_icon(int(r["id"]), r["icon"])
+            n += 1
+        return n
+
+    def update_series_covers(self, rows):
+        return 0
+
     def bouquet_get(self, name):
         return None
 
@@ -256,6 +291,70 @@ class LocalTarget:
 
     def bouquet_remove(self, name, col, ids, as_str=False):
         return 0
+
+    # -- Top 10 automático (alvo local de teste) --
+    def top10_catalog(self, kind):
+        """Catálogo local sem TMDB id (o alvo de teste não guarda):
+        a montagem do Top 10 pede o XUI conectado antes de chegar
+        aqui. Séries agrupadas pelo nome, como nas capas."""
+        if kind == "movie":
+            return [{"id": it["id"], "name": it["name"],
+                     "tmdb_id": None, "adult": False,
+                     "category_ids": []}
+                    for it in self.list_items("movie", limit=1000000)]
+        series = {}
+        for it in self.list_items("series", limit=1000000):
+            name = it.get("series") or it["name"]
+            series.setdefault(name, {"id": it["id"], "name": name,
+                                     "tmdb_id": None, "adult": False})
+        return list(series.values())
+
+    def top10_apply(self, kind, category_name, known_category_id,
+                    ranked_ids, prev_orders=None, create=True):
+        """Alvo local: a categoria nasce em staging_categories e os
+        membros (na ordem do ranking) ficam numa setting do painel
+        — o staging não tem category_id múltiplo como o XUI."""
+        rows = self.db.conn.execute(
+            "SELECT id, name FROM staging_categories WHERE kind=?",
+            (kind,)).fetchall()
+        found = None
+        for r in rows:
+            if known_category_id and r["id"] == known_category_id:
+                found = r
+                break
+            if normalize_category(r["name"]) == \
+                    normalize_category(category_name):
+                found = r
+        if found is None and not create:
+            return {"category_id": None,
+                    "category_name": category_name, "added": 0,
+                    "removed": 0, "kept": 0,
+                    "order_supported": False, "current_orders": {}}
+        if found is None:
+            with self.db.conn:
+                cur = self.db.conn.execute(
+                    "INSERT INTO staging_categories(name,kind) "
+                    "VALUES(?,?)", (category_name, kind))
+                category_id = cur.lastrowid
+            actual_name = category_name
+        else:
+            category_id, actual_name = found["id"], found["name"]
+        key = f"top10_local_members_{kind}"
+        try:
+            before = json.loads(self.db.get_setting(key) or "[]")
+        except Exception:
+            before = []
+        ranked = [int(i) for i in (ranked_ids or [])]
+        try:
+            self.db.set_setting(key, json.dumps(ranked))
+        except Exception:
+            pass
+        return {"category_id": category_id,
+                "category_name": actual_name,
+                "added": len([i for i in ranked if i not in before]),
+                "removed": len([i for i in before if i not in ranked]),
+                "kept": len([i for i in ranked if i in before]),
+                "order_supported": False, "current_orders": {}}
 
     # -- sincronia do zero + organizar categorias (alvo local: teste) --
     def wipe_kind(self, kind, categories_in_order):
@@ -418,9 +517,11 @@ class XuiTarget:
         conn = self._conn()
         try:
             with conn.cursor() as cur:
-                cur.execute("SELECT id, category_name, category_type, is_adult FROM streams_categories ORDER BY category_name")
+                cur.execute("SELECT id, category_name, category_type, is_adult, cat_order FROM streams_categories ORDER BY category_name")
                 return [{"id": r["id"], "name": r["category_name"], "kind": str(r["category_type"]),
-                         "is_adult": bool(r["is_adult"])} for r in cur.fetchall()]
+                         "is_adult": bool(r["is_adult"]),
+                         "cat_order": r.get("cat_order") or 0}
+                        for r in cur.fetchall()]
         finally:
             self._release(conn)
 
@@ -456,8 +557,21 @@ class XuiTarget:
                     if not row:
                         return []
                     cat_id = row["id"]
-                    q += " AND (s.category_id=%s OR s.category_id=%s)"
-                    args.extend([str(cat_id), f"[{cat_id}]"])
+                    # Item pode ter mais de uma categoria no array
+                    # JSON ("[437, 900]" — ex.: categoria original +
+                    # Top 10): casa o id em qualquer posição, com ou
+                    # sem espaço depois da vírgula.
+                    q += (" AND (s.category_id=%s OR s.category_id=%s"
+                          " OR s.category_id LIKE %s"
+                          " OR s.category_id LIKE %s"
+                          " OR s.category_id LIKE %s"
+                          " OR s.category_id LIKE %s"
+                          " OR s.category_id LIKE %s)")
+                    args.extend([
+                        str(cat_id), f"[{cat_id}]",
+                        f"[{cat_id},%", f"%, {cat_id}]",
+                        f"%,{cat_id}]", f"%, {cat_id},%",
+                        f"%,{cat_id},%"])
                 q += " ORDER BY s.stream_display_name LIMIT %s"; args.append(limit)
                 cur.execute(q, args)
                 out = []
@@ -579,21 +693,37 @@ class XuiTarget:
             out.setdefault(key, item)
         return out
 
-    def _category_id(self, conn, name, kind, is_adult=False):
+    def _category_id(self, conn, name, kind, is_adult=False,
+                     typed=False, cat_order=None):
         """Devolve o id da categoria (cria se não existir).
         is_adult=True: cria já marcada como adulta (streams_categories.
         is_adult=1) e, se a categoria já existir sem a marca, marca ela.
-        Nunca desmarca uma categoria que já era adulta."""
+        Nunca desmarca uma categoria que já era adulta.
+        typed=True (categorização automática): só reaproveita
+        categoria do MESMO tipo (nome igual em outro tipo não
+        serve) e a nova nasce com o cat_order informado, para as
+        categorias automáticas entrarem agrupadas e ordenadas sem
+        mexer na ordem das que já existem."""
         key = normalize_category(name)
+        xui_kind = {"channel": "live", "movie": "movie",
+                    "series": "series"}.get(kind, "live")
         if self._cat_cache is None:
             self._cat_cache = {}
             with conn.cursor() as cur:
-                cur.execute("SELECT id, category_name, is_adult FROM streams_categories")
+                cur.execute("SELECT id, category_name, category_type, is_adult, cat_order FROM streams_categories")
                 for r in cur.fetchall():
-                    self._cat_cache[normalize_category(r["category_name"])] = {
-                        "id": r["id"], "is_adult": bool(r["is_adult"])}
-        if key in self._cat_cache:
-            entry = self._cat_cache[key]
+                    entry = {"id": r["id"],
+                             "is_adult": bool(r["is_adult"]),
+                             "kind": str(r.get("category_type") or ""),
+                             "cat_order": r.get("cat_order") or 0}
+                    name_key = normalize_category(r["category_name"])
+                    self._cat_cache[(entry["kind"], name_key)] = entry
+                    # Chave antiga (só nome), para o fluxo manual
+                    # continuar reaproveitando como sempre.
+                    self._cat_cache.setdefault(name_key, entry)
+        cache_key = (xui_kind, key) if typed else key
+        if cache_key in self._cat_cache:
+            entry = self._cat_cache[cache_key]
             if is_adult and not entry["is_adult"]:
                 with conn.cursor() as cur:
                     cur.execute("UPDATE streams_categories SET is_adult=1 WHERE id=%s",
@@ -604,24 +734,33 @@ class XuiTarget:
         with conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO streams_categories(category_type, category_name, parent_id, cat_order, is_adult)"
-                " VALUES(%s,%s,0,0,%s)",
-                ({"channel": "live", "movie": "movie", "series": "series"}.get(kind, "live"), name,
+                " VALUES(%s,%s,0,%s,%s)",
+                (xui_kind, name,
+                 int(cat_order) if cat_order is not None else 0,
                  1 if is_adult else 0))
             self._commit(conn)
-            self._cat_cache[key] = {"id": cur.lastrowid, "is_adult": bool(is_adult)}
+            entry = {"id": cur.lastrowid,
+                     "is_adult": bool(is_adult), "kind": xui_kind,
+                     "cat_order": int(cat_order or 0)}
+            self._cat_cache[(xui_kind, key)] = entry
+            self._cat_cache.setdefault(key, entry)
             return cur.lastrowid
 
-    def ensure_category(self, name, kind, is_adult=False):
+    def ensure_category(self, name, kind, is_adult=False,
+                        typed=False, cat_order=None):
         conn = self._conn()
         try:
-            return self._category_id(conn, name, kind, is_adult=is_adult)
+            return self._category_id(conn, name, kind,
+                                     is_adult=is_adult, typed=typed,
+                                     cat_order=cat_order)
         finally:
             self._release(conn)
 
     def insert(self, item):
         conn = self._conn()
         try:
-            cat_id = self._category_id(conn, item.group or "Sem categoria", item.kind)
+            cat_id = (item.category_id if getattr(item, "category_id", None)
+                      else self._category_id(conn, item.group or "Sem categoria", item.kind))
             with conn.cursor() as cur:
                 cur.execute(
                     "INSERT INTO streams(type, category_id, stream_display_name, stream_source,"
@@ -702,7 +841,8 @@ class XuiTarget:
                 batch = items[_i:_i + 500]
                 rows = []
                 for item in batch:
-                    cat_id = self._category_id(conn, item.group or "Sem categoria", item.kind)
+                    cat_id = (item.category_id if getattr(item, "category_id", None)
+                      else self._category_id(conn, item.group or "Sem categoria", item.kind))
                     rows.append(self._insert_row(item, cat_id))
                 one = "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
                 sql = (f"INSERT INTO streams({cols}) VALUES "
@@ -930,6 +1070,306 @@ class XuiTarget:
                             args + [series_id])
             self._commit(conn)
             return cur.rowcount
+        finally:
+            self._release(conn)
+
+    # -- logo nas capas: leitura em páginas + troca em lote --
+    def cover_items(self, kind):
+        """Filmes (streams type=2) ou séries (streams_series) com a
+        capa atual, para o Refazer capas. Só id/nome/capa — nada de
+        link de fonte. Leitura paginada por id."""
+        conn = self._conn()
+        try:
+            out, last_id = [], 0
+            if kind == "movie":
+                sql = ("SELECT id, stream_display_name AS name,"
+                       " stream_icon AS cover FROM streams"
+                       " WHERE type=2 AND id>%s ORDER BY id LIMIT 50000")
+            else:
+                sql = ("SELECT id, title AS name, cover"
+                       " FROM streams_series"
+                       " WHERE id>%s ORDER BY id LIMIT 50000")
+            while True:
+                with conn.cursor() as cur:
+                    cur.execute(sql, (last_id,))
+                    rows = cur.fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    last_id = r["id"]
+                    out.append({"id": r["id"], "name": r["name"] or "",
+                                "cover": r["cover"] or "",
+                                "episode_ids": []})
+                if len(rows) < 50000:
+                    break
+            return out
+        finally:
+            self._release(conn)
+
+    def movie_properties_for(self, ids):
+        """{id: movie_properties} só dos filmes do lote (o Refazer
+        capas troca cover_big/movie_image dentro do JSON sem
+        carregar o JSON de dezenas de milhares de filmes de uma vez)."""
+        ids = [int(i) for i in (ids or []) if i]
+        if not ids:
+            return {}
+        conn = self._conn()
+        try:
+            out = {}
+            for i in range(0, len(ids), 1000):
+                chunk = ids[i:i + 1000]
+                ph = ",".join(["%s"] * len(chunk))
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT id, movie_properties FROM streams"
+                        f" WHERE id IN ({ph})", chunk)
+                    for r in cur.fetchall():
+                        out[r["id"]] = r["movie_properties"] or ""
+            return out
+        finally:
+            self._release(conn)
+
+    def update_stream_covers(self, rows):
+        """Troca stream_icon (e movie_properties, quando informado)
+        em lote: 1 executemany + 1 commit por lote de 200."""
+        rows = [r for r in (rows or []) if r.get("id")]
+        if not rows:
+            return 0
+        conn = self._conn()
+        try:
+            n = 0
+            with_props = [r for r in rows if r.get("movie_properties")]
+            without = [r for r in rows if not r.get("movie_properties")]
+            for i in range(0, len(without), 200):
+                batch = without[i:i + 200]
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "UPDATE streams SET stream_icon=%s WHERE id=%s",
+                        [(r["icon"], int(r["id"])) for r in batch])
+                self._commit(conn)
+                n += len(batch)
+            for i in range(0, len(with_props), 200):
+                batch = with_props[i:i + 200]
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "UPDATE streams SET stream_icon=%s,"
+                        " movie_properties=%s WHERE id=%s",
+                        [(r["icon"], r["movie_properties"], int(r["id"]))
+                         for r in batch])
+                self._commit(conn)
+                n += len(batch)
+            return n
+        finally:
+            self._release(conn)
+
+    def update_series_covers(self, rows):
+        """Troca cover/cover_big de streams_series em lote."""
+        rows = [r for r in (rows or []) if r.get("id")]
+        if not rows:
+            return 0
+        conn = self._conn()
+        try:
+            n = 0
+            for i in range(0, len(rows), 200):
+                batch = rows[i:i + 200]
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "UPDATE streams_series SET cover=%s,"
+                        " cover_big=%s WHERE id=%s",
+                        [(r["cover"], r["cover"], int(r["id"]))
+                         for r in batch])
+                self._commit(conn)
+                n += len(batch)
+            return n
+        finally:
+            self._release(conn)
+
+    # -- Top 10 automático: catálogo + categoria especial --
+    def _adult_category_ids(self, conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM streams_categories "
+                        "WHERE is_adult=1")
+            return {int(r["id"]) for r in cur.fetchall()}
+
+    def top10_catalog(self, kind):
+        """Catálogo do tipo para cruzar com o ranking do TMDB: id,
+        nome, TMDB id e se está em categoria adulta. Filme mora em
+        streams (type=2); série, na linha de streams_series (é ela
+        que referencia a categoria — episódio não entra aqui).
+        Somente leitura, paginado por id."""
+        from .top10 import parse_category_ids
+        conn = self._conn()
+        try:
+            adult_ids = self._adult_category_ids(conn)
+            out, last_id = [], 0
+            while True:
+                with conn.cursor() as cur:
+                    if kind == "movie":
+                        cur.execute(
+                            "SELECT id, stream_display_name AS name,"
+                            " tmdb_id, category_id FROM streams"
+                            " WHERE type=2 AND id>%s ORDER BY id"
+                            " LIMIT 50000", (last_id,))
+                    else:
+                        cur.execute(
+                            "SELECT id, title AS name, tmdb_id,"
+                            " category_id FROM streams_series"
+                            " WHERE id>%s ORDER BY id LIMIT 50000",
+                            (last_id,))
+                    rows = cur.fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    last_id = r["id"]
+                    cats = parse_category_ids(r.get("category_id"))
+                    out.append({
+                        "id": int(r["id"]), "name": r["name"] or "",
+                        "tmdb_id": r.get("tmdb_id"),
+                        "category_ids": cats,
+                        "adult": any(c in adult_ids for c in cats)})
+                if len(rows) < 50000:
+                    break
+            return out
+        finally:
+            self._release(conn)
+
+    def _order_column(self, conn, table):
+        """A tabela tem coluna de ordem dos itens? Confirmado em
+        leitura (SHOW COLUMNS) e guardado na instância — coluna
+        que não existe nunca é inventada na escrita."""
+        cache = getattr(self, "_order_col_cache", None)
+        if cache is None:
+            cache = self._order_col_cache = {}
+        if table not in cache:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(f"SHOW COLUMNS FROM {table}")
+                    fields = {r["Field"] for r in cur.fetchall()}
+                cache[table] = "order" in fields
+            except Exception:
+                cache[table] = False
+        return cache[table]
+
+    def top10_apply(self, kind, category_name, known_category_id,
+                    ranked_ids, prev_orders=None, create=True):
+        """Deixa a categoria especial exatamente com ranked_ids (na
+        ordem do ranking), referenciando os mesmos itens: o id da
+        categoria entra/sai do array JSON category_id do item, sem
+        duplicar filme/série e sem tirar a categoria original.
+        ranked_ids vazio esvazia (desligar). A categoria é achada
+        pelo id guardado (mesmo se renomeada no XUI), senão pelo
+        nome+tipo (reaproveita, nunca duplica), senão criada no
+        topo (cat_order 0, antes do 10 da convenção de
+        filmes/séries) — create=False não cria só para esvaziar.
+        Com coluna de ordem na tabela, grava a posição 1..10 e
+        restaura a anterior de quem sai (prev_orders)."""
+        from .top10 import (format_category_ids, parse_category_ids,
+                            plan_updates)
+        xui_kind = XUI_KIND[kind]
+        table = "streams" if kind == "movie" else "streams_series"
+        ranked = [int(i) for i in (ranked_ids or [])]
+        conn = self._conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, category_name FROM streams_categories"
+                    " WHERE category_type=%s ORDER BY id", (xui_kind,))
+                cats = cur.fetchall()
+            found = None
+            for c in cats:
+                if known_category_id \
+                        and int(c["id"]) == int(known_category_id):
+                    found = c
+                    break
+            if found is None:
+                for c in cats:
+                    if normalize_category(c["category_name"]) == \
+                            normalize_category(category_name):
+                        found = c
+                        break
+            if found is None and not create:
+                return {"category_id": None,
+                        "category_name": category_name, "added": 0,
+                        "removed": 0, "kept": 0,
+                        "order_supported": None,
+                        "current_orders": {}}
+            if found is None:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO streams_categories"
+                        "(category_type, category_name, parent_id,"
+                        " cat_order, is_adult) VALUES(%s,%s,0,0,0)",
+                        (xui_kind, category_name))
+                    category_id = int(cur.lastrowid)
+                self._commit(conn)
+                self._cat_cache = None
+                actual_name = category_name
+            else:
+                category_id = int(found["id"])
+                actual_name = found["category_name"]
+            order_supported = self._order_column(conn, table)
+            order_sel = ", `order` AS item_order" \
+                if order_supported else ""
+            items, last_id = [], 0
+            while True:
+                with conn.cursor() as cur:
+                    if kind == "movie":
+                        cur.execute(
+                            "SELECT id, category_id" + order_sel +
+                            " FROM streams WHERE type=2 AND id>%s"
+                            " ORDER BY id LIMIT 50000", (last_id,))
+                    else:
+                        cur.execute(
+                            "SELECT id, category_id" + order_sel +
+                            " FROM streams_series WHERE id>%s"
+                            " ORDER BY id LIMIT 50000", (last_id,))
+                    rows = cur.fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    last_id = r["id"]
+                    items.append({
+                        "id": int(r["id"]),
+                        "category_ids": parse_category_ids(
+                            r.get("category_id")),
+                        "order": (r.get("item_order")
+                                  if order_supported else None)})
+                if len(rows) < 50000:
+                    break
+            current_orders = {
+                it["id"]: it["order"] for it in items
+                if it["id"] in ranked and it["order"] is not None}
+            plan = plan_updates(items, category_id, ranked,
+                                prev_orders=prev_orders)
+            with_order = [u for u in plan["updates"]
+                          if u["order"] is not None]
+            without = [u for u in plan["updates"]
+                       if u["order"] is None]
+            for i in range(0, len(without), 200):
+                batch = without[i:i + 200]
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        f"UPDATE {table} SET category_id=%s"
+                        " WHERE id=%s",
+                        [(format_category_ids(u["category_ids"]),
+                          u["id"]) for u in batch])
+                self._commit(conn)
+            for i in range(0, len(with_order), 200):
+                batch = with_order[i:i + 200]
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        f"UPDATE {table} SET category_id=%s,"
+                        " `order`=%s WHERE id=%s",
+                        [(format_category_ids(u["category_ids"]),
+                          u["order"], u["id"]) for u in batch])
+                self._commit(conn)
+            return {"category_id": category_id,
+                    "category_name": actual_name,
+                    "added": plan["added"],
+                    "removed": plan["removed"],
+                    "kept": plan["kept"],
+                    "order_supported": order_supported,
+                    "current_orders": current_orders}
         finally:
             self._release(conn)
 
@@ -1778,12 +2218,20 @@ class XuiTarget:
                          "cat_order": r["cat_order"], "is_adult": bool(r["is_adult"]), "items": 0}
                         for r in cur.fetchall()]
                 # Contagem por categoria: category_id vem como '[id]'
-                # (filmes/canais) ou 'id' (episódios) — normaliza igual.
+                # (filmes/canais), '[id, id]' (item em mais de uma
+                # categoria, ex.: original + Top 10) ou 'id'
+                # (episódios). Agrupa pelo texto e soma cada id do
+                # array — item em duas categorias conta nas duas.
+                from .top10 import parse_category_ids
                 cur.execute(
-                    "SELECT CAST(REPLACE(REPLACE(category_id,'[',''),']','') AS UNSIGNED) AS cid,"
-                    " COUNT(*) n FROM streams WHERE type=%s AND category_id IS NOT NULL"
-                    " AND category_id<>'' GROUP BY cid", (TYPE_MAP[kind],))
-                counts = {r["cid"]: r["n"] for r in cur.fetchall()}
+                    "SELECT category_id, COUNT(*) n FROM streams"
+                    " WHERE type=%s AND category_id IS NOT NULL"
+                    " AND category_id<>'' GROUP BY category_id",
+                    (TYPE_MAP[kind],))
+                counts = {}
+                for r in cur.fetchall():
+                    for cid in parse_category_ids(r["category_id"]):
+                        counts[cid] = counts.get(cid, 0) + r["n"]
             for c in cats:
                 c["items"] = counts.get(c["id"], 0)
             return cats

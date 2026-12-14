@@ -50,7 +50,11 @@ def _panel_auto_sync(panel_id: int, now: datetime):
             scfg = json.loads(rawc)
         except Exception:
             continue
-        if not scfg.get("url"):
+        # Fontes em ordem de prioridade (config antiga de fonte
+        # única migra como Fonte 1).
+        from .panel import sync_sources
+        scfg = sync_sources.config_with_sources(scfg, kind=kind)
+        if not scfg.get("sources"):
             continue
         # Trava por painel+tipo: marca o dia antes de disparar para não
         # repetir (o job em si entra na fila global de sincronias).
@@ -63,8 +67,13 @@ def _panel_auto_sync(panel_id: int, now: datetime):
         panel_api._start_sync_job(
             kind, scfg.get("bouquet", ""), scfg.get("mappings") or {},
             scfg.get("selected"), source=scfg.get("source", "m3u"),
-            url=scfg.get("url", ""), adult_map=scfg.get("adult") or {},
+            url=scfg.get("url", ""), sources=scfg.get("sources"),
+            adult_map=scfg.get("adult") or {},
             adult_bouquet=scfg.get("adult_bouquet", ""), mode="update",
+            # Categorização salva deste painel/tipo (a automática
+            # respeita as mesmas regras da manual, inclusive sem
+            # TMDB seguir pelo mapeamento manual com aviso).
+            category_mode=scfg.get("category_mode") or "manual",
             automatic=True)
 
 

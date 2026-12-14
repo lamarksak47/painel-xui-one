@@ -140,6 +140,15 @@ class Panel(Base):
     status = Column(String(20), default="active")  # active|blocked
     expires_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=utcnow)
+    # Redefinir tudo (tela Conexão): quantas vezes o cliente já
+    # redefiniu o painel e quantas são permitidas (padrão 5; o
+    # admin pode liberar mais). Fica na linha do painel para
+    # sobreviver à própria redefinição, que apaga as settings.
+    reset_count = Column(Integer, default=0)
+    reset_limit = Column(Integer, default=5)
+    # Canal dos alertas de monitoramento: app (push do PWA, com
+    # WhatsApp de reserva) | whatsapp | both.
+    alert_channel = Column(String(10), default="app")
 
 
 class Payment(Base):
@@ -396,6 +405,24 @@ class TelegramDestination(Base):
     confirmed_at = Column(DateTime, nullable=True)
 
 
+class PushSubscription(Base):
+    """Aparelho assinado para notificações push do aplicativo (PWA).
+
+    Uma linha por aparelho (endpoint único do navegador), sempre
+    ligada a UM painel: alerta de um painel só vai para os aparelhos
+    daquele painel. Assinatura morta (404/410 do serviço de push) é
+    apagada no envio. Nenhum dado de cliente final aqui."""
+    __tablename__ = "push_subscriptions"
+    id = Column(Integer, primary_key=True)
+    panel_id = Column(ForeignKey("panels.id"), index=True)
+    endpoint = Column(Text, nullable=False, unique=True)
+    p256dh = Column(Text, nullable=False)
+    auth = Column(Text, nullable=False)
+    user_agent = Column(String(200), default="")
+    created_at = Column(DateTime, default=utcnow)
+    last_seen_at = Column(DateTime, default=utcnow)
+
+
 class ChannelAudienceSample(Base):
     """Amostra de audiência de um canal ao vivo (Canais mais
     assistidos): quantos clientes estavam naquele canal no
@@ -440,6 +467,49 @@ class SourceQualityHour(Base):
     swaps = Column(Integer, default=0)
     affected_ids = Column(Text, default="[]")  # JSON de ids de canais
     cycles = Column(Integer, default=0)
+
+
+class CoverLogoOriginal(Base):
+    """Logo nas capas: registro da capa ORIGINAL de cada filme/série
+    cuja capa foi personalizada, para poder voltar atrás. A original
+    nunca é sobrescrita pela gerada; mudar logo/posição/tamanho só
+    atualiza generated_url/config_sig. Escopo sempre por panel_id."""
+    __tablename__ = "cover_logo_originals"
+    __table_args__ = (UniqueConstraint(
+        "panel_id", "kind", "item_id",
+        name="uq_cover_logo_original_panel_item"),)
+    id = Column(Integer, primary_key=True)
+    panel_id = Column(ForeignKey("panels.id"), index=True)
+    kind = Column(String(10), nullable=False)  # movie|series
+    item_id = Column(Integer, nullable=False, index=True)
+    name = Column(String(300), default="")
+    original_url = Column(Text, nullable=False)
+    generated_url = Column(Text, nullable=False)
+    config_sig = Column(String(64), default="")
+    # Episódios que receberam a capa junto (alvo local sem linha de
+    # série); no XUI a capa da série mora em streams_series.
+    episode_ids = Column(Text, default="[]")
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class CoverLogoPending(Base):
+    """Logo nas capas: fila persistida dos filmes/séries novos que
+    entraram na sincronia e ainda vão receber a capa personalizada
+    no trabalho em segundo plano. Sobrevive a reinício; um item por
+    painel/tipo/id. Escopo sempre por panel_id."""
+    __tablename__ = "cover_logo_pending"
+    __table_args__ = (UniqueConstraint(
+        "panel_id", "kind", "item_id",
+        name="uq_cover_logo_pending_panel_item"),)
+    id = Column(Integer, primary_key=True)
+    panel_id = Column(ForeignKey("panels.id"), index=True)
+    kind = Column(String(10), nullable=False)  # movie|series
+    item_id = Column(Integer, nullable=False, index=True)
+    name = Column(String(300), default="")
+    original_url = Column(Text, nullable=False)
+    episode_ids = Column(Text, default="[]")
+    created_at = Column(DateTime, default=utcnow)
 
 
 class PanelConnection(Base):
@@ -653,6 +723,148 @@ _SEED_RELEASE_NOTES = [
      "sem sinopse, sem nota e sem ano. Nada é apagado sozinho: "
      "você seleciona, confere e confirma, ou marca manter/ignorar. "
      "Mesmo filme em Full HD, 4K e cinema não é duplicidade."),
+    ("logo-capas-20261214",
+     "Nova função: sua logo nas capas de filmes e séries",
+     "Nas telas de sincronia de Filmes e de Séries, no bloco "
+     "Logo nas capas, envie a sua logo em PNG transparente, "
+     "escolha o canto, o tamanho e o fundo, e confira na prévia. "
+     "A configuração é separada por tipo: a tela de Filmes só "
+     "mexe na logo dos filmes e a de Séries só na das séries. "
+     "As capas geradas ficam no seu servidor, onde está o seu "
+     "XUI, numa pasta que ele já serve, sem mexer na "
+     "configuração dele — informe o domínio do servidor no "
+     "bloco. O acesso para gravar as capas vem do comando de "
+     "conexão automática da tela Conexão, que instala a chave "
+     "exclusiva do seu painel na sua máquina, sem pedir senha "
+     "SSH; quem conectou manualmente pode usar o Acesso SSH "
+     "da tela Conexão. "
+     "Com a função ligada, filme e série novos já entram com a "
+     "sua logo na capa, e o botão Refazer capas aplica nos que "
+     "já estão cadastrados, em segundo plano. Se quiser voltar, "
+     "o botão Voltar capas originais desfaz."),
+    ("logo-capas-separado-20261214",
+     "Logo nas capas: filmes e séries separados",
+     "A logo nas capas agora é configurada separadamente em "
+     "cada tela: na sincronia de Filmes você define a logo, o "
+     "canto, o tamanho, o fundo e o liga/desliga só dos filmes; "
+     "na de Séries, só das séries. Salvar numa tela não muda a "
+     "outra, e Refazer capas e Voltar capas originais também "
+     "valem só para o tipo da tela. O que você já tinha salvo "
+     "foi mantido nos dois tipos como ponto de partida. As "
+     "capas ficam no seu servidor: sem o acesso das capas ou "
+     "sem o domínio do servidor informados, a sincronia segue "
+     "normal e a logo só é aplicada depois de configurar."),
+    ("logo-capas-chave-20261214",
+     "Logo nas capas sem senha SSH: o comando de conexão "
+     "instala o acesso",
+     "A conexão com o banco não grava arquivo, então as capas "
+     "com a sua logo precisam de um acesso à sua máquina. "
+     "Agora esse acesso vem do comando de conexão automática "
+     "que você já conhece: ao rodá-lo no SSH da sua máquina, "
+     "ele instala também a chave exclusiva do seu painel, e "
+     "as capas passam a ser gravadas no seu servidor sem "
+     "pedir senha SSH em tela nenhuma. Já está conectado? "
+     "Rode o comando de novo uma vez na tela Conexão para "
+     "ganhar o acesso — sua conexão e suas configurações "
+     "ficam como estão. No bloco Logo nas capas você vê o "
+     "estado do acesso e pode clicar em Testar conexão e "
+     "publicação para conferir antes de aplicar. Para "
+     "revogar, apague a linha da chave do seu painel no "
+     "authorized_keys da sua máquina ou use o botão Revogar "
+     "na tela Conexão."),
+    ("redefinir-tudo-20261214",
+     "Conexão mais simples e opção Redefinir tudo",
+     "O campo de SSH manual saiu da tela Conexão: o acesso à "
+     "sua máquina é só pela chave exclusiva do seu painel, "
+     "instalada pelo comando de conexão automática — sem "
+     "senha SSH guardada. Quem já tinha SSH manual salvo "
+     "continua funcionando até rodar o comando de conexão "
+     "automática uma vez; aí a senha antiga é apagada. No "
+     "lugar entrou o Redefinir tudo: desconecta o painel do "
+     "seu servidor e apaga as configurações do painel "
+     "(sincronias, categorias mapeadas, automáticas, "
+     "monitor, alertas e logo nas capas), como se você "
+     "entrasse pela primeira vez. Sua conta, seu plano, o "
+     "vencimento e o login do painel não são apagados, e "
+     "nada é apagado no seu servidor. São até 5 "
+     "redefinições por painel; a tela mostra quantas "
+     "restam antes de confirmar."),
+    ("mesclagem-fontes-20261214",
+     "Nova função: mais de uma fonte na sincronia de filmes e séries",
+     "Nas telas de sincronia de Filmes e de Séries, agora você pode "
+     "adicionar mais fontes, em ordem de prioridade. A Fonte 1 é a "
+     "principal: ela entra inteira, e as fontes seguintes só "
+     "adicionam o que ainda não existe nas anteriores. Ao ler os "
+     "links, a tela mostra quantos títulos cada fonte tem, quantos "
+     "entram na mesclagem e quantos repetidos foram ignorados. "
+     "Quem usa uma fonte só continua igual, sem reconfigurar nada."),
+    ("top10-automatico-20261214",
+     "Nova função: categoria automática Top 10 de filmes e séries",
+     "Nas telas de sincronia de Filmes e de Séries, no bloco "
+     "Categoria automática Top 10, ligue a função e o painel "
+     "mantém no seu XUI a categoria Top 10 Filmes (e, na outra "
+     "tela, Top 10 Séries) com os 10 títulos mais populares do "
+     "momento que já existem no seu catálogo, na ordem do "
+     "ranking de popularidade do TMDB. A configuração é separada "
+     "por tipo: ligar nos filmes não mexe nas séries. Nada é "
+     "duplicado: são os mesmos filmes e séries, que continuam "
+     "também nas categorias originais. Conteúdo adulto não "
+     "entra. A categoria se atualiza sozinha ao fim de cada "
+     "sincronia daquele tipo, manual e automática, e o botão "
+     "Atualizar agora remonta na hora, em segundo plano. Ao "
+     "desligar, a categoria é esvaziada e nenhum filme ou série "
+     "é apagado."),
+    ("categorizacao-automatica-20261214",
+     "Nova função: categorização automática por plataforma ou gênero",
+     "Nas telas de sincronia de Filmes e de Séries, no bloco "
+     "Como categorizar, você escolhe como cada título é "
+     "categorizado: Padrão (o mapeamento manual de sempre), "
+     "Por plataforma (FILMES | NETFLIX, SÉRIES | NETFLIX) ou "
+     "Por gênero (FILMES | AÇÃO), com os dados do TMDB. A "
+     "escolha é separada por tipo: filmes podem ir por "
+     "plataforma e séries por gênero, por exemplo. Título sem "
+     "plataforma ou gênero no TMDB vai para a categoria de "
+     "reserva (SEM PLATAFORMA ou SEM GÊNERO), sem chute, e "
+     "conteúdo adulto continua no fluxo manual e no buquê "
+     "adulto. Trocar de modo não apaga filme, série nem "
+     "categoria antiga: os títulos mudam de categoria na "
+     "próxima sincronia, manual ou automática, e o mapeamento "
+     "manual salvo fica guardado para voltar ao Padrão. O "
+     "botão Ver prévia das categorias mostra quantas "
+     "categorias e itens já dá para saber. Exige o TMDB ativo "
+     "no seu XUI: sem ele, a automação não é aplicada e a "
+     "sincronia segue pelo mapeamento manual, com aviso."),
+    ("banner-video-novidades-20261214",
+     "Nova função: banner e vídeo das novidades de filmes e séries",
+     "Nas telas de sincronia de Filmes e de Séries, no bloco "
+     "Banner e vídeo das novidades, ligue o banner e/ou o vídeo "
+     "de apresentação daquele tipo. Ao fim de cada sincronia "
+     "(manual e automática) que trouxer novidade, o painel gera "
+     "em segundo plano um banner pronto para divulgar e um "
+     "vídeo curto com as capas novas, o título e a data — com a "
+     "sua logo daquele tipo, se houver logo configurada. A "
+     "configuração é separada por tipo: ligar nos filmes não "
+     "mexe nas séries. Sem novidade, nada é gerado, e conteúdo "
+     "adulto fica fora do material. Quando entram muitos de "
+     "uma vez, o material mostra as 12 primeiras novidades que "
+     "entraram e a contagem total. A última geração fica "
+     "visível no bloco, com baixar banner e baixar vídeo, e "
+     "ficam guardadas as últimas 5 gerações de cada tipo para "
+     "você divulgar onde quiser."),
+    ("pwa-aplicativo-20261214",
+     "Instale o painel como aplicativo no celular",
+     "Agora o painel vira aplicativo no seu celular, sem loja: "
+     "abra o painel no navegador do aparelho e toque em "
+     "“Instalar aplicativo” (no iPhone: Compartilhar → "
+     "Adicionar à Tela de Início). Ele abre pela tela inicial, "
+     "em tela cheia, com visual de aplicativo: barra superior, "
+     "menu lateral que abre e fecha no botão ☰, atalhos embaixo "
+     "e as funções ocupando a tela toda. É o mesmo painel, com "
+     "o mesmo login e os mesmos dados. E toque em “Ativar "
+     "notificações”: os alertas de canal e servidor caídos passam "
+     "a chegar como notificação do aplicativo, e o WhatsApp fica "
+     "só de reserva. No iPhone, a notificação funciona com o "
+     "aplicativo instalado na Tela de Início."),
     ("alertas-servidor-20261214",
      "Alertas de servidor e load balancer",
      "Em Monitoramento > Alertas de servidor, ligue os alertas e "
@@ -685,6 +897,9 @@ _NEW_COLUMNS = {
                  "email_bidx": "VARCHAR(64)",
                  "cpf_bidx": "VARCHAR(64)"},
     "admin_users": {"email": "VARCHAR(200)"},
+    "panels": {"reset_count": "INTEGER DEFAULT 0",
+               "reset_limit": "INTEGER DEFAULT 5",
+               "alert_channel": "VARCHAR(10) DEFAULT 'app'"},
     "payments": {"provider_status": "VARCHAR(40)",
                  "pix_ticket_url": "TEXT",
                  "discount_cents": "INTEGER DEFAULT 0",

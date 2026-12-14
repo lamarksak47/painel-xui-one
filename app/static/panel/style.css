@@ -426,6 +426,35 @@ th{color:var(--muted);font-size:12px;text-transform:uppercase}
 .mv-channel input[type=checkbox]{width:18px;height:18px;flex:0 0 auto;accent-color:var(--accent);cursor:pointer;margin:0}
 .mv-channel .nm{font-weight:700;overflow-wrap:anywhere}
 .mv-channel .sv{margin-left:auto;font-size:12.5px;color:var(--muted);text-align:right;flex:0 0 auto}
+/* Logo nas capas (sincronia Filmes/Séries): ajustes à esquerda,
+   prévia da capa à direita, alinhados no topo. */
+.cover-logo-grid{display:grid;grid-template-columns:minmax(0,1fr) 220px;gap:18px;align-items:start;margin-top:12px}
+.cover-logo-preview{text-align:center}
+.cover-logo-preview img{width:200px;height:300px;object-fit:cover;border-radius:12px;border:1px solid var(--border);background:var(--panel2)}
+.cover-logo-preview .sub{margin-top:8px}
+.cover-logo-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px}
+/* Controles em grade alinhada: coluna fixa à esquerda (canto/fundo)
+   e os dois deslizantes (tamanho da logo e força do fundo) na mesma
+   coluna da direita — mesmo tamanho, alinhados um sobre o outro.
+   A caixa do canto é menor, proporcional ao texto dela. */
+.cl-controls{display:grid;gap:14px;margin-top:14px}
+.cl-control-row{display:grid;grid-template-columns:340px minmax(0,1fr);gap:16px;align-items:end}
+.cl-position-field select{width:200px;max-width:100%}
+.cl-bg-group{display:flex;gap:10px;align-items:end;min-width:0}
+.cl-bg-group .select-all{flex:1 1 auto;min-width:0}
+.cl-bg-color-field{flex:0 0 auto}
+.cl-bg-color-field input[type=color]{width:64px;height:44px;padding:4px;cursor:pointer}
+.cl-slider input[type=range]{width:100%;margin:0;accent-color:var(--accent)}
+@media (max-width:900px){.cl-control-row{grid-template-columns:1fr}}
+@media (max-width:760px){.cover-logo-grid{grid-template-columns:1fr}.cover-logo-preview{order:-1}}
+/* Banner e vídeo das novidades (sincronia Filmes/Séries): última
+   geração visível lado a lado (banner quadrado, vídeo vertical),
+   histórico simples em linhas abaixo. */
+.promo-latest{display:flex;flex-wrap:wrap;gap:18px;align-items:start;margin-top:10px}
+.promo-media img{width:300px;max-width:100%;aspect-ratio:1;object-fit:cover;border-radius:12px;border:1px solid var(--border);background:var(--panel2);display:block}
+.promo-media video{height:300px;max-width:100%;aspect-ratio:9/16;border-radius:12px;border:1px solid var(--border);background:#000;display:block}
+.promo-history{display:grid;gap:6px;margin-top:6px}
+.promo-history-row{display:flex;flex-wrap:wrap;gap:6px 14px;justify-content:space-between;background:var(--panel2);border:1px solid var(--border-soft);border-radius:10px;padding:8px 12px;font-size:13.5px;color:var(--muted)}
 .cover-count{font-size:13.5px;font-weight:700;color:var(--muted)}
 .cover-count b{color:#5eead4}
 .cover-row{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;gap:13px;align-items:center;
@@ -886,3 +915,106 @@ input[type=search]::-webkit-search-cancel-button{-webkit-appearance:none;appeara
 .mon-bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--accent-dark,#0d9488),var(--accent));box-shadow:0 0 12px rgba(20,184,166,.45);transition:width .3s ease}
 .mon-bar-value{color:var(--muted);font-size:12.5px;font-weight:700;white-space:nowrap}
 @media (max-width:760px){.mon-bar-row{grid-template-columns:1fr;gap:4px}.mon-bar-value{white-space:normal}}
+
+/* Mesclagem de fontes (sincronia Filmes/Séries): linhas de fonte em
+   ordem de prioridade, reaproveitando o visual de Montar canais. */
+.sync-source-row{margin-bottom:10px}
+.sync-source-fields{display:grid;gap:8px;min-width:0}
+.sync-source-fields input[type=url]{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12.5px}
+.sync-source-fields .chips{margin-top:0}
+.sync-source-actions{margin-top:0}
+.merge-note{margin-top:12px;background:var(--panel2);border:1px solid var(--border-soft);
+  border-radius:13px;padding:12px 15px}
+.merge-note p{margin:0;font-size:13.5px;color:var(--muted);line-height:1.55}
+.merge-note p + p{margin-top:8px}
+.merge-note strong{color:var(--text)}
+.sources-grid{overflow-x:auto}
+.sources-grid-movie{grid-template-columns:1.4fr repeat(3,minmax(0,.8fr))}
+.sources-grid-series{grid-template-columns:1.4fr repeat(5,minmax(0,.8fr))}
+@media (max-width:760px){.sources-grid{font-size:12.5px;gap:6px}}
+
+/* ---------- PWA: instalar + layout de aplicativo no celular ---------- */
+.session-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#install-btn{display:flex;align-items:center;gap:7px;padding:7px 13px;border-radius:999px;cursor:pointer;
+  border:1px solid rgba(94,234,212,.45);background:linear-gradient(135deg,rgba(20,184,166,.22),rgba(13,25,38,.85));
+  color:var(--text);font:inherit;font-size:13px;font-weight:800;line-height:1}
+#install-btn svg{width:15px;height:15px;color:#5eead4}
+#install-btn:hover{border-color:rgba(94,234,212,.85)}
+.install-ios-hint{display:flex;align-items:center;gap:10px;justify-content:space-between;
+  margin:0 0 16px;padding:12px 14px;border-radius:14px;font-size:13.5px;line-height:1.5;
+  background:linear-gradient(165deg,rgba(24,36,53,.95),rgba(12,19,30,.95));
+  border:1px solid rgba(94,234,212,.4);color:var(--muted)}
+.install-ios-hint b{color:var(--text)}
+#install-ios-close{flex:none;width:30px;height:30px;border-radius:9px;border:1px solid rgba(66,101,140,.55);
+  background:rgba(13,20,31,.8);color:var(--text);font-size:17px;line-height:1;cursor:pointer}
+/* Barra de app, gaveta e barra inferior: só no celular/instalado.
+   No desktop nada disso aparece e o layout é o de sempre. */
+#app-topbar,#bottom-nav,#drawer-backdrop,#drawer-close{display:none}
+@media (max-width:860px), (display-mode:standalone) and (max-width:1100px){
+  #app-view{flex-direction:column}
+  #app-topbar{display:flex;align-items:center;gap:10px;position:fixed;inset:0 0 auto 0;z-index:70;
+    height:calc(58px + env(safe-area-inset-top));padding:env(safe-area-inset-top) 12px 0;
+    background:linear-gradient(180deg,rgba(17,24,35,.98),rgba(13,19,29,.96));
+    border-bottom:1px solid var(--border-soft);backdrop-filter:blur(10px)}
+  #drawer-btn{flex:none;width:44px;height:44px;display:grid;place-items:center;border-radius:12px;
+    border:1px solid var(--border);background:var(--panel3);color:var(--text);cursor:pointer}
+  #drawer-btn svg{width:22px;height:22px}
+  .topbar-brand{display:flex;align-items:center;gap:9px;min-width:0;flex:1}
+  .topbar-brand img{width:34px;height:34px;border-radius:10px}
+  .topbar-brand b{font-size:18px;letter-spacing:-.01em}
+  #topbar-news-btn{display:flex;align-items:center;gap:6px;flex:none;min-height:40px;padding:8px 12px;
+    border-radius:999px;border:1px solid rgba(94,234,212,.45);background:rgba(13,25,38,.85);
+    color:var(--text);font:inherit;font-size:13px;font-weight:800;cursor:pointer}
+  #drawer-backdrop{display:block;position:fixed;inset:0;z-index:75;background:rgba(3,6,10,.62);
+    opacity:0;pointer-events:none;transition:opacity .22s ease}
+  body.drawer-open #drawer-backdrop{opacity:1;pointer-events:auto}
+  #sidebar{position:fixed;top:0;left:0;bottom:0;z-index:80;width:min(302px,86vw);height:100dvh;
+    padding-top:calc(14px + env(safe-area-inset-top));
+    transform:translateX(-106%);transition:transform .24s ease;
+    box-shadow:24px 0 60px rgba(0,0,0,.55)}
+  body.drawer-open #sidebar{transform:translateX(0)}
+  body.drawer-open{overflow:hidden}
+  #drawer-close{display:grid;place-items:center;position:absolute;top:calc(10px + env(safe-area-inset-top));right:10px;
+    width:38px;height:38px;border-radius:11px;border:1px solid var(--border);
+    background:var(--panel3);color:var(--text);font-size:20px;line-height:1;cursor:pointer}
+  .nav-item{min-height:48px;font-size:15px}
+  main{width:100%;max-width:none;padding:calc(72px + env(safe-area-inset-top)) 12px calc(96px + env(safe-area-inset-bottom))}
+  .session-bar{padding:10px 12px}
+  .session-info .who{display:none}
+  #news-btn{display:none}
+  .card,.panel{padding:15px 14px;border-radius:15px}
+  .btn{min-height:44px}
+  input,select,textarea{font-size:16px}
+  table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
+  .view-head h1{font-size:25px}
+  #bottom-nav{display:flex;position:fixed;inset:auto 0 0 0;z-index:70;
+    padding:6px 6px calc(6px + env(safe-area-inset-bottom));
+    background:linear-gradient(180deg,rgba(17,24,35,.96),rgba(11,16,25,.99));
+    border-top:1px solid var(--border-soft);backdrop-filter:blur(10px)}
+  #bottom-nav button{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;
+    min-height:52px;padding:6px 2px 4px;border:0;border-radius:12px;background:none;
+    color:var(--muted);font:inherit;font-size:11px;font-weight:700;cursor:pointer}
+  #bottom-nav button svg{width:21px;height:21px}
+  #bottom-nav button.active{color:#5eead4;background:rgba(20,184,166,.13)}
+  #suggestions-fab{bottom:calc(84px + env(safe-area-inset-bottom))}
+  #suggestions-box{bottom:calc(132px + env(safe-area-inset-bottom))}
+}
+@media (prefers-reduced-motion:reduce){
+  #sidebar,#drawer-backdrop{transition:none}
+}
+.push-box{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;justify-content:space-between;
+  margin:0 0 16px;padding:12px 14px;border-radius:14px;
+  background:linear-gradient(165deg,rgba(24,36,53,.95),rgba(12,19,30,.95));
+  border:1px solid rgba(94,234,212,.35)}
+.push-text{display:grid;gap:2px;min-width:min(320px,100%)}
+.push-text b{font-size:14.5px}
+.push-text span{color:var(--muted);font-size:13px;line-height:1.45}
+.push-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.push-pref{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px;font-weight:700}
+.push-pref select{min-height:40px;border-radius:10px;border:1px solid var(--border);
+  background:var(--panel3);color:var(--text);padding:8px 10px;font:inherit;font-size:13.5px}
+#push-btn{min-height:42px;padding:9px 16px;border-radius:999px;cursor:pointer;
+  border:1px solid rgba(94,234,212,.55);color:var(--text);font:inherit;font-size:13.5px;font-weight:800;
+  background:linear-gradient(135deg,rgba(20,184,166,.3),rgba(13,25,38,.9))}
+#push-btn.on{border-color:var(--border);background:rgba(13,25,38,.85);color:var(--muted)}
+#push-btn:disabled{opacity:.55;cursor:wait}

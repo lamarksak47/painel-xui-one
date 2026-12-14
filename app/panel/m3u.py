@@ -36,6 +36,10 @@ class M3UItem:
     runtime: int = 0
     cover: str = ""
     movie_properties: str = ""
+    # Id da categoria de destino já resolvido pela sincronia
+    # (categorização automática): a inserção usa ele direto, sem
+    # procurar a categoria pelo nome de novo. None = fluxo manual.
+    category_id: object = None
 
 
 @dataclass

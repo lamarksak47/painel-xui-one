@@ -15,6 +15,7 @@ from dataclasses import replace
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from . import auto_category as auto_cat
 from .m3u import M3UList, series_name_from_title
 from .normalize import normalize, normalize_category, normalize_channel
 from .tmdb import search_tmdb, tmdb_image
@@ -86,6 +87,28 @@ def added_text(kind: str, summary: dict) -> str:
 
 def _norm_name(kind, name):
     return normalize_channel(name) if kind == "channel" else normalize(name)
+
+
+def category_value_preserving_extras(current, dest_id):
+    """Valor de category_id ('[id]' ou '[id, id]') com a categoria
+    de destino da sincronia em primeiro, preservando as categorias
+    extras que o item já tem (ex.: a categoria automática Top 10,
+    que entra como segunda categoria, ou uma segunda categoria
+    colocada à mão no XUI). A fase de correção só corrige a
+    categoria principal: apagar as extras a cada sincronia
+    desmontaria o Top 10 até a remontagem do fim da sincronia (e
+    para sempre, se ela falhasse no meio). Devolve (valor, mudou).
+    """
+    from .top10 import format_category_ids, parse_category_ids
+    dest_id = int(dest_id)
+    ids = parse_category_ids(current)
+    if ids and ids[0] == dest_id:
+        return current, False
+    # A primeira é a principal antiga: é substituída pela de
+    # destino (remapear a categoria move o item, não copia). Só
+    # as extras além da primeira são preservadas.
+    return format_category_ids(
+        [dest_id] + [i for i in ids[1:] if i != dest_id]), True
 
 
 def build_movie_properties(name, dest_cat_name, meta, tmdb):
@@ -192,10 +215,36 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
              mappings: dict | None = None, selected: list | None = None,
              job_id: str | None = None, url: str = "",
              adult_map: dict | None = None, adult_bouquet: str | None = None,
-             mode: str = "update") -> dict:
+             mode: str = "update", cover_collector: list | None = None,
+             urls: list | None = None,
+             source_stats: list | None = None,
+             category_mode: str = "manual",
+             new_items_collector: list | None = None) -> dict:
     """mode: "update" (padrão — mantém o que já existe) ou "fresh"
     (do zero — apaga todo o conteúdo do tipo no XUI e recria as
-    categorias na ordem da lista antes de sincronizar)."""
+    categorias na ordem da lista antes de sincronizar).
+    cover_collector: lista opcional onde a sincronia anota os
+    filmes/séries NOVOS (id + capa original) para a logo nas capas
+    aplicar em segundo plano depois — gerar capa nunca trava a
+    sincronia, nem numa sincronia do zero com dezenas de milhares.
+    new_items_collector: lista opcional onde a sincronia anota as
+    novidades (nome + capa + categoria) para o banner/vídeo de
+    apresentação gerar em segundo plano depois: filme novo e
+    série nova ou com episódio novo, sempre fora o conteúdo
+    adulto (material de divulgação). Limitada às primeiras
+    centenas — o material mostra só as primeiras capas e a
+    contagem total vem do resumo da sincronia.
+    urls: links de todas as fontes mescladas, em ordem de
+    prioridade (metadados do provedor vêm de todas, a primeira
+    ganha); sem urls, vale o url único de sempre. source_stats:
+    resumo da mesclagem por fonte (só host/método/contagens, nunca
+    o link), guardado no resumo/relatório da sincronia.
+    category_mode: "manual" (padrão — mapeamento de categorias de
+    sempre), "platform" ou "genre" (categorização automática via
+    TMDB, só filmes/séries; adulto continua no fluxo manual e,
+    sem TMDB ativo no XUI, a automação não é aplicada e a
+    sincronia segue pelo mapeamento manual com aviso)."""
+    category_mode = auto_cat.clean_mode(category_mode, kind)
     if mode not in ("update", "fresh"):
         mode = "update"
     if kind == "channel":
@@ -251,6 +300,15 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
                "correction_series_processed": 0, "correction_series_total": 0,
                "correction_rows_processed": 0, "correction_rows_total": 0,
                "correction_enrich_processed": 0, "correction_enrich_total": 0,
+               "sources": list(source_stats or []),
+               "category_mode": category_mode,
+               "auto_category": {
+                   "mode": category_mode, "applied": False,
+                   "warning": "", "categories": [],
+                   "categories_count": 0, "titles": 0,
+                   "classified": 0, "reserve": 0,
+                   "adult_excluded": 0, "from_cache": 0,
+                   "errors": 0, "processed": 0, "total": 0},
                "finished_date": "", "status": "running"}
 
     # Agregação por série (episódios são itens avulsos no loop).
@@ -287,26 +345,291 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
     # Categorias que JÁ são adultas no XUI: o conteúdo delas é adulto
     # mesmo que o Alan não marque a caixinha "Adulto" na linha.
     _adult_cat_names = {normalize_category(c["name"]) for c in _all_cats if c.get("is_adult")}
+    _xui_kind = {"movie": "movie", "series": "series",
+                 "channel": "live"}[kind]
+    # Categorias existentes DESTE tipo (categorização automática só
+    # reaproveita categoria do mesmo tipo, nunca duplica).
+    _typed_existing = {
+        normalize_category(c["name"]) for c in _all_cats
+        if str(c.get("kind") or "") in (kind, _xui_kind)}
+    _max_cat_order = max(
+        [int(c.get("cat_order") or 0) for c in _all_cats
+         if str(c.get("kind") or "") in (kind, _xui_kind)] or [0])
+
+    def _title_of(item):
+        if kind == "series":
+            return (item.series
+                    or series_name_from_title(item.name)
+                    or "Sem nome da série")
+        return item.name
+
+    # Destino manual e adulto de cada grupo, sem criar categoria
+    # ainda: a categorização automática decide antes de qualquer
+    # escrita (inclusive antes da limpeza do modo do zero).
+    _group_order = []
+    for _it in items:
+        _g = _it.group or "Sem categoria"
+        if _g in dest_map:
+            continue
+        _group_order.append(_g)
+        _d = mappings.get(_g) if mappings else None
+        dest_map[_g] = _d or _g
+        dest_adult[_g] = bool(adult_map.get(_g)) or \
+            normalize_category(dest_map[_g]) in _adult_cat_names
+        dest_ids[_g] = None
+
+    _fresh = (mode == "fresh" and kind in ("movie", "series"))
+
+    # ---- Categorização automática por plataforma/gênero ----
+    # Alternativa ao mapeamento manual, só neste tipo. Adulto fica
+    # fora (fluxo manual + buquê adulto de sempre); sem TMDB ativo
+    # no XUI a automação não é aplicada e a sincronia segue pelo
+    # mapeamento manual, com aviso no log e no relatório. Nada é
+    # apagado ao trocar de modo: categoria antiga fica no XUI.
+    auto_active = False
+    auto_dest_by_title = {}  # título normalizado -> (nome, id) ou None
+    _auto_fallback_groups = set()
+    _adult_title_keys = set()  # adulto pelo XUI/TMDB: buquê adulto
+    if category_mode != "manual" and kind in ("movie", "series"):
+        _mode_label = ("plataforma" if category_mode == "platform"
+                       else "gênero")
+        _kind_label = "filmes" if kind == "movie" else "séries"
+        # TMDB id já conhecido no catálogo (Correção TMDB/sincronias
+        # anteriores) e item já em categoria adulta no XUI.
+        _known_tmdb = {}
+        _existing_adult_titles = set()
+        _existing_adult_dest = {}
+        _cat_name_by_id = {c.get("id"): c.get("name")
+                           for c in _all_cats}
+        _adult_cat_ids = {c.get("id") for c in _all_cats
+                          if c.get("is_adult")}
+        if hasattr(target, "top10_catalog"):
+            try:
+                for _row in target.top10_catalog(kind) or []:
+                    _key = normalize(_row.get("name") or "")
+                    if _row.get("tmdb_id") and _key not in _known_tmdb:
+                        _known_tmdb[_key] = str(_row["tmdb_id"])
+                    if _row.get("adult") and not _fresh:
+                        _existing_adult_titles.add(_key)
+                        for _cid in _row.get("category_ids") or []:
+                            if _cid in _adult_cat_ids:
+                                _existing_adult_dest[_key] = (
+                                    _cat_name_by_id.get(_cid)
+                                    or dest_map.get(
+                                        "Sem categoria", ""),
+                                    _cid)
+                                break
+            except Exception:
+                _known_tmdb = {}
+                _existing_adult_titles = set()
+                _existing_adult_dest = {}
+        _entries = {}
+        _adult_only_titles = set()
+        for _it in items:
+            _g = _it.group or "Sem categoria"
+            _title = _title_of(_it)
+            _key = normalize(_title)
+            if dest_adult.get(_g):
+                if _key not in _entries:
+                    _adult_only_titles.add(_key)
+                continue
+            _adult_only_titles.discard(_key)
+            _entry = _entries.get(_key)
+            if _entry is None:
+                _entry = {"key": _key, "name": _title,
+                          "year": int(getattr(_it, "year", 0) or 0),
+                          "tmdb_id": (str(getattr(_it, "tmdb_id", "")
+                                          or "")
+                                      or _known_tmdb.get(_key, "")),
+                          "count": 0, "groups": set()}
+                _entries[_key] = _entry
+            _entry["groups"].add(_g)
+            # Filme conta item a item; série conta uma vez.
+            _entry["count"] = (_entry["count"] + 1
+                               if kind == "movie" else 1)
+            if not _entry["tmdb_id"] and getattr(_it, "tmdb_id", ""):
+                _entry["tmdb_id"] = str(_it.tmdb_id)
+        # Item já em categoria adulta no XUI não é recategorizado
+        # pela automação (não expõe adulto na categoria comum).
+        for _key in list(_entries):
+            if _key in _existing_adult_titles:
+                _entry = _entries.pop(_key)
+                _dest = _existing_adult_dest.get(_key)
+                if _dest and _dest[1]:
+                    # Mantém a categoria adulta que ele já tem.
+                    auto_dest_by_title[_key] = _dest
+                else:
+                    auto_dest_by_title[_key] = None
+                    _auto_fallback_groups.update(_entry["groups"])
+                _adult_title_keys.add(_key)
+                _adult_only_titles.add(_key)
+        _auto = summary["auto_category"]
+        _auto["titles"] = len(_entries)
+        _auto["total"] = len(_entries)
+        _auto["adult_excluded"] = len(_adult_only_titles)
+        try:
+            _tmdb_key, _tmdb_lang = (
+                target.get_tmdb_key()
+                if hasattr(target, "get_tmdb_key")
+                else ("", "pt-BR"))
+        except Exception:
+            _tmdb_key, _tmdb_lang = "", "pt-BR"
+        if not _tmdb_key:
+            # Automação não aplicada: fluxo manual idêntico ao de
+            # sempre, inclusive buquê.
+            auto_dest_by_title = {}
+            _adult_title_keys = set()
+            _auto["warning"] = (
+                f"Categorização automática por {_mode_label} não "
+                f"foi aplicada nesta sincronia de {_kind_label}: "
+                "não encontrei a chave do TMDB configurada no seu "
+                "XUI. A sincronia seguiu pelo mapeamento manual de "
+                "categorias, sem apagar nada. Configure a chave "
+                "do TMDB no XUI (é a mesma que a sincronia usa "
+                "para capa e sinopse) para a automação valer na "
+                "próxima sincronia.")
+            db.log(_auto["warning"], level="warning", job_id=job_id)
+            summary["details"].append(_auto["warning"])
+        else:
+            summary["phase"] = "categorizacao"
+            _save("running")
+            db.log(
+                f"Categorização automática por {_mode_label} "
+                f"({_kind_label}): identificando "
+                f"{len(_entries)} títulos no TMDB "
+                f"({len(_adult_only_titles)} adultos fora da "
+                "automação, no fluxo manual de sempre)...",
+                job_id=job_id)
+            _cache_entries = auto_cat.load_cache(
+                db, kind, category_mode)
+
+            def _auto_progress(done, total_titles):
+                _auto["processed"] = done
+                _auto["total"] = total_titles
+                if done % 50 == 0 or done == total_titles:
+                    _save("running")
+                if done % 1000 == 0:
+                    db.log(
+                        f"Categorização automática ({_kind_label}): "
+                        f"{done}/{total_titles} títulos "
+                        "identificados.", job_id=job_id)
+
+            _classified = auto_cat.classify_entries(
+                list(_entries.values()), kind, category_mode,
+                _tmdb_key, language=_tmdb_lang or "pt-BR",
+                cache_entries=_cache_entries,
+                progress=_auto_progress,
+                abort_check=lambda: job_id in ABORT_REQUESTS)
+            auto_cat.save_cache(db, kind, category_mode,
+                                _cache_entries)
+            _auto["processed"] = len(_classified["results"])
+            _auto["from_cache"] = _classified["stats"]["from_cache"]
+            _auto["errors"] = _classified["stats"]["errors"]
+            if _classified["aborted"]:
+                summary["status"] = "aborted"
+                summary["details"].append(
+                    "Sincronia abortada pelo usuário durante a "
+                    "categorização automática — nada foi alterado "
+                    "no XUI.")
+                db.log(f"Sincronia {kind} abortada pelo usuário na "
+                       "categorização automática; nada foi "
+                       "alterado.", level="warning", job_id=job_id)
+                _save("aborted")
+                _close_target()
+                return summary
+            if _classified["fatal"]:
+                _auto["warning"] = (
+                    f"Categorização automática por {_mode_label} "
+                    f"não foi aplicada nesta sincronia de "
+                    f"{_kind_label}: {_classified['fatal']}. A "
+                    "sincronia seguiu pelo mapeamento manual de "
+                    "categorias, sem apagar nada e sem mover o "
+                    "catálogo para a categoria de reserva por "
+                    "erro do TMDB. O que já foi identificado fica "
+                    "guardado e a próxima sincronia retoma daí.")
+                db.log(_auto["warning"], level="warning",
+                       job_id=job_id)
+                summary["details"].append(_auto["warning"])
+                auto_dest_by_title = {}
+                _auto_fallback_groups = set()
+                _adult_title_keys = set()
+            else:
+                auto_active = True
+                _auto["applied"] = True
+                _counts = {}
+                for _key, _entry in _entries.items():
+                    _result = _classified["results"].get(_key) or {}
+                    _label = _result.get("label") or ""
+                    if _label == auto_cat.ADULT_LABEL:
+                        # Adulto pelo TMDB: fora da automação,
+                        # destino manual do grupo dele.
+                        auto_dest_by_title[_key] = None
+                        _auto_fallback_groups.update(
+                            _entry["groups"])
+                        _adult_title_keys.add(_key)
+                        _auto["adult_excluded"] += 1
+                        continue
+                    _cat_name = auto_cat.category_name(
+                        kind, category_mode, _label)
+                    auto_dest_by_title[_key] = (_cat_name, None)
+                    _counts[_cat_name] = (_counts.get(_cat_name, 0)
+                                          + _entry["count"])
+                    if _label:
+                        _auto["classified"] += 1
+                    else:
+                        _auto["reserve"] += 1
+                _auto["categories"] = auto_cat.counts_sorted(
+                    kind, category_mode, _counts)
+                _auto["categories_count"] = len(_counts)
+                _reserve_name = auto_cat.category_name(
+                    kind, category_mode, "")
+                db.log(
+                    f"Categorização automática por {_mode_label} "
+                    f"({_kind_label}): {_auto['classified']} "
+                    f"títulos classificados em {len(_counts)} "
+                    f"categorias, {_auto['reserve']} sem "
+                    f"{_mode_label} no TMDB vão para "
+                    f"\"{_reserve_name}\", "
+                    f"{_auto['adult_excluded']} adultos fora da "
+                    f"automação, {_auto['from_cache']} do cache "
+                    "deste painel. Categorias: "
+                    + ", ".join(
+                        f"{c['name']} ({c['items']})"
+                        for c in _auto["categories"][:30])
+                    + ("..." if len(_counts) > 30 else ""),
+                    job_id=job_id)
+            summary["phase"] = "preparando"
+            _save("running")
 
     # ---- Sincronia do zero: apaga tudo do tipo e recria as categorias
     # na ordem da lista, ANTES de calcular o destino de cada categoria
     # (o ensure_category abaixo já encontra as categorias recriadas).
     # Não há nada para corrigir depois de apagar: a correção é pulada
     # e a trava de quantidade não se aplica (o alvo vira 0).
-    _fresh = (mode == "fresh" and kind in ("movie", "series"))
     if _fresh:
-        _ordered = []
-        _seen_g = set()
-        for _it in items:
-            _g = _it.group or "Sem categoria"
-            if _g in _seen_g:
-                continue
-            _seen_g.add(_g)
-            _d = mappings.get(_g) if mappings else None
-            if not _d:
-                _d = _g
-            _is_adult = bool(adult_map.get(_g)) or normalize_category(_d) in _adult_cat_names
-            _ordered.append((_d, _is_adult))
+        if auto_active:
+            # Categorias automáticas na ordem sensata (reserva por
+            # último) e, depois, as adultas do mapeamento manual.
+            _ordered = [(c["name"], False) for c in
+                        summary["auto_category"]["categories"]]
+            _seen_dest = {normalize_category(n) for n, _a in _ordered}
+            for _g in _group_order:
+                if not dest_adult.get(_g):
+                    continue
+                _d = dest_map[_g]
+                if normalize_category(_d) in _seen_dest:
+                    continue
+                _seen_dest.add(normalize_category(_d))
+                _ordered.append((_d, True))
+        else:
+            _ordered = []
+            _seen_g = set()
+            for _it in items:
+                _g = _it.group or "Sem categoria"
+                if _g in _seen_g:
+                    continue
+                _seen_g.add(_g)
+                _ordered.append((dest_map[_g], dest_adult[_g]))
         summary["phase"] = "limpeza"
         _save("running")
         db.log(f"Sincronia do zero ({kind}): apagando TODOS os {kind} do XUI "
@@ -326,6 +649,8 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
         # As categorias foram recriadas: contam como criadas, não
         # como reaproveitadas, no resumo da sincronia.
         _existing_cat_names = set()
+        _typed_existing = set()
+        _max_cat_order = 0
         db.log(f"Sincronia do zero ({kind}): apagados {wiped.get('streams', 0)} streams, "
                f"{wiped.get('series_rows', 0)} séries, {wiped.get('episode_links', 0)} vínculos de episódios, "
                f"{wiped.get('categories_deleted', 0)} categorias antigas; "
@@ -333,27 +658,76 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
                job_id=job_id)
         _save("running")
 
-    for _it in items:
-        _g = _it.group or "Sem categoria"
-        if _g in dest_map:
+    # Categorias de destino manual: no modo manual, todas (como
+    # sempre); com a automação aplicada, só as adultas e as de
+    # títulos adultos pelo TMDB — destino manual de grupo comum
+    # não é criado à toa, e o mapeamento salvo continua guardado
+    # para voltar ao Padrão quando o cliente quiser.
+    for _g in _group_order:
+        if auto_active and not dest_adult.get(_g) \
+                and _g not in _auto_fallback_groups:
             continue
-        _d = mappings.get(_g) if mappings else None
-        if not _d:
-            _d = _g  # sem mapeamento: cria com o mesmo nome (ou reaproveita)
-        _is_adult = bool(adult_map.get(_g)) or normalize_category(_d) in _adult_cat_names
+        _d = dest_map[_g]
         _cid = None
         try:
-            _cid = target.ensure_category(_d, kind, is_adult=_is_adult)
+            _cid = target.ensure_category(
+                _d, kind, is_adult=dest_adult[_g])
         except Exception:
             _cid = None
-        dest_map[_g] = _d
         dest_ids[_g] = _cid
-        dest_adult[_g] = _is_adult
         if normalize_category(_d) in _existing_cat_names:
             summary["categories_reused"] += 1
         else:
             summary["categories_created"] += 1
             _existing_cat_names.add(normalize_category(_d))
+
+    # Categorias automáticas: reaproveita a existente do mesmo
+    # tipo (nunca duplica) e a nova nasce agrupada depois das que
+    # já existem, na ordem sensata, sem mexer na ordem antiga.
+    if auto_active:
+        _auto_ids = {}
+        _new_order = _max_cat_order
+        for _cat in summary["auto_category"]["categories"]:
+            _name = _cat["name"]
+            _exists = normalize_category(_name) in _typed_existing
+            if not _exists:
+                _new_order += 10
+            try:
+                _cid = target.ensure_category(
+                    _name, kind, is_adult=False, typed=True,
+                    cat_order=None if _exists else _new_order)
+            except TypeError:
+                # Alvo antigo/sem suporte a typed: nome já traz o
+                # prefixo do tipo (FILMES | / SÉRIES |).
+                _cid = target.ensure_category(_name, kind)
+            except Exception:
+                _cid = None
+            _auto_ids[_name] = _cid
+            if _exists:
+                summary["categories_reused"] += 1
+            else:
+                summary["categories_created"] += 1
+                _typed_existing.add(normalize_category(_name))
+        for _key, _dest in list(auto_dest_by_title.items()):
+            if _dest is not None:
+                auto_dest_by_title[_key] = (
+                    _dest[0], _auto_ids.get(_dest[0]))
+
+    def _dest_for(title, group):
+        """(nome, id) da categoria principal deste título: a
+        automática quando aplicada e o grupo não é adulto; senão
+        o destino manual do grupo (adulto, título adulto pelo
+        TMDB, modo Padrão ou automação não aplicada)."""
+        if auto_active and not dest_adult.get(group):
+            _dest = auto_dest_by_title.get(normalize(title or ""))
+            if _dest is not None:
+                return _dest
+            if normalize(title or "") in auto_dest_by_title:
+                return dest_map.get(group) or group, dest_ids.get(group)
+            _reserve = auto_cat.category_name(
+                kind, category_mode, "")
+            return _reserve, None
+        return dest_map.get(group) or group, dest_ids.get(group)
 
     # Grupos de séries calculados ANTES da correção: a barra já nasce em
     # séries (0 / 7.872) e a correção ganha progresso por série.
@@ -364,10 +738,12 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
             _sn = _it.series or series_name_from_title(_it.name) or "Sem nome da série"
             _sk = normalize(_sn)
             _cn = _it.group or "Sem categoria"
-            _gk = (_sk, dest_map.get(_cn) or _cn)
+            _dest_name, _dest_id = _dest_for(_sn, _cn)
+            _gk = (_sk, _dest_name)
             if _gk not in _series_groups:
-                _series_groups[_gk] = {"name": _sn, "key": _sk, "category": dest_map.get(_cn) or _cn,
-                                       "dest_id": dest_ids.get(_cn), "episodes": []}
+                _series_groups[_gk] = {"name": _sn, "key": _sk, "category": _dest_name,
+                                       "dest_id": _dest_id, "episodes": [],
+                                       "group": _cn}
                 _series_order.append(_gk)
             _series_groups[_gk]["episodes"].append(_it)
         summary["series_total"] = len(_series_order)
@@ -377,10 +753,13 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
         summary["correction_items_total"] = len(items)
     _save("running")
 
-    def _bq_for(group):
-        """Buquê de destino de um grupo: adulto vai para o buquê adulto
-        (quando escolhido); o resto vai para o buquê principal."""
-        if adult_bouquet and dest_adult.get(group or "Sem categoria"):
+    def _bq_for(group, title=None):
+        """Buquê de destino: grupo adulto (e título adulto pelo
+        XUI/TMDB na categorização automática) vai para o buquê
+        adulto, quando escolhido; o resto, para o principal."""
+        if adult_bouquet and (
+                dest_adult.get(group or "Sem categoria")
+                or normalize(title or "") in _adult_title_keys):
             return adult_bouquet
         return bouquet
 
@@ -417,16 +796,32 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
         trazem os metadados. Devolve {} se não houver fonte."""
         if kind not in ("movie", "series"):
             return {}
-        if url:
+        out = {}
+        # Metadados de TODAS as fontes mescladas, em ordem de
+        # prioridade: o que a Fonte 1 já trouxe, a Fonte 2 não
+        # sobrescreve. Falha de metadado não é falha da sincronia
+        # (a lista já foi baixada) e o log nunca traz o link, que
+        # costuma ter usuário/senha embutidos.
+        def _merge_meta(_key, _meta):
+            # Prioridade sem buraco: o valor da fonte anterior fica,
+            # campo vazio dela é completado pela fonte seguinte.
+            _cur = out.setdefault(_key, {})
+            for _f, _v in (_meta or {}).items():
+                if _v and not _cur.get(_f):
+                    _cur[_f] = _v
+
+        for _src_url in (urls or ([url] if url else [])):
             try:
                 from .xtream import fetch_provider_meta
-                meta = fetch_provider_meta(url, kind)
-                if meta:
-                    return meta
-            except Exception as exc:  # noqa: BLE001
-                db.log(f"Metadados do provedor indisponíveis ({exc}); correção usa só TMDB e capa da lista.",
+                for _k, _v in (fetch_provider_meta(
+                        _src_url, kind) or {}).items():
+                    _merge_meta(_k, _v)
+            except Exception:  # noqa: BLE001
+                from .sync_sources import host_of
+                db.log("Metadados do provedor indisponíveis "
+                       f"({host_of(_src_url)}); correção usa TMDB, "
+                       "capa da lista e as outras fontes.",
                        level="warning", job_id=job_id)
-        out = {}
         for _it in items:
             m = {}
             for _f in ("cover", "plot", "cast", "director", "genre", "release_date",
@@ -437,7 +832,7 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
                 m.setdefault("cover", _it.tvg_logo)
             if m:
                 _key = normalize(_it.series or _it.name) if kind == "series" else normalize(_it.name)
-                out.setdefault(_key, m)
+                _merge_meta(_key, m)
         return out
 
     _provider_meta_holder = {"meta": None, "loaded": False}
@@ -464,8 +859,9 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
             _key = normalize(_sname)
             if _key not in series_groups:
                 _g = _it.group or "Sem categoria"
-                series_groups[_key] = {"name": _sname, "dest": dest_map.get(_g) or _g,
-                                       "dest_id": dest_ids.get(_g), "group": _g}
+                _dest_name, _dest_id = _dest_for(_sname, _g)
+                series_groups[_key] = {"name": _sname, "dest": _dest_name,
+                                       "dest_id": _dest_id, "group": _g}
         summary["correction_rows_total"] = len(series_groups)
         summary["correction_rows_processed"] = 0
         _save("running")
@@ -511,8 +907,8 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
         _bq_add = {}
         _bq_remove = {}
 
-        def _route_series_id(sid, group):
-            _exp = _bq_for(group)
+        def _route_series_id(sid, group, title=None):
+            _exp = _bq_for(group, title)
             _other = adult_bouquet if _exp == bouquet else bouquet
             _exp_ids = _bq_adult_ids if _exp == adult_bouquet and adult_bouquet else _bq_main_ids
             _other_ids = _bq_main_ids if _exp == adult_bouquet and adult_bouquet else _bq_adult_ids
@@ -545,7 +941,7 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
                     continue
                 if _sid:
                     _corr["series"] += 1
-                    _route_series_id(_sid, _g["group"])
+                    _route_series_id(_sid, _g["group"], _g["name"])
                     existing[_key] = {"id": _sid, "title": _g["name"],
                                       "category_id": f"[{_g['dest_id']}]",
                                       "cover": _meta.get("cover") or "",
@@ -560,8 +956,11 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
                         _upd["tmdb_id"] = int(_meta["tmdb_id"])
                     except Exception:
                         pass
-                if (_row.get("category_id") or "") != f"[{_g['dest_id']}]":
-                    _upd["category_id"] = f"[{_g['dest_id']}]"
+                _cat_val, _cat_changed = \
+                    category_value_preserving_extras(
+                        _row.get("category_id"), _g["dest_id"])
+                if _cat_changed:
+                    _upd["category_id"] = _cat_val
                     _corr["categoria"] += 1
                 if _upd:
                     try:
@@ -569,7 +968,7 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
                         _corr["series"] += 1
                     except Exception:
                         pass
-                _route_series_id(_row["id"], _g["group"])
+                _route_series_id(_row["id"], _g["group"], _g["name"])
         for _bq_name, _ids in _bq_add.items():
             if _bq_name and _ids and hasattr(target, "bouquet_add"):
                 try:
@@ -701,8 +1100,8 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
             rows_for_name = details.get(_norm_name(kind, it.name)) or []
             if not rows_for_name:
                 continue
-            dest = dest_map.get(it.group or "Sem categoria") or (it.group or "Sem categoria")
-            dest_id = dest_ids.get(it.group or "Sem categoria")
+            dest, dest_id = _dest_for(
+                _title_of(it), it.group or "Sem categoria")
             if not dest_id:
                 continue
             expected_cat = f"[{dest_id}]" if kind == "movie" else str(dest_id)
@@ -714,7 +1113,18 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
                        "movie_properties": ex.get("movie_properties") or "",
                        "rating": ex.get("rating") or 0}
                 changed = False
-                if (ex.get("category_id") or "") != expected_cat:
+                if kind == "movie":
+                    # Filme: corrige só a categoria principal e
+                    # preserva as extras (Top 10 etc.). Episódio
+                    # continua com o id puro, como já é no XUI.
+                    _cat_val, _cat_changed = \
+                        category_value_preserving_extras(
+                            ex.get("category_id"), dest_id)
+                    if _cat_changed:
+                        row["category_id"] = _cat_val
+                        _corr["categoria"] += 1
+                        changed = True
+                elif (ex.get("category_id") or "") != expected_cat:
                     row["category_id"] = expected_cat
                     _corr["categoria"] += 1
                     changed = True
@@ -741,7 +1151,7 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
                     # ids de streams_series (tratado em _correct_series_rows).
                     # Adulto vai para o buquê adulto; se estiver no normal,
                     # sai de lá. Normal no buquê adulto volta para o principal.
-                    _exp_bq = _bq_for(it.group or "Sem categoria")
+                    _exp_bq = _bq_for(it.group or "Sem categoria", _title_of(it))
                     _other_bq = adult_bouquet if _exp_bq == bouquet else bouquet
                     _exp_ids = bq_adult_ids if _exp_bq == adult_bouquet and adult_bouquet else bq_ids
                     _other_ids = bq_ids if _exp_bq == adult_bouquet and adult_bouquet else bq_adult_ids
@@ -897,7 +1307,6 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
         else:
             summary["added_overflow"] += 1
 
-    seen_categories = dict(dest_map)
 
     def _log_item(name, action, episodes=0):
         entry = {"name": name, "action": action}
@@ -934,11 +1343,15 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
         # SEASONS/EPISODES). A correção já criou as linhas das séries da
         # lista; aqui é só o mapa título -> id.
         _series_row_ids: dict = {}
+        _series_row_covers: dict = {}
         if hasattr(target, "series_details"):
             try:
-                _series_row_ids = {k: v["id"] for k, v in target.series_details().items() if v.get("id")}
+                _details_rows = target.series_details()
+                _series_row_ids = {k: v["id"] for k, v in _details_rows.items() if v.get("id")}
+                _series_row_covers = {k: v.get("cover") or "" for k, v in _details_rows.items()}
             except Exception:
                 _series_row_ids = {}
+                _series_row_covers = {}
         for gkey in order:
             if job_id in ABORT_REQUESTS:
                 summary["status"] = "aborted"
@@ -971,7 +1384,11 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
                 _log_item(g["name"], "pulada", len(eps))
             else:
                 if new_items:
-                    _new_ids = target.insert_many([replace(ep, group=dest) for ep in new_items])
+                    _new_ids = target.insert_many([
+                        replace(ep, group=dest,
+                                category_id=(g.get("dest_id")
+                                             if auto_active else None))
+                        for ep in new_items])
                     # Vincula os episódios novos à série em streams_episodes
                     # (é de lá que o XUI tira SEASONS/EPISODES): sem isso a
                     # série nova nasce com 0 temporadas e 0 episódios.
@@ -994,6 +1411,42 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
                                 _corr["episodios"] += target.insert_episode_links(_links)
                             except Exception:
                                 pass
+                    # Logo nas capas: série NOVA entra na fila para
+                    # receber a capa personalizada em segundo plano
+                    # depois da sincronia (gerar capa não trava aqui).
+                    # Banner/vídeo das novidades: série nova ou com
+                    # episódio novo entra na lista (adulto fora).
+                    _want_cover = cover_collector is not None \
+                        and is_new_series
+                    _want_promo = new_items_collector is not None \
+                        and len(new_items_collector) < 500 \
+                        and not dest_adult.get(
+                            g.get("group") or "Sem categoria") \
+                        and normalize_category(dest) \
+                        not in _adult_cat_names \
+                        and skey not in _adult_title_keys
+                    if _want_cover or _want_promo:
+                        _orig_cover = (
+                            _series_row_covers.get(skey)
+                            or (_get_provider_meta().get(skey) or {}).get("cover")
+                            or next((ep.cover or ep.tvg_logo
+                                     for ep in new_items
+                                     if ep.cover or ep.tvg_logo), ""))
+                        if _want_promo:
+                            new_items_collector.append({
+                                "name": g["name"],
+                                "cover": _orig_cover or "",
+                                "category": dest})
+                        _ep_ids = (_new_ids if isinstance(_new_ids, list)
+                                   else [])
+                        if _want_cover and _orig_cover \
+                                and (_sid or _ep_ids):
+                            cover_collector.append({
+                                "kind": "series",
+                                "id": _sid or _ep_ids[0],
+                                "name": g["name"],
+                                "original_url": _orig_cover,
+                                "episode_ids": [] if _sid else _ep_ids})
                     for ep in new_items:
                         existing_eps[_ep_key(ep)] = {"id": None, "source": [ep.url] if ep.url else []}
                 if changed:
@@ -1043,11 +1496,13 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
                 _save("aborted")
                 return summary
             cat_name = item.group or "Sem categoria"
-            dest = seen_categories[cat_name]
+            dest, dest_id = _dest_for(item.name, cat_name)
             existing = index.get(_norm_name(kind, item.name))
             new_links = [item.url] if item.url else []
             if existing is None:
-                new_item = replace(item, group=dest)
+                new_item = replace(
+                    item, group=dest,
+                    category_id=dest_id if auto_active else None)
                 if kind == "movie" and getattr(target, "kind", "") == "xui":
                     # Filme novo já sobe com TMDB/capa/metadados.
                     _tmdb_id, _icon, _props, _rating, _year = enrich_movie(
@@ -1058,8 +1513,34 @@ def run_sync(db, target, m3u: M3UList, kind: str, bouquet: str,
                                        movie_properties=_props, rating=_rating,
                                        year=_year)
                 _new_id = target.insert(new_item)
+                # Logo nas capas: filme NOVO entra na fila para
+                # receber a capa personalizada em segundo plano
+                # depois da sincronia (gerar capa não trava aqui).
+                if cover_collector is not None and kind == "movie" and _new_id:
+                    _orig_cover = new_item.tvg_logo or new_item.cover or ""
+                    if _orig_cover:
+                        cover_collector.append({
+                            "kind": "movie", "id": _new_id,
+                            "name": item.name,
+                            "original_url": _orig_cover,
+                            "episode_ids": []})
+                # Banner/vídeo das novidades: filme novo entra na
+                # lista para gerar em segundo plano depois (adulto
+                # fora do material de divulgação).
+                if new_items_collector is not None \
+                        and kind == "movie" \
+                        and len(new_items_collector) < 500 \
+                        and not dest_adult.get(cat_name) \
+                        and normalize(item.name) \
+                        not in _adult_title_keys:
+                    new_items_collector.append({
+                        "name": item.name,
+                        "cover": new_item.tvg_logo
+                        or new_item.cover or "",
+                        "category": dest})
                 if kind == "movie" and bouquet and _new_id:
-                    if dest_adult.get(cat_name):
+                    if dest_adult.get(cat_name) or \
+                            normalize(item.name) in _adult_title_keys:
                         _new_adult_movie_ids.append(_new_id)
                     else:
                         _new_movie_ids.append(_new_id)
@@ -1172,6 +1653,66 @@ def report_text(summary: dict) -> str:
              f"Quantidade no alvo antes: {summary['target_qty_before']}",
              f"Inseridos: {summary['inserted']} | Atualizados: {summary['updated']} | Pulados: {summary['skipped']}",
              f"Categorias reaproveitadas: {summary['categories_reused']} | Criadas: {summary['categories_created']}"]
+    for _src in summary.get("sources") or []:
+        _metodo = "API" if _src.get("method") == "api" else "M3U"
+        lines.append(
+            f"Fonte {_src.get('index')} ({_metodo}, {_src.get('host') or 'sem host'}): "
+            f"{_src.get('titles', 0)} títulos na fonte, "
+            f"{_src.get('kept_items', 0)} itens entraram na mesclagem, "
+            f"{_src.get('duplicates_skipped', 0)} repetidos ignorados "
+            "por já existirem nas fontes anteriores.")
+    _auto = summary.get("auto_category") or {}
+    if _auto.get("mode") in ("platform", "genre"):
+        _mode_label = ("plataforma" if _auto["mode"] == "platform"
+                       else "gênero")
+        if _auto.get("applied"):
+            lines.append(
+                f"Categorização automática por {_mode_label}: "
+                f"{_auto.get('classified', 0)} títulos "
+                f"classificados em "
+                f"{_auto.get('categories_count', 0)} categorias, "
+                f"{_auto.get('reserve', 0)} na categoria de "
+                f"reserva, {_auto.get('adult_excluded', 0)} "
+                "adultos fora da automação (fluxo manual).")
+            for _cat in _auto.get("categories") or []:
+                lines.append(f"  {_cat['name']}: {_cat['items']}")
+        elif _auto.get("warning"):
+            lines.append(_auto["warning"])
+    _promo = summary.get("promo") or {}
+    if _promo:
+        _label = "filmes" if summary.get("kind") == "movie" \
+            else "séries"
+        if _promo.get("generated"):
+            _parts = []
+            if _promo.get("banner"):
+                _parts.append("banner")
+            if _promo.get("video"):
+                _parts.append("vídeo de apresentação")
+            lines.append(
+                f"Banner/vídeo das novidades de {_label}: "
+                f"{' e '.join(_parts)} gerado(s) com "
+                f"{_promo.get('shown_count', 0)} capa(s) de "
+                f"{_promo.get('new_count', 0)} novidade(s) — "
+                "baixe no bloco Banner e vídeo das novidades "
+                f"da tela de sincronia de {_label}.")
+            if _promo.get("warning"):
+                lines.append(_promo["warning"])
+        elif _promo.get("error"):
+            lines.append(
+                f"Banner/vídeo das novidades de {_label}: não "
+                f"foi possível gerar ({_promo['error']}). A "
+                "sincronia não foi afetada.")
+        elif _promo.get("skipped"):
+            lines.append(
+                f"Banner/vídeo das novidades de {_label}: "
+                f"{_promo['skipped']}")
+        elif _promo.get("job_id"):
+            lines.append(
+                f"Banner/vídeo das novidades de {_label}: "
+                "gerando em segundo plano com "
+                f"{_promo.get('new_count', 0)} novidade(s) — "
+                "acompanhe e baixe no bloco Banner e vídeo das "
+                f"novidades da tela de sincronia de {_label}.")
     if summary["blocked_by_quantity_gate"]:
         lines.append("BLOQUEADO pela trava de quantidade: sem diferença, nada foi alterado.")
     _wiped = summary.get("wiped") or {}

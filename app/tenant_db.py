@@ -318,6 +318,17 @@ class TenantDB:
                               expires_at=exp))
             s.commit()
 
+    def peek_code(self, code):
+        """Panel_id dono do código SEM consumi-lo (ou None se
+        inválido/expirado/usado). O script de conexão usa para
+        buscar a chave pública do painel antes de concluir; quem
+        consome continua sendo o redeem."""
+        with models.session() as s:
+            row = s.get(ConnectCode, code)
+            if not row or row.used or row.expires_at <= utcnow_dt():
+                return None
+            return row.panel_id
+
     def redeem_code(self, code):
         """Consome o código e devolve o panel_id dono dele (ou None).
         O código é único e de uso único: é ele que identifica o painel

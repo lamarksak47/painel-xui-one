@@ -164,6 +164,26 @@ function botStepsHtml(lastStep) {
   ])}</div>`;
 }
 
+
+/* Estado do acesso para gravar as capas na máquina do cliente:
+   chave exclusiva do painel instalada pela conexão automática,
+   senha SSH manual da tela Conexão, pendente (falta rodar o
+   comando / chave removida lá) ou falta configurar. */
+function coverAccessInfo(access) {
+  const mode = (access || {}).mode || 'falta';
+  const key = (access || {}).key || {};
+  if (mode === 'automatica') return { mode, ok: true, pill: 'Capas: conectado pela conexão automática',
+    text: `Acesso às capas <strong>conectado pela conexão automática</strong>: a chave exclusiva deste painel (${esc(key.comment || '')}) está instalada na sua máquina, então as capas são gravadas no seu servidor <strong>sem senha SSH</strong>. Para revogar, apague a linha <strong>${esc(key.comment || '')}</strong> do authorized_keys da sua máquina ou use o botão Revogar chave na tela Conexão.` };
+  if (mode === 'manual') return { mode, ok: true, pill: 'Capas: SSH configurado',
+    text: 'Acesso às capas pelo <strong>SSH manual antigo</strong> que já estava salvo neste painel. Ele continua funcionando até você rodar o comando de conexão automática uma vez na tela Conexão: aí a chave exclusiva deste painel assume e a senha antiga é apagada.' };
+  if (mode === 'pendente') return { mode, ok: false, pill: 'Capas: falta rodar o comando',
+    text: key.status === 'revoked'
+      ? 'A chave de acesso às capas foi <strong>removida da sua máquina</strong> (ou recusada por ela), então a logo nas capas está pausada — a sincronia segue normal sem logo. Para voltar, gere um código na <strong>tela Conexão</strong> e rode o comando de conexão automática uma vez na sua máquina; sua conexão e suas configurações ficam como estão.'
+      : 'Falta instalar o acesso às capas: gere um código na <strong>tela Conexão</strong> e rode o comando de conexão automática <strong>uma vez</strong> na sua máquina. Ele instala a chave exclusiva deste painel sem pedir senha SSH e sem perder sua conexão nem suas configurações. Até lá, a sincronia segue normal, sem aplicar a logo.' };
+  return { mode, ok: false, pill: 'Capas: falta configurar',
+    text: 'Falta o acesso para gravar as capas no seu servidor: rode o <strong>comando de conexão automática</strong> na tela Conexão (ele instala a chave exclusiva deste painel na sua máquina, sem pedir senha SSH). Até lá, a sincronia segue normal, sem aplicar a logo.' };
+}
+
 /* ---------------- Conexão ---------------- */
 async function vConexao() {
   // Em paralelo: antes era um depois do outro, somando o tempo dos dois.
@@ -172,6 +192,7 @@ async function vConexao() {
     api('/api/connection').catch(() => ({}))
   ]);
   const seal = $('#seal-target'); if (seal) seal.textContent = st.target === 'xui' ? 'XUI One (MySQL)' : 'XUI One — conectar abaixo';
+  const coverAccess = coverAccessInfo(conn.cover_access);
   main.innerHTML = `
   <div class="view-head"><span class="badge">Primeiro passo</span>
     <h1>Conectar na máquina do XUI One</h1>
@@ -201,24 +222,29 @@ async function vConexao() {
   ${st.error ? `<p class="note" style="color:var(--red)">${esc(st.error)}</p>` : '<p class="note">O painel conecta direto no banco real do XUI One. Configure a conexão manual ou automática.</p>'}</div>
   <div class="panel"><div class="panel-head"><div class="head-left">
     <span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 1 1 0 10h-2"/><line x1="8" y1="12" x2="16" y2="12"/></svg></span>
-    <div><h2>Conexão automática (código)</h2><p class="sub">O script cria um usuário e uma senha aleatórios, exclusivos dessa conexão</p></div></div>
-    <span class="pill">10 min</span></div>
-  <p class="sub">Gere um código, cole no SSH da máquina do XUI One e a conexão é feita direto. Válido por 10 minutos. Não precisa digitar usuário e senha do banco.</p>
+    <div><h2>Conexão automática (código)</h2><p class="sub">O script cria um usuário e uma senha aleatórios, exclusivos dessa conexão, e instala a chave exclusiva deste painel para as capas</p></div></div>
+    <span class="pill ${coverAccess.ok ? 'ok' : ''}">${esc(coverAccess.pill)}</span></div>
+  <p class="sub">Gere um código, cole no SSH da máquina do XUI One e a conexão é feita direto. Válido por 10 minutos. Não precisa digitar usuário e senha do banco. O mesmo comando instala na sua máquina a <strong>chave exclusiva deste painel</strong>, que é o acesso usado para gravar as capas com a sua logo no seu servidor — sem pedir senha SSH em tela nenhuma. <strong>Já está conectado?</strong> Rode o comando de novo uma vez para ganhar esse acesso: sua conexão e suas configurações do painel ficam como estão, e rodar de novo não duplica nada.</p>
+  <p class="sub">${coverAccess.text}</p>
   <div class="actions"><button class="btn secondary" id="code-gen">Gerar código</button></div>
   <div id="code-out" style="margin-top:12px"></div></div>
   </div>
   <div class="panel" style="margin-top:14px"><div class="panel-head"><div class="head-left">
-    <div><h2>Acesso SSH (para reiniciar servidores)</h2><p class="sub">Opcional. Usado só pelo botão Reiniciar de cada servidor. A senha fica guardada criptografada. Vale só para este painel (${esc(conn.panel_code || '')}) — cada painel tem o seu SSH, um não interfere no outro.</p></div></div>
-    <span class="pill ${conn.has_ssh_password ? 'ok' : ''}">${conn.has_ssh_password ? 'Configurado' : 'Não configurado'}</span></div>
-  <div class="form-grid">
-    <div class="field"><label>Host SSH</label><input id="s-host" type="text" value="${esc(conn.ssh_host || '')}" placeholder="${esc(conn.host || 'IP da máquina do XUI One')}"></div>
-    <div class="field"><label>Usuário SSH</label><input id="s-user" type="text" value="${esc(conn.ssh_user || 'root')}"></div>
-    <div class="field"><label>Porta SSH</label><input id="s-port" type="number" value="${esc(conn.ssh_port || 22)}"></div>
-    <div class="field wide"><label>Senha SSH</label><input id="s-pass" type="password" placeholder="${conn.has_ssh_password ? '•••••• (já salva)' : ''}"></div>
-  </div>
-  <div class="actions"><button class="btn primary" id="s-save">Salvar acesso SSH</button></div>
+    <div><h2>Acesso à sua máquina (capas e reinício)</h2><p class="sub">Sem campo de senha SSH: o acesso é só pela <strong>chave exclusiva deste painel</strong> (${esc(conn.panel_code || '')}), instalada pelo comando de conexão automática acima. É ela que grava as capas com a sua logo e reinicia servidores. Cada painel tem a sua chave, um não interfere no outro.${conn.legacy_ssh_manual ? ' Você ainda tem um <strong>SSH manual antigo</strong> salvo: ele continua valendo até rodar o comando de conexão automática uma vez; aí a senha antiga é apagada.' : ''}</p></div></div>
+    <span class="pill ${coverAccess.ok ? 'ok' : ''}">${esc(coverAccess.pill)}</span></div>
+  <p class="sub">${coverAccess.text}</p>
+  <div class="actions">${(conn.cover_access || {}).key && conn.cover_access.key.status !== 'none' ? '<button class="btn secondary" id="key-revoke">Revogar chave</button>' : ''}</div>
   <div class="msg" id="s-result"></div>
-  <p class="note">Se o host ficar em branco, o painel usa o IP de cada servidor (o principal usa o host do banco). O reinício executa <b>service xuione restart</b> no servidor escolhido, só depois da sua confirmação.</p></div>`;
+  <p class="note">O reinício de servidor executa <b>service xuione restart</b> no servidor escolhido, só depois da sua confirmação, usando essa mesma chave (instalada na máquina principal).</p></div>
+  <div class="panel" style="margin-top:14px"><div class="panel-head"><div class="head-left">
+    <div><h2>Redefinir tudo</h2><p class="sub">Desconecta este painel do seu servidor e apaga <strong>toda a configuração do painel</strong>, como se você entrasse pela primeira vez.</p></div></div>
+    <span class="pill ${(conn.reset || {}).remaining ? '' : 'ok'}">Restam ${(conn.reset || {}).remaining ?? 5} de ${(conn.reset || {}).limit ?? 5} redefinições</span></div>
+  <p class="sub"><strong>Será apagado:</strong> a conexão com o seu XUI, as configurações de sincronia de filmes, séries e canais, as categorias mapeadas, as automáticas, o monitor e os alertas, a logo nas capas, os vínculos do Telegram e os registros do painel. Se der, a chave exclusiva instalada na sua máquina também é removida de lá.</p>
+  <p class="sub"><strong>Não será apagado:</strong> sua conta, seu plano, o vencimento e o login deste painel. Nada é apagado no seu servidor — o painel só desconecta do nosso lado. Depois de redefinir, você conecta de novo como na primeira vez.</p>
+  <p class="sub">Limite de <strong>${(conn.reset || {}).limit ?? 5} redefinições por painel</strong> (você já usou ${(conn.reset || {}).used ?? 0}). Para confirmar, digite <strong>REDEFINIR</strong> abaixo.</p>
+  <div class="form-grid"><div class="field"><label>Digite REDEFINIR para confirmar</label><input id="reset-confirm" type="text" placeholder="REDEFINIR" autocomplete="off"></div></div>
+  <div class="actions"><button class="btn danger" id="reset-all" ${(conn.reset || {}).remaining ? '' : 'disabled'}>Redefinir tudo</button></div>
+  <div class="msg" id="reset-result"></div></div>`;
   const readForm = () => ({ host: $('#c-host').value, port: +$('#c-port').value || 3306, database: $('#c-db').value || 'xui', username: $('#c-user').value, password: $('#c-pass').value });
   const msgBox = $('#c-result');
   $('#c-test').onclick = async () => {
@@ -234,13 +260,30 @@ async function vConexao() {
   };
   $('#code-gen').onclick = async () => {
     const r = await api('/api/connection/code/generate', { method: 'POST' });
-    $('#code-out').innerHTML = `<p>Código: <b style="font-size:20px;letter-spacing:2px">${esc(r.code)}</b> (válido até ${esc(r.expires_at)})</p><p class="sub">No SSH da máquina do XUI One, rode:</p><div class="code-box">${esc(r.command)}</div>`;
+    $('#code-out').innerHTML = `<p>Código: <b style="font-size:20px;letter-spacing:2px">${esc(r.code)}</b> (válido até ${esc(r.expires_at)})</p><p class="sub">No SSH da máquina do XUI One, rode (conecta o banco e instala a chave das capas, sem senha SSH):</p><div class="code-box">${esc(r.command)}</div><p class="sub" style="margin-top:8px">Depois de rodar, volte aqui e confira o selo das capas acima. Já conectado antes? Rodar de novo uma vez só acrescenta o acesso das capas, sem perder nada.</p>`;
   };
-  $('#s-save').onclick = async () => {
+  const revokeBtn = $('#key-revoke');
+  if (revokeBtn) revokeBtn.onclick = async () => {
+    if (!confirm('Revogar a chave exclusiva deste painel? A chave privada guardada aqui é apagada e as capas e o reinício de servidor param de funcionar até rodar o comando de conexão automática de novo. A conexão com o banco não é tocada.')) return;
     const box = $('#s-result');
     try {
-      await api('/api/connection/ssh', { method: 'POST', body: JSON.stringify({ host: $('#s-host').value, user: $('#s-user').value, port: +$('#s-port').value || 22, password: $('#s-pass').value }) });
-      box.className = 'msg show ok'; box.textContent = 'Acesso SSH salvo.';
+      await api('/api/connection/ssh-key/revoke', { method: 'POST', body: '{}' });
+      box.className = 'msg show ok'; box.textContent = 'Chave revogada neste painel.';
+      show('conexao');
+    } catch (e) { box.className = 'msg show err'; box.textContent = e.message; }
+  };
+  $('#reset-all').onclick = async () => {
+    const box = $('#reset-result');
+    if ($('#reset-confirm').value.trim().toUpperCase() !== 'REDEFINIR') {
+      box.className = 'msg show err'; box.textContent = 'Digite REDEFINIR para confirmar.';
+      return;
+    }
+    if (!confirm('Redefinir tudo mesmo? A conexão e todas as configurações deste painel serão apagadas (conta, plano, vencimento e login ficam). Isso não tem volta.')) return;
+    box.className = 'msg show'; box.textContent = 'Redefinindo…';
+    try {
+      const r = await api('/api/connection/reset', { method: 'POST', body: JSON.stringify({ confirm: 'REDEFINIR' }) });
+      box.className = 'msg show ok'; box.textContent = r.message;
+      show('conexao');
     } catch (e) { box.className = 'msg show err'; box.textContent = e.message; }
   };
 }
@@ -358,6 +401,506 @@ function loadWorldMap() {
 function syncKindLabel(k) { return { movie: 'Filmes', series: 'Séries', channel: 'Canais' }[k]; }
 function normCat(s) { return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim(); }
 
+/* Logo nas capas: configuração separada por tipo — a tela de
+   Filmes só mostra/salva a dos filmes e a de Séries só a das
+   séries (logo, canto, tamanho, fundo e liga/desliga próprios).
+   Item novo já entra com a logo na capa; o Refazer aplica nos já
+   cadastrados daquele tipo. */
+function coverLogoHtml(kind) {
+  if (kind === 'channel') return '';
+  const label = kind === 'movie' ? 'filmes' : 'séries';
+  const Label = kind === 'movie' ? 'Filmes' : 'Séries';
+  const other = kind === 'movie' ? 'Séries' : 'Filmes';
+  return `<div class="panel" style="margin-top:14px" id="cl-panel"><h3>Logo nas capas de ${label}</h3>
+    <p class="sub">Configuração só de <strong>${label}</strong> — a de ${other.toLowerCase()} fica na tela de sincronia de ${other}, sem interferir nesta. Envie a sua logo em <strong>PNG com fundo transparente</strong>, escolha o canto, o tamanho e o fundo, e confira na prévia. Com a função ligada, ${label} novos já entram na sincronia com a sua logo na capa. Para os que já estão cadastrados, use <strong>Refazer capas</strong> — roda em segundo plano, com progresso, e a capa original fica guardada para poder voltar. As capas geradas ficam <strong>no seu servidor</strong> (onde está o seu XUI), numa pasta que ele já serve — sem mexer na configuração dele. Como a conexão com o banco não grava arquivo, o acesso para gravar as capas vem do <strong>comando de conexão automática</strong> da tela Conexão, que instala a chave exclusiva deste painel na sua máquina: <strong>sem pedir senha SSH aqui</strong>. Quem já tinha SSH manual salvo continua até reconectar pela chave.</p>
+    <div id="cl-warning"></div>
+    <div class="cover-logo-grid">
+      <div>
+        <div class="cover-logo-row">
+          <label class="select-all"><input type="checkbox" id="cl-enabled"> Ligado para ${Label}</label>
+        </div>
+        <div class="field" style="margin-top:12px"><label>Sua logo de ${label} (PNG transparente, até 2 MB)</label>
+          <input id="cl-file" type="file" accept="image/png,.png">
+          <p class="sub" id="cl-logo-status" style="margin-top:6px">Carregando…</p></div>
+        <div class="field" style="margin-top:12px"><label>Domínio/IP do seu servidor (onde as capas de ${label} vão ficar)</label>
+          <input id="cl-server-url" type="text" placeholder="Ex.: https://seuservidor.com ou http://123.45.67.89:8080">
+          <p class="sub" style="margin-top:6px">É o endereço público do servidor do seu XUI. A capa passa a ser servida por ele, no seu domínio.</p></div>
+        <div class="field" style="margin-top:12px"><label>Acesso para gravar as capas no seu servidor</label>
+          <p class="sub" id="cl-access-status" style="margin-top:6px">Carregando…</p>
+          <div class="actions" style="margin-top:8px"><button type="button" class="btn secondary" id="cl-test">Testar conexão e publicação</button></div>
+          <div id="cl-test-out" style="margin-top:8px"></div>
+          <p class="sub" style="margin-top:6px">O teste conecta na sua máquina com o acesso já configurado, grava uma capa de exemplo na pasta que o seu servidor já serve e confirma que ela abre pelo seu domínio — antes de aplicar em qualquer capa, sem trocar capa nenhuma e sem mexer na configuração do seu servidor.</p></div>
+        <div class="cl-controls">
+          <div class="cl-control-row">
+            <div class="field cl-position-field"><label>Canto da capa</label>
+              <select id="cl-position">
+                <option value="top-left">Superior esquerdo</option>
+                <option value="top-right">Superior direito</option>
+                <option value="bottom-left">Inferior esquerdo</option>
+                <option value="bottom-right">Inferior direito</option>
+              </select></div>
+            <div class="field cl-slider"><label>Tamanho da logo: <b id="cl-size-label">25%</b> da largura da capa</label>
+              <input id="cl-size" type="range" min="5" max="60" step="1" value="25"></div>
+          </div>
+          <div class="cl-control-row">
+            <div class="cl-bg-group">
+              <label class="select-all"><input type="checkbox" id="cl-bg-enabled"> Fundo colorido atrás da logo</label>
+              <div class="field cl-bg-color-field"><label>Cor do fundo</label>
+                <input id="cl-bg-color" type="color" value="#000000"></div>
+            </div>
+            <div class="field cl-slider"><label>Força do fundo: <b id="cl-bg-opacity-label">85%</b></label>
+              <input id="cl-bg-opacity" type="range" min="10" max="100" step="5" value="85"></div>
+          </div>
+        </div>
+        <div class="actions" style="margin-top:14px">
+          <button type="button" class="btn primary" id="cl-save">Salvar logo nas capas de ${label}</button>
+          <button type="button" class="btn secondary" id="cl-redo">Refazer capas de ${label} já cadastrados</button>
+          <button type="button" class="btn secondary" id="cl-restore">Voltar capas originais de ${label}</button>
+          <button type="button" class="btn secondary hidden" id="cl-remove-logo">Remover logo de ${label}</button>
+        </div>
+        <p class="sub" id="cl-counts" style="margin-top:10px"></p>
+        <div class="progress-wrap" id="cl-progress" style="margin-top:10px"><div class="progress-track"><div class="progress-fill" id="cl-fill" style="width:0%"></div></div>
+        <div class="progress-meta" id="cl-meta"></div>
+        <div class="actions" style="margin-top:8px"><button type="button" class="btn secondary hidden" id="cl-abort">Abortar</button></div></div>
+        <div id="cl-out" style="margin-top:10px"></div>
+      </div>
+      <div class="cover-logo-preview">
+        <img id="cl-preview" alt="Prévia da capa com a sua logo">
+        <p class="sub">Prévia com capa de exemplo e a sua logo de verdade. A capa final sai em 600×900.</p>
+      </div>
+    </div></div>`;
+}
+
+async function initCoverLogo(kind) {
+  if (kind === 'channel' || !$('#cl-panel')) return;
+  const label = kind === 'movie' ? 'filmes' : 'séries';
+  const Label = kind === 'movie' ? 'Filmes' : 'Séries';
+  const out = html => { const el = $('#cl-out'); if (el) el.innerHTML = html; };
+  let previewUrl = null;
+  let clTimer = null;
+  const readControls = () => ({
+    kind,
+    enabled: $('#cl-enabled').checked,
+    position: $('#cl-position').value,
+    size_percent: Number($('#cl-size').value),
+    bg_enabled: $('#cl-bg-enabled').checked,
+    bg_color: $('#cl-bg-color').value,
+    bg_opacity: Number($('#cl-bg-opacity').value),
+    server_url: $('#cl-server-url').value.trim()
+  });
+  async function refreshPreview() {
+    try {
+      const r = await fetch('/api/sync/cover-logo/preview', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(readControls())
+      });
+      if (!r.ok) return;
+      const blob = await r.blob();
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewUrl = URL.createObjectURL(blob);
+      const img = $('#cl-preview');
+      if (img) img.src = previewUrl;
+    } catch (e) { /* prévia é só visual; o salvar valida de verdade */ }
+  }
+  function applyStatus(st) {
+    const c = st.config || {};
+    $('#cl-enabled').checked = !!c.enabled;
+    $('#cl-position').value = c.position || 'bottom-right';
+    $('#cl-size').value = c.size_percent || 25;
+    $('#cl-size-label').textContent = (c.size_percent || 25) + '%';
+    $('#cl-bg-enabled').checked = !!c.bg_enabled;
+    $('#cl-bg-color').value = c.bg_color || '#000000';
+    $('#cl-bg-opacity').value = c.bg_opacity || 85;
+    $('#cl-bg-opacity-label').textContent = (c.bg_opacity || 85) + '%';
+    $('#cl-server-url').value = c.server_url || '';
+    const access = coverAccessInfo(st.access);
+    $('#cl-access-status').innerHTML = access.text;
+    const warn = [];
+    if (!access.ok) warn.push('o <strong>acesso para gravar as capas</strong> no seu servidor (veja abaixo)');
+    if (!c.server_url) warn.push('o <strong>domínio/IP do seu servidor</strong> ainda não foi informado abaixo');
+    $('#cl-warning').innerHTML = warn.length
+      ? `<div class="msg show warn">Para a logo nas capas de ${label} funcionar, falta: ${warn.join(' e ')}. As capas ficam no seu servidor, então sem isso a sincronia segue normal, mas sem aplicar a logo.</div>`
+      : '';
+    $('#cl-logo-status').innerHTML = c.has_logo
+      ? `Logo de ${label} enviada (${c.logo_width}×${c.logo_height}). Para trocar, escolha outro PNG — as capas novas de ${label} já usam a logo nova; use Refazer capas para atualizar as antigas.`
+      : `Nenhuma logo de ${label} enviada ainda. Escolha o PNG transparente da sua marca.`;
+    $('#cl-remove-logo').classList.toggle('hidden', !c.has_logo);
+    const parts = [];
+    if (st.applied) parts.push(`<b>${st.applied}</b> capa(s) de ${label} já com a sua logo`);
+    if (st.pending) parts.push(`<b>${st.pending}</b> de ${label} na fila para aplicar`);
+    $('#cl-counts').innerHTML = parts.join(' · ');
+    refreshPreview();
+    const job = st.latest_job;
+    if (job && job.status === 'running') pollCoverLogo(job.id);
+  }
+  function renderJob(job) {
+    const s = job.summary_parsed || JSON.parse(job.summary || '{}');
+    const pw = $('#cl-progress');
+    if (!pw) return;
+    pw.classList.add('show');
+    $('#cl-fill').style.width = (s.percent || 0) + '%';
+    const phase = { preparando: 'Preparando', gerando: 'Gerando capas', restaurando: 'Voltando capas originais', concluido: 'Concluído', abortado: 'Abortado' }[s.phase] || 'Trabalhando';
+    $('#cl-meta').innerHTML = `<span><b>${phase}</b></span>` +
+      (s.total ? `<span><b>${s.processed || 0}</b> / ${s.total} (${s.percent || 0}%)</span>` : '') +
+      (s.mode === 'restore'
+        ? `<span><b>${s.restored || 0}</b> originais restauradas</span>`
+        : `<span><b>${s.generated || 0}</b> personalizadas</span><span><b>${s.already || 0}</b> já estavam com a logo</span><span><b>${s.skipped || 0}</b> puladas</span><span><b>${s.failed || 0}</b> falhas</span>`);
+    $('#cl-abort').classList.toggle('hidden', job.status !== 'running');
+  }
+  function pollCoverLogo(jobId) {
+    if (clTimer) clearInterval(clTimer);
+    $('#cl-abort').onclick = async () => {
+      if (!confirm('Abortar o trabalho de logo nas capas? O que já foi feito fica como está.')) return;
+      try { await api('/api/jobs/' + jobId + '/abort', { method: 'POST', body: '{}' }); out('<p class="sub">Abortando…</p>'); }
+      catch (e) { out(`<div class="msg show err">${esc(e.message)}</div>`); }
+    };
+    let fails = 0;
+    clTimer = setInterval(async () => {
+      try {
+        const job = await api('/api/jobs/' + jobId);
+        fails = 0;
+        renderJob(job);
+        if (['done', 'error', 'aborted'].includes(job.status)) {
+          clearInterval(clTimer); clTimer = null;
+          const s = JSON.parse(job.summary || '{}');
+          out(job.status === 'done'
+            ? `<div class="msg show ok">${esc((s.details || ['Trabalho concluído.'])[0])}</div>`
+            : `<div class="msg show ${job.status === 'aborted' ? 'warn' : 'err'}">${esc((s.details || ['Trabalho interrompido.'])[0])}</div>`);
+          try { applyStatus(await api('/api/sync/cover-logo?kind=' + kind)); } catch (e) { /* mantém a tela */ }
+        }
+      } catch (e) {
+        if (++fails >= 5) { clearInterval(clTimer); clTimer = null; }
+      }
+    }, 2000);
+  }
+  ['cl-position', 'cl-bg-enabled', 'cl-bg-color'].forEach(id => {
+    $('#' + id).addEventListener('change', refreshPreview);
+  });
+  $('#cl-size').addEventListener('input', () => {
+    $('#cl-size-label').textContent = $('#cl-size').value + '%';
+    refreshPreview();
+  });
+  $('#cl-bg-opacity').addEventListener('input', () => {
+    $('#cl-bg-opacity-label').textContent = $('#cl-bg-opacity').value + '%';
+    refreshPreview();
+  });
+  $('#cl-file').addEventListener('change', () => {
+    const file = $('#cl-file').files[0];
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      out('<div class="msg show err">A logo passa de 2 MB. Envie um PNG menor.</div>');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      out('<p class="sub">Enviando a logo…</p>');
+      try {
+        const st = await api('/api/sync/cover-logo/logo', {
+          method: 'POST', body: JSON.stringify({ kind, data_base64: reader.result })
+        });
+        applyStatus(st);
+        out(`<div class="msg show ok">Logo de ${label} enviada! Confira a prévia, ligue para ${Label} e clique em Salvar logo nas capas de ${label}.</div>`);
+      } catch (e) { out(`<div class="msg show err">${esc(e.message)}</div>`); }
+    };
+    reader.readAsDataURL(file);
+  });
+  $('#cl-test').onclick = async () => {
+    const box = $('#cl-test-out');
+    box.innerHTML = '<p class="sub">Testando a publicação no seu servidor…</p>';
+    try {
+      const r = await api('/api/sync/cover-logo/test', {
+        method: 'POST',
+        body: JSON.stringify({ kind, server_url: $('#cl-server-url').value.trim() })
+      });
+      box.innerHTML = `<div class="msg show ok">${esc(r.message)}<br>Pasta das capas: <strong>${esc(r.remote_dir)}</strong> · endereço: <strong>${esc(r.base_url)}</strong></div>`;
+      try { applyStatus(await api('/api/sync/cover-logo?kind=' + kind)); } catch (e) { /* mantém a tela */ }
+    } catch (e) {
+      box.innerHTML = `<div class="msg show err">${esc(e.message)}</div>`;
+      try { applyStatus(await api('/api/sync/cover-logo?kind=' + kind)); } catch (e2) { /* mantém a tela */ }
+    }
+  };
+  $('#cl-save').onclick = async () => {
+    try {
+      const st = await api('/api/sync/cover-logo/config', {
+        method: 'POST', body: JSON.stringify(readControls())
+      });
+      applyStatus(st);
+      const c = st.config;
+      out(`<div class="msg show ok">Salvo! A logo nas capas de ${label} está ${c.enabled ? 'ligada' : 'desligada'}. ${Label} novos já entram com a logo na próxima sincronia.</div>`);
+    } catch (e) { out(`<div class="msg show err">${esc(e.message)}</div>`); }
+  };
+  $('#cl-remove-logo').onclick = async () => {
+    if (!confirm(`Remover a logo de ${label} e desligar a função só para ${Label}? As capas já geradas continuam como estão.`)) return;
+    try {
+      applyStatus(await api('/api/sync/cover-logo/logo/remove', { method: 'POST', body: JSON.stringify({ kind }) }));
+      out(`<div class="msg show ok">Logo de ${label} removida e função desligada para ${Label}.</div>`);
+    } catch (e) { out(`<div class="msg show err">${esc(e.message)}</div>`); }
+  };
+  const startJob = async mode => {
+    try {
+      // Salva os ajustes da tela antes, para o trabalho usar
+      // exatamente o que está na prévia.
+      if (mode === 'redo') {
+        await api('/api/sync/cover-logo/config', {
+          method: 'POST', body: JSON.stringify(readControls())
+        });
+      }
+      const r = await api('/api/sync/cover-logo/start', {
+        method: 'POST', body: JSON.stringify({ kind, mode })
+      });
+      out(`<p class="sub">${mode === 'restore' ? 'Voltando as capas originais' : 'Refazendo as capas'} de ${label} em segundo plano — pode sair da tela e voltar, o progresso fica aqui.</p>`);
+      pollCoverLogo(r.job_id);
+    } catch (e) { if (!e.cancelled) out(`<div class="msg show err">${esc(e.message)}</div>`); }
+  };
+  $('#cl-redo').onclick = () => {
+    if (!confirm(`Refazer as capas de todos os ${label} já cadastrados com a logo atual? Roda em segundo plano, com progresso, e a capa original de cada um fica guardada para poder voltar.`)) return;
+    startJob('redo');
+  };
+  $('#cl-restore').onclick = () => {
+    if (!confirm(`Voltar as capas originais de ${label}? Só volta quem teve a capa personalizada por aqui.`)) return;
+    startJob('restore');
+  };
+  try {
+    applyStatus(await api('/api/sync/cover-logo?kind=' + kind));
+  } catch (e) {
+    out(`<div class="msg show err">${esc(e.message)}</div>`);
+  }
+}
+
+/* Top 10 automático: categoria especial com os mais populares
+   do momento que já existem no catálogo, configurada separada
+   por tipo — a tela de Filmes só liga/desliga o Top 10 Filmes e
+   a de Séries só o Top 10 Séries. Atualiza ao fim de cada
+   sincronia daquele tipo (manual e automática) e pelo botão
+   Atualizar agora, em segundo plano. */
+function top10Html(kind) {
+  if (kind === 'channel') return '';
+  const label = kind === 'movie' ? 'filmes' : 'séries';
+  const Label = kind === 'movie' ? 'Filmes' : 'Séries';
+  const other = kind === 'movie' ? 'Séries' : 'Filmes';
+  return `<div class="panel" style="margin-top:14px" id="t10-panel"><h3>Categoria automática Top 10 ${Label}</h3>
+    <p class="sub">Configuração só de <strong>${label}</strong> — a de ${other.toLowerCase()} fica na tela de sincronia de ${other}, sem interferir nesta. Com a função ligada, o painel mantém no seu XUI a categoria <strong>“Top 10 ${Label}”</strong> com os 10 ${label} mais populares do momento (ranking de popularidade do TMDB) <strong>que já existem no seu catálogo</strong>, na ordem do ranking. Nada é duplicado: são os mesmos ${label}, que continuam também nas categorias originais deles. Conteúdo adulto não entra, e ${kind === 'movie' ? 'filme' : 'série'} sem identificação do TMDB também não — rode a Correção TMDB para identificar o catálogo. A categoria é atualizada sozinha ao fim de cada sincronia de ${label} (manual e automática), em segundo plano, sem travar a sincronia.</p>
+    <p class="sub">Ao <strong>desligar</strong>, a categoria “Top 10 ${Label}” é <strong>esvaziada</strong> e fica vazia no XUI: nenhum ${kind === 'movie' ? 'filme' : 'série'} é apagado e a categoria original de cada um não muda. A categoria é gerenciada pelo painel — ${label} colocados nela à mão saem na próxima atualização.</p>
+    <div class="cover-logo-row" style="margin-top:10px">
+      <label class="select-all"><input type="checkbox" id="t10-enabled"> Ligado para ${Label} — manter a categoria “Top 10 ${Label}” atualizada</label>
+    </div>
+    <div class="actions" style="margin-top:12px">
+      <button type="button" class="btn primary" id="t10-save">Salvar Top 10 de ${label}</button>
+      <button type="button" class="btn secondary" id="t10-refresh">Atualizar agora</button>
+    </div>
+    <div id="t10-status" style="margin-top:10px"></div>
+    <div id="t10-out" style="margin-top:10px"></div>
+  </div>`;
+}
+
+async function initTop10(kind) {
+  if (kind === 'channel' || !$('#t10-panel')) return;
+  const label = kind === 'movie' ? 'filmes' : 'séries';
+  const out = html => { const el = $('#t10-out'); if (el) el.innerHTML = html; };
+  let t10Timer = null;
+  function applyStatus(st) {
+    const c = st.config || {};
+    $('#t10-enabled').checked = !!c.enabled;
+    $('#t10-refresh').disabled = !c.enabled;
+    const parts = [];
+    if (c.enabled && c.last_items && c.last_items.length) {
+      parts.push(`<p class="sub"><strong>Top 10 de ${label} agora</strong>${c.last_run ? ` (atualizado em ${esc(c.last_run)})` : ''}:</p>` +
+        '<ol style="margin:6px 0 0 18px">' +
+        c.last_items.map(it => `<li>${esc(it.name)}</li>`).join('') + '</ol>');
+      if (c.order_supported === false) {
+        parts.push('<p class="sub" style="margin-top:6px">Neste XUI a categoria existe, mas a ordem dos itens dentro dela é a padrão do servidor (não foi encontrada a coluna de ordem dos itens).</p>');
+      }
+    } else if (c.enabled) {
+      parts.push(`<p class="sub">Ligado — a categoria “Top 10 ${kind === 'movie' ? 'Filmes' : 'Séries'}” é montada ao salvar, ao clicar em Atualizar agora e ao fim de cada sincronia de ${label}.</p>`);
+    } else {
+      parts.push('<p class="sub">Desligado — a categoria fica vazia e nada é atualizado.</p>');
+    }
+    if (c.last_error) {
+      parts.push(`<div class="msg show warn" style="margin-top:8px">${esc(c.last_error)}</div>`);
+    }
+    $('#t10-status').innerHTML = parts.join('');
+    const job = st.latest_job;
+    if (job && job.status === 'running') pollTop10(job.id);
+  }
+  function pollTop10(jobId) {
+    if (t10Timer) clearInterval(t10Timer);
+    let fails = 0;
+    t10Timer = setInterval(async () => {
+      try {
+        const job = await api('/api/jobs/' + jobId);
+        fails = 0;
+        if (['done', 'error', 'aborted'].includes(job.status)) {
+          clearInterval(t10Timer); t10Timer = null;
+          const s = JSON.parse(job.summary || '{}');
+          out(`<div class="msg show ${job.status === 'done' ? 'ok' : (job.status === 'aborted' ? 'warn' : 'err')}">${esc((s.details || ['Trabalho concluído.'])[0])}</div>`);
+          try { applyStatus(await api('/api/sync/top10?kind=' + kind)); } catch (e) { /* mantém a tela */ }
+        }
+      } catch (e) {
+        if (++fails >= 5) { clearInterval(t10Timer); t10Timer = null; }
+      }
+    }, 2000);
+  }
+  $('#t10-save').onclick = async () => {
+    const enabled = $('#t10-enabled').checked;
+    try {
+      const st = await api('/api/sync/top10/config', {
+        method: 'POST', body: JSON.stringify({ kind, enabled })
+      });
+      applyStatus(st);
+      out(`<p class="sub">Salvo! O Top 10 de ${label} está ${enabled ? 'ligado — montando a categoria em segundo plano…' : 'desligado — esvaziando a categoria em segundo plano…'}</p>`);
+      if (st.job_id) pollTop10(st.job_id);
+    } catch (e) { out(`<div class="msg show err">${esc(e.message)}</div>`); }
+  };
+  $('#t10-refresh').onclick = async () => {
+    try {
+      const r = await api('/api/sync/top10/start', {
+        method: 'POST', body: JSON.stringify({ kind })
+      });
+      out(`<p class="sub">Atualizando o Top 10 de ${label} em segundo plano — pode sair da tela e voltar.</p>`);
+      pollTop10(r.job_id);
+    } catch (e) { if (!e.cancelled) out(`<div class="msg show err">${esc(e.message)}</div>`); }
+  };
+  try {
+    applyStatus(await api('/api/sync/top10?kind=' + kind));
+  } catch (e) {
+    out(`<div class="msg show err">${esc(e.message)}</div>`);
+  }
+}
+
+/* Banner e vídeo das novidades: material de divulgação gerado
+   ao fim da sincronia daquele tipo (manual e automática) quando
+   entra novidade, configurado separado por tipo — a tela de
+   Filmes só liga/desliga o banner e o vídeo dos filmes e a de
+   Séries só os das séries. A última geração fica visível no
+   bloco, com baixar banner e baixar vídeo, e o histórico guarda
+   as últimas gerações daquele tipo. */
+function promoHtml(kind) {
+  if (kind === 'channel') return '';
+  const label = kind === 'movie' ? 'filmes' : 'séries';
+  const Label = kind === 'movie' ? 'Filmes' : 'Séries';
+  const other = kind === 'movie' ? 'Séries' : 'Filmes';
+  return `<div class="panel" style="margin-top:14px" id="promo-panel"><h3>Banner e vídeo das novidades de ${label}</h3>
+    <p class="sub">Configuração só de <strong>${label}</strong> — a de ${other.toLowerCase()} fica na tela de sincronia de ${other}, sem interferir nesta. Com as opções ligadas, ao fim de cada sincronia de ${label} (manual e automática) que trouxer novidade, o painel gera em segundo plano um <strong>banner pronto para divulgar</strong> e/ou um <strong>vídeo curto de apresentação</strong> com as capas novas, o título e a data — com a sua logo daquele tipo, se houver logo configurada no bloco Logo nas capas. <strong>Sem novidade, nada é gerado.</strong> Conteúdo adulto fica fora do material. Quando entram muitos de uma vez, o banner e o vídeo mostram as <strong>12 primeiras novidades que entraram</strong> e a contagem total aparece no material. A geração não trava a sincronia, e o material fica aqui para você baixar e divulgar onde quiser. Ficam guardadas as <strong>últimas 5 gerações</strong> de ${label}; as mais antigas são apagadas.</p>
+    <div class="cover-logo-row" style="margin-top:10px">
+      <label class="select-all"><input type="checkbox" id="promo-banner"> Gerar banner das novidades de ${label}</label>
+      <label class="select-all"><input type="checkbox" id="promo-video"> Gerar vídeo de apresentação das novidades de ${label}</label>
+    </div>
+    <div class="actions" style="margin-top:12px">
+      <button type="button" class="btn primary" id="promo-save">Salvar banner e vídeo de ${label}</button>
+    </div>
+    <div id="promo-status" style="margin-top:10px"></div>
+    <div id="promo-out" style="margin-top:10px"></div>
+  </div>`;
+}
+
+async function initPromo(kind) {
+  if (kind === 'channel' || !$('#promo-panel')) return;
+  const label = kind === 'movie' ? 'filmes' : 'séries';
+  const out = html => { const el = $('#promo-out'); if (el) el.innerHTML = html; };
+  let promoTimer = null;
+  const sizeText = bytes => {
+    if (!bytes) return '';
+    return bytes >= 1024 * 1024
+      ? ` (${(bytes / 1024 / 1024).toFixed(1).replace('.', ',')} MB)`
+      : ` (${Math.max(1, Math.round(bytes / 1024))} KB)`;
+  };
+  const phaseText = s => ({
+    aguardando: 'aguardando a vez para gerar…',
+    baixando_capas: 'baixando as capas das novidades…',
+    gerando_banner: 'gerando o banner…',
+    gerando_video: 'gerando o vídeo de apresentação…',
+    concluido: 'concluindo…'
+  }[s.phase] || 'gerando em segundo plano…');
+  function historyHtml(st) {
+    const hist = st.history || [];
+    if (!hist.length) {
+      return `<p class="sub">Nenhuma geração ainda — o banner e o vídeo aparecem aqui depois da primeira sincronia de ${label} com novidade, com as opções ligadas e salvas.</p>`;
+    }
+    const latest = hist[0];
+    const parts = [];
+    parts.push(`<p class="sub"><strong>Última geração</strong> — ${esc(latest.created_at)} · ${latest.new_count} novidade(s), ${latest.shown_count} capa(s) mostrada(s)${latest.warning ? ` · ${esc(latest.warning)}` : ''}</p>`);
+    parts.push('<div class="promo-latest">');
+    if (latest.banner) {
+      parts.push(`<div class="promo-media"><img src="${esc(latest.banner.view_url)}" alt="Banner das novidades de ${label}"><div class="actions" style="margin-top:8px"><a class="btn primary" href="${esc(latest.banner.download_url)}" download>Baixar banner${sizeText(latest.banner.size)}</a></div></div>`);
+    }
+    if (latest.video) {
+      parts.push(`<div class="promo-media"><video controls preload="metadata" src="${esc(latest.video.view_url)}"></video><div class="actions" style="margin-top:8px"><a class="btn primary" href="${esc(latest.video.download_url)}" download>Baixar vídeo${sizeText(latest.video.size)}</a></div></div>`);
+    }
+    parts.push('</div>');
+    if (latest.titles && latest.titles.length) {
+      parts.push(`<p class="sub" style="margin-top:8px">Capas mostradas: ${latest.titles.map(t => esc(t)).join(' · ')}</p>`);
+    }
+    if (hist.length > 1) {
+      parts.push('<p class="sub" style="margin-top:12px"><strong>Gerações anteriores</strong> (ficam as últimas 5):</p>');
+      parts.push('<div class="promo-history">' + hist.slice(1).map(h => {
+        const links = [];
+        if (h.banner) links.push(`<a href="${esc(h.banner.download_url)}" download>banner${sizeText(h.banner.size)}</a>`);
+        if (h.video) links.push(`<a href="${esc(h.video.download_url)}" download>vídeo${sizeText(h.video.size)}</a>`);
+        return `<div class="promo-history-row"><span>${esc(h.created_at)} · ${h.new_count} novidade(s)</span><span>${links.join(' · ')}</span></div>`;
+      }).join('') + '</div>');
+    }
+    return parts.join('');
+  }
+  function applyStatus(st) {
+    const c = st.config || {};
+    $('#promo-banner').checked = !!c.banner_enabled;
+    $('#promo-video').checked = !!c.video_enabled;
+    const parts = [];
+    const job = st.latest_job;
+    if (job && job.status === 'running') {
+      const s = job.summary_parsed || {};
+      parts.push(`<div class="msg show warn">Gerando o material das novidades de ${label} em segundo plano — ${esc(phaseText(s))}${s.percent ? ` (${s.percent}%)` : ''} Pode sair da tela e voltar.</div>`);
+      pollPromo();
+    }
+    if (c.last_error) {
+      parts.push(`<div class="msg show warn" style="margin-top:8px">${esc(c.last_error)}</div>`);
+    }
+    parts.push(`<div style="margin-top:10px">${historyHtml(st)}</div>`);
+    $('#promo-status').innerHTML = parts.join('');
+  }
+  function pollPromo() {
+    if (promoTimer) return;
+    let fails = 0;
+    promoTimer = setInterval(async () => {
+      try {
+        const st = await api('/api/sync/promo?kind=' + kind);
+        fails = 0;
+        if (!st.latest_job || st.latest_job.status !== 'running') {
+          clearInterval(promoTimer); promoTimer = null;
+          const job = st.latest_job;
+          const s = (job && job.summary_parsed) || {};
+          if (job && (s.details || []).length) {
+            out(`<div class="msg show ${job.status === 'done' ? 'ok' : (job.status === 'aborted' ? 'warn' : 'err')}">${esc(s.details[0])}</div>`);
+          }
+        }
+        applyStatus(st);
+      } catch (e) {
+        if (++fails >= 5) { clearInterval(promoTimer); promoTimer = null; }
+      }
+    }, 2500);
+  }
+  $('#promo-save').onclick = async () => {
+    try {
+      const st = await api('/api/sync/promo/config', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind,
+          banner_enabled: $('#promo-banner').checked,
+          video_enabled: $('#promo-video').checked
+        })
+      });
+      applyStatus(st);
+      const c = st.config || {};
+      out(`<p class="sub">Salvo! Banner de ${label} ${c.banner_enabled ? 'ligado' : 'desligado'}, vídeo de ${label} ${c.video_enabled ? 'ligado' : 'desligado'} — vale a partir da próxima sincronia de ${label} com novidade.</p>`);
+    } catch (e) { out(`<div class="msg show err">${esc(e.message)}</div>`); }
+  };
+  try {
+    applyStatus(await api('/api/sync/promo?kind=' + kind));
+  } catch (e) {
+    out(`<div class="msg show err">${esc(e.message)}</div>`);
+  }
+}
+
 async function vSync(kind) {
   // Buquês + configuração salva em paralelo (antes era um depois do
   // outro, somando o tempo dos dois antes de mostrar a tela).
@@ -371,33 +914,61 @@ async function vSync(kind) {
   const tgCfg = tg0 || { enabled: {}, central: null, destinations: null };
   let tgEnabled = { ...(tgCfg.enabled || {}) };
   state.sync = state.sync || {};
-  const S = state.sync[kind] = { url: cfg0?.url || '', data: null, mappings: { ...(cfg0?.mappings || {}) }, selected: new Set(cfg0?.selected || []), bouquet: cfg0?.bouquet || '', source: cfg0?.source || 'm3u', adult: { ...(cfg0?.adult || {}) }, adultBouquet: cfg0?.adult_bouquet || '', xuiAdult: {}, mode: cfg0?.mode === 'fresh' ? 'fresh' : 'update' };
+  const S = state.sync[kind] = { url: cfg0?.url || '', data: null, mappings: { ...(cfg0?.mappings || {}) }, selected: new Set(cfg0?.selected || []), bouquet: cfg0?.bouquet || '', source: cfg0?.source || 'm3u', adult: { ...(cfg0?.adult || {}) }, adultBouquet: cfg0?.adult_bouquet || '', xuiAdult: {}, mode: cfg0?.mode === 'fresh' ? 'fresh' : 'update', categoryMode: ['platform', 'genre'].includes(cfg0?.category_mode) ? cfg0.category_mode : 'manual' };
+  // Fontes em ordem de prioridade (Filmes/Séries): configuração
+  // antiga de fonte única vira a Fonte 1, sem reconfigurar nada.
+  S.sources = (Array.isArray(cfg0?.sources) && cfg0.sources.length)
+    ? cfg0.sources.map(s => ({ url: s.url || '', source: s.source === 'api' ? 'api' : 'm3u' }))
+    : [{ url: S.url, source: S.source }];
+  S.url = S.sources[0].url; S.source = S.sources[0].source;
+  const multiSource = kind !== 'channel';
   const adultBqs = (bq.bouquets || []).filter(x => /\+18/.test(x));
   if (!S.adultBouquet) S.adultBouquet = adultBqs.find(x => kind === 'movie' ? /filme/i.test(x) : /s[eé]rie/i.test(x)) || '';
   main.innerHTML = `
-  <div class="view-head"><span class="badge">Passo 1 · Ler o link</span>
+  <div class="view-head"><span class="badge">Passo 1 · ${multiSource ? 'Ler os links das fontes' : 'Ler o link'}</span>
     <h1>Sincronia — ${syncKindLabel(kind)}</h1>
-    <p>Cole o link da lista M3U e clique em <strong>Ler link</strong>. Depois escolha, categoria por categoria, para onde vai cada conteúdo no XUI One, escolha o buquê e o modo da sincronia e clique em <strong>Iniciar sincronia</strong>. A configuração é feita uma só vez e fica salva — só precisa refazer se o link mudar.</p></div>
-  ${stepsHtml(['Cole o link M3U e clique em Ler link.', 'Marque as categorias e escolha, em cada linha, a categoria do XUI One para onde vai o conteúdo.', 'Escolha o buquê e o modo da sincronia (atualização ou do zero).', 'Salve a configuração e clique em Iniciar sincronia.'])}
+    ${multiSource
+      ? `<p>Cole o link da <strong>Fonte 1</strong> e, se quiser, adicione mais fontes em ordem de prioridade. Clique em <strong>Ler links</strong> para ver a prévia da mesclagem, escolha categoria por categoria para onde vai cada conteúdo no XUI One, o buquê e o modo, e clique em <strong>Iniciar sincronia</strong>. A configuração fica salva — quem usa uma fonte só continua igual.</p>`
+      : `<p>Cole o link da lista M3U e clique em <strong>Ler link</strong>. Depois escolha, categoria por categoria, para onde vai cada conteúdo no XUI One, escolha o buquê e o modo da sincronia e clique em <strong>Iniciar sincronia</strong>. A configuração é feita uma só vez e fica salva — só precisa refazer se o link mudar.</p>`}</div>
+  ${stepsHtml(multiSource
+    ? ['Cole os links das fontes em ordem de prioridade e clique em Ler links.', 'Confira a prévia da mesclagem e marque as categorias, escolhendo em cada linha a categoria do XUI One.', 'Escolha o buquê e o modo da sincronia (atualização ou do zero).', 'Salve a configuração e clique em Iniciar sincronia.']
+    : ['Cole o link M3U e clique em Ler link.', 'Marque as categorias e escolha, em cada linha, a categoria do XUI One para onde vai o conteúdo.', 'Escolha o buquê e o modo da sincronia (atualização ou do zero).', 'Salve a configuração e clique em Iniciar sincronia.'])}
   <div class="panel"><div class="panel-head"><div class="head-left">
     <span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></span>
-    <div><h2>Passo 1 — Ler o link M3U</h2><p class="sub">Somente por link, sem enviar arquivo</p></div></div>
+    <div><h2>Passo 1 — ${multiSource ? 'Fontes em ordem de prioridade' : 'Ler o link M3U'}</h2><p class="sub">Somente por link, sem enviar arquivo</p></div></div>
     <span class="pill">${syncKindLabel(kind)}</span></div>
+    ${multiSource ? `
+    <div id="sync-sources"></div>
+    <div class="actions" style="margin-top:10px"><button type="button" class="btn secondary" id="source-add">+ Adicionar fonte</button></div>
+    <div class="merge-note">
+      <p><strong>Como a mesclagem funciona:</strong> a <strong>Fonte 1 tem prioridade total</strong> e entra inteira. Cada fonte seguinte só adiciona o que ainda <strong>não existe nas anteriores</strong>, comparando pelo nome sem acento, sem diferença de maiúsculas e sem a marca de qualidade — o mesmo ${kind === 'movie' ? 'filme' : 'título'} em Full HD, 4K ou cinema conta como o mesmo item aqui, e fica a versão da fonte de maior prioridade. O ano, quando informado, diferencia títulos iguais.${kind === 'series' ? ' Em séries a comparação é episódio a episódio: episódio novo de série que já veio da Fonte 1 entra normalmente.' : ''}</p>
+      <p>Em cada fonte você escolhe o método: baixar a lista M3U completa ou ir via API do provedor (mesmo link, item por item; em séries os episódios são buscados na hora da sincronia). Se uma fonte falhar ao ler ou sincronizar, o processo para com erro claro, <strong>nada é apagado</strong> e a lista antiga não é usada no lugar. A sincronia automática usa as mesmas fontes salvas.</p>
+    </div>` : `
     <div class="field"><label>Link da lista M3U</label><input id="m3u-url" type="url" placeholder="https://exemplo.com/lista.m3u" value="${esc(S.url)}"></div>
     <div class="field"><label>Como quer sincronizar?</label>
       <div class="chips" id="sync-source">
         <button type="button" class="chip ${S.source === 'm3u' ? 'active' : ''}" data-source="m3u">Baixar a lista M3U completa</button>
         <button type="button" class="chip ${S.source === 'api' ? 'active' : ''}" data-source="api">Via API do provedor (item por item)</button>
       </div>
-      <p class="sub" style="margin-top:6px">Via API, o painel usa o mesmo link (host, usuário e senha) e puxa os itens um por um pela API do provedor, sem baixar a lista inteira. Em séries, os episódios são buscados na hora da sincronia.</p></div>
-    <div class="actions"><button class="btn primary" id="m3u-read">Ler link</button>
+      <p class="sub" style="margin-top:6px">Via API, o painel usa o mesmo link (host, usuário e senha) e puxa os itens um por um pela API do provedor, sem baixar a lista inteira. Em séries, os episódios são buscados na hora da sincronia.</p></div>`}
+    <div class="actions"><button class="btn primary" id="m3u-read">${multiSource ? 'Ler links' : 'Ler link'}</button>
     <button class="btn secondary" id="cfg-load">Carregar configuração salva</button></div>
-    ${cfg0 ? `<p class="note" style="margin-top:10px">Configuração salva encontrada para este link — ao ler o link, as categorias, o buquê e o mapeamento já vêm preenchidos.</p>` : `<p class="note" style="margin-top:10px">Ainda não há configuração salva para ${syncKindLabel(kind).toLowerCase()} — ela será criada na primeira sincronia.</p>`}
+    ${cfg0 ? `<p class="note" style="margin-top:10px">Configuração salva encontrada — ao ler ${multiSource ? 'os links' : 'o link'}, as categorias, o buquê e o mapeamento já vêm preenchidos.</p>` : `<p class="note" style="margin-top:10px">Ainda não há configuração salva para ${syncKindLabel(kind).toLowerCase()} — ela será criada na primeira sincronia.</p>`}
     <div id="m3u-out" style="margin-top:14px"></div></div>
   <div class="panel" style="margin-top:14px"><div class="panel-head"><div class="head-left">
     <span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></span>
     <div><h2>Passo 2 — Categorias e buquê</h2><p class="sub">Marque as categorias e, em cada linha, escolha a categoria do XUI One</p></div></div></div>
-    <div id="map-wrap"><div class="empty">Leia o link primeiro para ver as categorias da lista.</div></div>
+    ${kind !== 'channel' ? `<div class="panel" style="margin-bottom:14px" id="cat-mode-panel"><h3>Como categorizar ${kind === 'movie' ? 'os filmes' : 'as séries'}</h3>
+      <p class="sub">Configuração só de <strong>${kind === 'movie' ? 'filmes' : 'séries'}</strong> — a de ${kind === 'movie' ? 'séries' : 'filmes'} fica na outra tela, sem interferir nesta. As categorias marcadas na tabela abaixo continuam definindo <strong>o que entra</strong> na sincronia; aqui você escolhe <strong>para qual categoria</strong> cada título vai.</p>
+      <div class="chips" id="sync-category-mode" style="margin-top:10px">
+        <button type="button" class="chip" data-cat-mode="manual">Padrão — mapeamento manual</button>
+        <button type="button" class="chip" data-cat-mode="platform">Por plataforma</button>
+        <button type="button" class="chip" data-cat-mode="genre">Por gênero</button>
+      </div>
+      <p class="sub" style="margin-top:8px" id="cat-mode-desc"></p>
+      <div class="actions" style="margin-top:10px"><button type="button" class="btn secondary" id="cat-mode-preview">Ver prévia das categorias</button></div>
+      <div id="cat-mode-out" style="margin-top:10px"></div></div>` : ''}
+    <div id="map-wrap"><div class="empty">${multiSource ? 'Leia os links primeiro para ver as categorias da mesclagem.' : 'Leia o link primeiro para ver as categorias da lista.'}</div></div>
     <div class="field" style="margin-top:14px"><label>Buquê</label><select id="sync-bouquet">${bq.bouquets.map(x => `<option ${x === S.bouquet ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></div>
     <div class="chips">${bq.bouquets.map(x => `<span class="chip"><b>${esc(x)}</b></span>`).join('')}</div>
     ${kind !== 'channel' && adultBqs.length ? `<div class="field" style="margin-top:14px"><label>Buquê para categorias adultas</label><select id="sync-adult-bouquet"><option value="">Mesmo buquê principal</option>${adultBqs.map(x => `<option ${x === S.adultBouquet ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select><p class="sub" style="margin-top:6px">Categorias marcadas como Adulto vão somente para este buquê; as demais vão para o buquê principal.</p></div>` : ''}
@@ -414,6 +985,9 @@ async function vSync(kind) {
       </div>
       <div id="tg-connect-out" style="margin-top:10px"></div>
       <div id="tg-out" style="margin-top:10px"></div></div>
+    ${coverLogoHtml(kind)}
+    ${top10Html(kind)}
+    ${promoHtml(kind)}
     ${kind !== 'channel' ? `<div class="field" style="margin-top:14px"><label>Passo 3 — Modo da sincronia</label>
     <div class="chips" id="sync-mode">
       <button type="button" class="chip ${S.mode === 'update' ? 'active' : ''}" data-mode="update">Atualização — manter o que já existe</button>
@@ -422,7 +996,7 @@ async function vSync(kind) {
     <p class="sub" style="margin-top:6px" id="sync-mode-desc"></p></div>` : ''}
     <div class="actions" style="margin-top:14px"><button class="btn secondary" id="cfg-save">Salvar configuração</button>
     <button class="btn primary" id="sync-run" disabled>Iniciar sincronia</button></div>
-    <p class="gate-note" id="gate-note" style="margin-top:12px">Leia o link primeiro para liberar a sincronia.</p>
+    <p class="gate-note" id="gate-note" style="margin-top:12px">${multiSource ? 'Leia os links primeiro para liberar a sincronia.' : 'Leia o link primeiro para liberar a sincronia.'}</p>
     <div id="sync-out" style="margin-top:14px"></div>
     <div class="panel" style="margin-top:14px"><h3>Sincronia automática</h3>
       <p class="sub">O painel sincroniza sozinho, uma vez por dia, no horário que você escolher (horário de Brasília), usando a configuração salva desta tela.</p>
@@ -459,6 +1033,145 @@ async function vSync(kind) {
     }
   }
 
+  function updateCategoryModeUI() {
+    const desc = $('#cat-mode-desc');
+    if (!desc) return;
+    const label = kind === 'movie' ? 'filmes' : 'séries';
+    const prefix = kind === 'movie' ? 'FILMES' : 'SÉRIES';
+    document.querySelectorAll('#sync-category-mode .chip').forEach(x => x.classList.toggle('active', x.dataset.catMode === S.categoryMode));
+    const previewBtn = $('#cat-mode-preview');
+    if (previewBtn) previewBtn.disabled = S.categoryMode === 'manual';
+    if (S.categoryMode === 'platform') {
+      desc.innerHTML = `Por plataforma: na sincronia, a categoria principal de cada título vira <strong>${prefix} | NETFLIX</strong>, <strong>${prefix} | PRIME VIDEO</strong> etc., conforme a plataforma de streaming no Brasil informada pelo TMDB (assinatura, grátis ou com anúncios). Título sem plataforma informada no TMDB vai para <strong>${prefix} | SEM PLATAFORMA</strong>, sem chute.`;
+    } else if (S.categoryMode === 'genre') {
+      desc.innerHTML = `Por gênero: na sincronia, a categoria principal de cada título vira <strong>${prefix} | AÇÃO</strong>, <strong>${prefix} | DRAMA</strong> etc., conforme o primeiro gênero informado pelo TMDB. Título sem gênero informado no TMDB vai para <strong>${prefix} | SEM GÊNERO</strong>, sem chute.`;
+    } else {
+      desc.innerHTML = `Padrão: cada categoria da lista vai para a categoria do XUI One escolhida na tabela abaixo, como sempre foi. Nada muda para quem já usa o mapeamento manual.`;
+      const out = $('#cat-mode-out'); if (out) out.innerHTML = '';
+      return;
+    }
+    desc.innerHTML += ` <strong>Antes de sincronizar, entenda o efeito:</strong> trocar de modo <strong>não apaga nenhum ${kind === 'movie' ? 'filme' : 'série'} nem categoria antiga</strong> — na próxima sincronia (manual ou automática) os ${label} das categorias marcadas mudam de categoria principal, e as categorias antigas ficam no XUI, podendo ficar vazias, até você apagar se quiser. O mapeamento manual salvo fica guardado para voltar ao Padrão. <strong>Conteúdo adulto fica fora da automação</strong>: categoria marcada como Adulto continua indo para o destino manual da tabela e para o buquê adulto. O buquê escolhido continua valendo, e o Top 10, se ligado, continua como segunda categoria. Exige o <strong>TMDB ativo no seu XUI</strong> (a chave que a sincronia já usa para capa e sinopse): sem TMDB, a automação não é aplicada, a sincronia segue pelo mapeamento manual e o aviso fica no log e no relatório. Na primeira vez a identificação pode demorar (o progresso aparece na tela); depois o painel guarda o resultado e as próximas sincronias são rápidas. Salve a configuração para a automática usar o mesmo modo.`;
+  }
+
+  async function loadCategoryPreview() {
+    const out = $('#cat-mode-out');
+    if (!out || S.categoryMode === 'manual') return;
+    out.innerHTML = '<p class="sub">Montando a prévia a partir do catálogo atual e do que já foi identificado…</p>';
+    try {
+      const r = await api('/api/sync/auto-category/preview', { method: 'POST', body: JSON.stringify({ kind, category_mode: S.categoryMode }) });
+      const pv = r.preview || {};
+      const label = kind === 'movie' ? 'filmes' : 'séries';
+      let html = '';
+      if (r.warning) html += `<div class="msg show warn">${esc(r.warning)}</div>`;
+      if ((pv.categories || []).length) {
+        html += `<p class="sub" style="margin-top:8px"><strong>Prévia:</strong> ${pv.categories_count} categoria(s) já dá para saber pelo catálogo atual:</p>` +
+          '<div class="compare-grid" style="margin-top:6px"><span class="ch">Categoria</span><span class="ch">Itens</span>' +
+          pv.categories.map(c => `<span>${esc(c.name)}</span><span class="num">${c.items}</span>`).join('') + '</div>';
+      } else {
+        html += `<p class="sub" style="margin-top:8px"><strong>Prévia:</strong> ainda não há título identificado para mostrar as categorias — elas são montadas na primeira sincronia neste modo e o resultado completo fica no log e no relatório.</p>`;
+      }
+      html += `<p class="sub" style="margin-top:6px">${pv.known_items || 0} ${label} já identificados · ${pv.unknown_items || 0} a identificar na sincronia · ${pv.adult_items || 0} adultos fora da automação. Sem ${S.categoryMode === 'platform' ? 'plataforma' : 'gênero'} no TMDB, o título vai para <strong>${esc(r.reserve_name)}</strong>. A prévia é do catálogo atual; a contagem final da lista sincronizada aparece no log e no relatório.</p>`;
+      out.innerHTML = html;
+    } catch (e) { if (!e.cancelled) out.innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  }
+
+  function readSourcesUI() {
+    // Fontes como estão na tela, em ordem de prioridade. Canais
+    // continuam com o campo único de sempre.
+    if (!multiSource) {
+      const url = ($('#m3u-url')?.value || '').trim();
+      S.sources = [{ url, source: S.source }];
+      S.url = url;
+      return S.sources;
+    }
+    const rows = [...document.querySelectorAll('#sync-sources .sync-source-row')];
+    if (rows.length) {
+      S.sources = rows.map(r => ({
+        url: r.querySelector('.src-url').value.trim(),
+        source: r.dataset.method === 'api' ? 'api' : 'm3u'
+      }));
+    }
+    if (!S.sources.length) S.sources = [{ url: '', source: 'm3u' }];
+    S.url = S.sources[0].url; S.source = S.sources[0].source;
+    return S.sources;
+  }
+
+  function renderSources() {
+    if (!multiSource) return;
+    const box = $('#sync-sources');
+    if (!box) return;
+    box.innerHTML = S.sources.map((s, i) => `
+    <div class="builder-source sync-source-row" data-method="${s.source}">
+      <span class="priority-badge">${i + 1}</span>
+      <div class="sync-source-fields">
+        <div class="field"><label>Fonte ${i + 1}${i === 0 ? ' — principal (prioridade total)' : ' — complemento (só adiciona o que falta)'}</label>
+          <input class="src-url" ${i === 0 ? 'id="m3u-url"' : ''} type="url" placeholder="https://exemplo.com/lista.m3u" value="${esc(s.url)}"></div>
+        <div class="chips src-methods">
+          <button type="button" class="chip ${s.source === 'm3u' ? 'active' : ''}" data-method="m3u">Baixar a lista M3U completa</button>
+          <button type="button" class="chip ${s.source === 'api' ? 'active' : ''}" data-method="api">Via API do provedor (item por item)</button>
+        </div>
+        <div class="actions sync-source-actions">
+          <button type="button" class="btn secondary small" data-act="up" ${i === 0 ? 'disabled' : ''}>↑ Subir prioridade</button>
+          <button type="button" class="btn secondary small" data-act="down" ${i === S.sources.length - 1 ? 'disabled' : ''}>↓ Descer</button>
+          <button type="button" class="btn secondary small" data-act="remove" ${S.sources.length <= 1 ? 'disabled' : ''}>Remover fonte</button>
+        </div>
+      </div>
+    </div>`).join('');
+    const add = $('#source-add');
+    if (add) add.disabled = S.sources.length >= 10;
+  }
+
+  function sourcesSignature() {
+    return JSON.stringify(readSourcesUI().filter(s => s.url));
+  }
+
+  function markSourcesChanged() {
+    // Fonte mexida depois da leitura: a prévia e as categorias da
+    // tela são das fontes antigas. Trava o Iniciar até ler de novo,
+    // para nunca sincronizar com mapeamento de outra mesclagem.
+    if (!S.readSignature) return;
+    const run = $('#sync-run'), gn = $('#gate-note');
+    if (!run || !gn) return;
+    if (sourcesSignature() !== S.readSignature) {
+      run.disabled = true;
+      gn.className = 'gate-note equal';
+      gn.textContent = multiSource
+        ? 'As fontes mudaram depois da leitura — clique em Ler links para atualizar a prévia da mesclagem e as categorias antes de sincronizar.'
+        : 'O link mudou depois da leitura — clique em Ler link para atualizar a prévia e as categorias antes de sincronizar.';
+    } else if (S.gateDiff) {
+      run.disabled = false;
+      gn.className = 'gate-note ready';
+      gn.textContent = 'Sincronia liberada — confira o mapeamento, salve a configuração e clique em Iniciar sincronia.';
+    } else {
+      run.disabled = true;
+      gn.className = 'gate-note equal';
+      gn.textContent = 'Sem diferença — nada será alterado.';
+    }
+  }
+
+  function sourcesPreviewHtml(r) {
+    // Prévia da mesclagem: contagens por fonte e total mesclado,
+    // antes de sincronizar. Só host e método — nunca o link.
+    const stats = r.sources_preview || [];
+    if (!multiSource || !stats.length) return '';
+    const total = r.merge_total || {};
+    const methodLabel = m => m === 'api' ? 'API' : 'M3U';
+    let head, rows, totalRow;
+    if (kind === 'series') {
+      head = '<span class="ch">Fonte</span><span class="ch">Séries na fonte</span><span class="ch">Episódios na fonte</span><span class="ch">Séries novas na mesclagem</span><span class="ch">Episódios que entram</span><span class="ch">Repetidos ignorados</span>';
+      rows = stats.map(s => `<span>Fonte ${s.index} (${methodLabel(s.method)}${s.host ? ' · ' + esc(s.host) : ''})</span><span class="num">${s.titles}</span><span class="num">${s.episodes_pending ? 'na sincronia' : s.episodes}</span><span class="num">${s.new_titles}</span><span class="num">${s.episodes_pending ? '—' : (s.kept_episodes ?? s.kept_items)}</span><span class="num">${s.duplicates_skipped}</span>`).join('');
+      const pending = stats.some(s => s.episodes_pending);
+      totalRow = `<span><b>Total mesclado</b></span><span class="num"><b>${total.titles ?? ''}</b></span><span class="num"><b>${pending ? 'na sincronia' : (total.episodes ?? '')}</b></span><span class="num"><b>${total.titles ?? ''}</b></span><span class="num"><b>${pending ? '—' : (total.items ?? '')}</b></span><span class="num"><b>${total.duplicates_skipped ?? 0}</b></span>`;
+    } else {
+      head = '<span class="ch">Fonte</span><span class="ch">Filmes na fonte</span><span class="ch">Entram na mesclagem</span><span class="ch">Repetidos ignorados</span>';
+      rows = stats.map(s => `<span>Fonte ${s.index} (${methodLabel(s.method)}${s.host ? ' · ' + esc(s.host) : ''})</span><span class="num">${s.items}</span><span class="num">${s.kept_items}</span><span class="num">${s.duplicates_skipped}</span>`).join('');
+      totalRow = `<span><b>Total mesclado</b></span><span class="num"><b>${total.titles ?? ''} títulos</b></span><span class="num"><b>${total.items ?? ''}</b></span><span class="num"><b>${total.duplicates_skipped ?? 0}</b></span>`;
+    }
+    return `<h3 style="margin-top:14px">Prévia da mesclagem de fontes</h3>
+      <div class="compare-grid sources-grid sources-grid-${kind}">${head}${rows}${totalRow}</div>
+      <p class="sub" style="margin-top:6px">Repetido é o título que já existe numa fonte de maior prioridade (nome sem acento, caixa ou qualidade) — fica a versão da fonte anterior.</p>`;
+  }
+
   function readMappingUI() {
     const mappings = {}, selected = [], adult = {};
     document.querySelectorAll('#map-wrap tbody tr').forEach(tr => {
@@ -483,8 +1196,9 @@ async function vSync(kind) {
     S.xuiAdult = xuiAdult;
     if (!cats.length) { $('#map-wrap').innerHTML = '<div class="empty">Nenhuma categoria desse tipo na lista.</div>'; return; }
     const saved = r.saved_config;
-    if (saved) { S.mappings = { ...(saved.mappings || {}) }; S.selected = new Set(saved.selected || []); S.bouquet = saved.bouquet || S.bouquet; S.adult = { ...(saved.adult || {}) }; if (saved.adult_bouquet !== undefined) S.adultBouquet = saved.adult_bouquet; if (saved.mode) S.mode = saved.mode === 'fresh' ? 'fresh' : 'update'; }
+    if (saved) { S.mappings = { ...(saved.mappings || {}) }; S.selected = new Set(saved.selected || []); S.bouquet = saved.bouquet || S.bouquet; S.adult = { ...(saved.adult || {}) }; if (saved.adult_bouquet !== undefined) S.adultBouquet = saved.adult_bouquet; if (saved.mode) S.mode = saved.mode === 'fresh' ? 'fresh' : 'update'; if (saved.category_mode) S.categoryMode = ['platform', 'genre'].includes(saved.category_mode) ? saved.category_mode : 'manual'; }
     updateModeUI();
+    updateCategoryModeUI();
     if (saved && saved.bouquet) $('#sync-bouquet').value = saved.bouquet;
     const abSel = $('#sync-adult-bouquet');
     if (abSel && saved && saved.adult_bouquet !== undefined) abSel.value = saved.adult_bouquet || '';
@@ -530,12 +1244,13 @@ async function vSync(kind) {
     const key = { movie: 'movies', series: 'series', channel: 'channels' }[kind];
     const targetKey = { movie: 'movie', series: 'series', channel: 'channel' }[kind];
     const diff = c[key] !== t[targetKey];
-    return `<div class="compare"><h3>Comparação — lista × banco</h3>
-      <div class="compare-grid"><span class="ch">Conteúdo</span><span class="ch">Na lista</span><span class="ch">No banco</span><span class="ch">Diferença</span>
+    return `<div class="compare"><h3>Comparação — ${multiSource ? 'mesclagem' : 'lista'} × banco</h3>
+      <div class="compare-grid"><span class="ch">Conteúdo</span><span class="ch">${multiSource ? 'Na mesclagem' : 'Na lista'}</span><span class="ch">No banco</span><span class="ch">Diferença</span>
       ${rows.map(([name, a, b]) => `<span>${name}</span><span class="num">${a}</span><span class="num">${b}</span><span>${fmtDiff(a - b)}</span>`).join('')}
       </div>
+      ${sourcesPreviewHtml(r)}
       <div class="verdict ${diff ? 'diff' : 'equal'}">${diff
-        ? `Há diferença em ${syncKindLabel(kind).toLowerCase()} (${c[key]} na lista × ${t[targetKey]} no banco) — a sincronia está liberada.`
+        ? `Há diferença em ${syncKindLabel(kind).toLowerCase()} (${c[key]} ${multiSource ? 'na mesclagem' : 'na lista'} × ${t[targetKey]} no banco) — a sincronia está liberada.`
         : `Sem diferença de quantidade em ${syncKindLabel(kind).toLowerCase()} (${c[key]} = ${t[targetKey]}) — a sincronia fica bloqueada e nada é alterado.`}</div></div>`;
   }
 
@@ -546,10 +1261,22 @@ async function vSync(kind) {
     const key = { movie: 'movies', series: 'series', channel: 'channels' }[kind];
     const targetKey = { movie: 'movie', series: 'series', channel: 'channel' }[kind];
     const diff = c[key] !== t[targetKey];
-    $('#sync-run').disabled = !diff;
     const gn = $('#gate-note');
-    gn.className = 'gate-note ' + (diff ? 'ready' : 'equal');
-    gn.textContent = diff ? 'Sincronia liberada — confira o mapeamento, salve a configuração e clique em Iniciar sincronia.' : 'Sem diferença — nada será alterado.';
+    // Assinatura das fontes desta leitura: mexer numa fonte depois
+    // trava o Iniciar até ler de novo (prévia velha não sincroniza).
+    S.gateDiff = diff && !r.sources_stale;
+    S.readSignature = r.sources_stale ? null : sourcesSignature();
+    if (r.sources_stale) {
+      // Fontes salvas mudaram desde a última leitura: a prévia
+      // guardada não é das fontes atuais.
+      $('#sync-run').disabled = true;
+      gn.className = 'gate-note equal';
+      gn.textContent = 'As fontes salvas mudaram desde a última leitura — clique em Ler links para atualizar a prévia e as categorias antes de sincronizar.';
+    } else {
+      $('#sync-run').disabled = !diff;
+      gn.className = 'gate-note ' + (diff ? 'ready' : 'equal');
+      gn.textContent = diff ? 'Sincronia liberada — confira o mapeamento, salve a configuração e clique em Iniciar sincronia.' : 'Sem diferença — nada será alterado.';
+    }
     if (r.saved_config) { $('#sync-bouquet').value = r.saved_config.bouquet || $('#sync-bouquet').value; const abSel4 = $('#sync-adult-bouquet'); if (abSel4 && r.saved_config.adult_bouquet !== undefined) abSel4.value = r.saved_config.adult_bouquet || ''; }
   }
 
@@ -619,6 +1346,9 @@ async function vSync(kind) {
         ${kind === 'series' && s.series_total ? `<p class="sub" style="margin-top:10px">${s.series_new_count || 0} séries novas · ${s.series_updated_count || 0} atualizadas · ${s.series_skipped_count || 0} puladas (de ${s.series_total} séries)</p>` : ''}
         ${(s.correction_total || 0) > 0 ? `<p class="sub" style="margin-top:10px">Correção de itens já existentes: <b>${s.correction_total}</b> — ${s.correction.categoria || 0} categoria · ${s.correction.direct_source || 0} direct source/container · ${s.correction.tmdb_capa || 0} TMDB/capa · ${s.correction.buque || 0} buquê · ${s.correction.series || 0} séries · ${s.correction.episodios || 0} episódios vinculados</p>` : ''}
         ${s.mode === 'fresh' && s.wiped ? `<p class="sub" style="margin-top:10px">Do zero: <b>${s.wiped.streams || 0}</b> streams apagados · <b>${s.wiped.series_rows || 0}</b> séries apagadas · <b>${s.wiped.episode_links || 0}</b> vínculos de episódios apagados · <b>${s.wiped.categories_created || 0}</b> categorias recriadas na ordem da lista</p>` : ''}
+        ${s.auto_category && s.auto_category.applied ? `<p class="sub" style="margin-top:10px">Categorização automática por ${s.auto_category.mode === 'platform' ? 'plataforma' : 'gênero'}: <b>${s.auto_category.classified || 0}</b> títulos em <b>${s.auto_category.categories_count || 0}</b> categorias (${(s.auto_category.categories || []).map(c => `${esc(c.name)}: ${c.items}`).join(' · ')}) · ${s.auto_category.reserve || 0} na reserva · ${s.auto_category.adult_excluded || 0} adultos fora da automação</p>` : ''}
+        ${s.auto_category && s.auto_category.warning ? `<div class="msg show warn" style="margin-top:10px">${esc(s.auto_category.warning)}</div>` : ''}
+        ${(s.sources || []).length > 1 ? `<p class="sub" style="margin-top:10px">Mesclagem de fontes: ${s.sources.map(x => `Fonte ${x.index} (${x.method === 'api' ? 'API' : 'M3U'}${x.host ? ' · ' + esc(x.host) : ''}): ${x.kept_items} itens entraram, ${x.duplicates_skipped} repetidos ignorados`).join(' · ')}</p>` : ''}
         <p class="sub" style="margin-top:10px">Job ${esc(jobId)} — veja o relatório em Acompanhamento.</p></div>`;
     }
     return `<div class="msg show ${job.status === 'aborted' ? 'warn' : 'err'}">${esc(job.status === 'blocked' ? 'Bloqueado pela trava de quantidade — nada foi alterado.' : job.status === 'aborted' ? 'Sincronia abortada — o que já foi processado fica como está.' : 'A sincronia falhou. Veja o Log para o detalhe.')}</div>`;
@@ -628,7 +1358,13 @@ async function vSync(kind) {
     // Na fase de limpeza (do zero), a barra mostra o que está
     // acontecendo sem inventar números — a limpeza é rápida.
     if (s.phase === 'baixando_lista') {
-      return { html: '<span><b>Baixando a lista nova</b> do link configurado…</span>', pct: 0, done: 0, tot: 0 };
+      return { html: '<span><b>Baixando as listas novas</b> das fontes configuradas…</span>', pct: 0, done: 0, tot: 0 };
+    }
+    if (s.phase === 'categorizacao') {
+      const ac = s.auto_category || {};
+      const doneAc = ac.processed || 0, totAc = ac.total || 0;
+      const pctAc = totAc ? Math.round(doneAc / totAc * 100) : 0;
+      return { html: `<span><b>Categorização automática</b> — identificando títulos no TMDB: <b>${doneAc}</b> / ${totAc} (${pctAc}%)</span>`, pct: pctAc, done: doneAc, tot: totAc };
     }
     if (s.phase === 'limpeza') {
       return { html: '<span><b>Apagando</b> todo o conteúdo antigo do XUI…</span>', pct: 0, done: 0, tot: 0 };
@@ -685,7 +1421,7 @@ async function vSync(kind) {
     // começam limpos, mostrando só a execução atual. O histórico
     // anterior continua guardado nos relatórios/jobs.
     const lg = $('#sync-log');
-    if (lg) lg.innerHTML = '<div class="log-line"><span class="log-msg">Baixando a lista nova…</span></div>';
+    if (lg) lg.innerHTML = '<div class="log-line"><span class="log-msg">Baixando as listas novas das fontes…</span></div>';
     const at = $('#sync-added-text');
     if (at) at.textContent = 'Nada adicionado ainda.';
     currentAddedText = '';
@@ -716,7 +1452,7 @@ async function vSync(kind) {
         const _st = $('#sync-time'); if (_st) _st.textContent = syncTimeHtml(job.started_at, _m.done, _m.tot, false);
         const lg = $('#sync-log');
         if (lg && !(s.log && s.log.length) && s.phase === 'baixando_lista') {
-          lg.innerHTML = '<div class="log-line"><span class="log-msg">Baixando a lista nova…</span></div>';
+          lg.innerHTML = '<div class="log-line"><span class="log-msg">Baixando as listas novas das fontes…</span></div>';
         }
         if (lg && s.log && s.log.length) {
           const cls = { inserido: 't-insert', atualizado: 't-update', pulado: 't-skip' };
@@ -740,11 +1476,11 @@ async function vSync(kind) {
 
   async function saveConfig() {
     const { mappings, selected, adult } = readMappingUI();
-    const url = $('#m3u-url').value.trim();
+    const sources = readSourcesUI().filter(s => s.url);
     const bouquet = $('#sync-bouquet').value;
     const abSel = $('#sync-adult-bouquet');
     const adultBouquet = abSel ? abSel.value : '';
-    const r = await api('/api/sync/config', { method: 'POST', body: JSON.stringify({ kind, url, bouquet, adult_bouquet: adultBouquet, mappings, adult, selected, source: S.source, mode: S.mode }) });
+    const r = await api('/api/sync/config', { method: 'POST', body: JSON.stringify({ kind, sources, url: sources[0]?.url || '', bouquet, adult_bouquet: adultBouquet, mappings, adult, selected, source: sources[0]?.source || 'm3u', mode: S.mode, category_mode: S.categoryMode }) });
     S.bouquet = bouquet; S.adultBouquet = adultBouquet;
     return r.config;
   }
@@ -752,12 +1488,61 @@ async function vSync(kind) {
   document.querySelectorAll('#sync-source .chip').forEach(ch => ch.addEventListener('click', () => {
     document.querySelectorAll('#sync-source .chip').forEach(x => x.classList.remove('active')); ch.classList.add('active');
     S.source = ch.dataset.source;
+    markSourcesChanged();
   }));
+  renderSources();
+  const sourcesBox = $('#sync-sources');
+  if (sourcesBox) sourcesBox.addEventListener('input', () => markSourcesChanged());
+  if (!multiSource) { const urlInput0 = $('#m3u-url'); if (urlInput0) urlInput0.addEventListener('input', () => markSourcesChanged()); }
+  if (sourcesBox) sourcesBox.addEventListener('click', e => {
+    const row = e.target.closest('.sync-source-row');
+    if (!row) return;
+    const idx = [...sourcesBox.querySelectorAll('.sync-source-row')].indexOf(row);
+    const methodBtn = e.target.closest('.src-methods .chip');
+    if (methodBtn) {
+      readSourcesUI();
+      S.sources[idx].source = methodBtn.dataset.method === 'api' ? 'api' : 'm3u';
+      renderSources();
+      markSourcesChanged();
+      return;
+    }
+    const actBtn = e.target.closest('[data-act]');
+    if (!actBtn || actBtn.disabled) return;
+    readSourcesUI();
+    if (actBtn.dataset.act === 'remove' && S.sources.length > 1) S.sources.splice(idx, 1);
+    if (actBtn.dataset.act === 'up' && idx > 0) [S.sources[idx - 1], S.sources[idx]] = [S.sources[idx], S.sources[idx - 1]];
+    if (actBtn.dataset.act === 'down' && idx < S.sources.length - 1) [S.sources[idx + 1], S.sources[idx]] = [S.sources[idx], S.sources[idx + 1]];
+    S.url = S.sources[0].url; S.source = S.sources[0].source;
+    renderSources();
+    markSourcesChanged();
+  });
+  const sourceAdd = $('#source-add');
+  if (sourceAdd) sourceAdd.onclick = () => {
+    readSourcesUI();
+    if (S.sources.length >= 10) return;
+    S.sources.push({ url: '', source: 'm3u' });
+    renderSources();
+    markSourcesChanged();
+    const inputs = document.querySelectorAll('#sync-sources .src-url');
+    if (inputs.length) inputs[inputs.length - 1].focus();
+  };
   document.querySelectorAll('#sync-mode .chip').forEach(ch => ch.addEventListener('click', () => {
     S.mode = ch.dataset.mode === 'fresh' ? 'fresh' : 'update';
     updateModeUI();
   }));
   updateModeUI();
+  document.querySelectorAll('#sync-category-mode .chip').forEach(ch => ch.addEventListener('click', () => {
+    S.categoryMode = ['platform', 'genre'].includes(ch.dataset.catMode) ? ch.dataset.catMode : 'manual';
+    updateCategoryModeUI();
+    if (S.categoryMode !== 'manual') loadCategoryPreview();
+  }));
+  const catPreviewBtn = $('#cat-mode-preview');
+  if (catPreviewBtn) catPreviewBtn.onclick = () => loadCategoryPreview();
+  updateCategoryModeUI();
+  if (S.categoryMode !== 'manual') loadCategoryPreview();
+  initCoverLogo(kind);
+  initTop10(kind);
+  initPromo(kind);
   try {
     const ar = await api('/api/auto-sync?kind=' + kind);
     if (ar.config) { $('#auto-enabled').checked = !!ar.config.enabled; $('#auto-time').value = ar.config.time || '03:00'; }
@@ -844,32 +1629,45 @@ async function vSync(kind) {
   };
   $('#cfg-load').onclick = async () => {
     try {
-      const r = await api('/api/sync/config?kind=' + kind + '&url=' + encodeURIComponent($('#m3u-url').value.trim()));
-      if (!r.config) { $('#m3u-out').innerHTML = '<div class="msg show">Nenhuma configuração salva para este link. Leia o link e configure as categorias.</div>'; return; }
+      const r = await api('/api/sync/config?kind=' + kind);
+      if (!r.config) { $('#m3u-out').innerHTML = `<div class="msg show">Nenhuma configuração salva para ${syncKindLabel(kind).toLowerCase()}. Leia ${multiSource ? 'os links' : 'o link'} e configure as categorias.</div>`; return; }
       S.mappings = { ...(r.config.mappings || {}) }; S.selected = new Set(r.config.selected || []);
       S.adult = { ...(r.config.adult || {}) };
+      if (Array.isArray(r.config.sources) && r.config.sources.length) {
+        S.sources = r.config.sources.map(s => ({ url: s.url || '', source: s.source === 'api' ? 'api' : 'm3u' }));
+      } else if (r.config.url) {
+        S.sources = [{ url: r.config.url, source: r.config.source === 'api' ? 'api' : 'm3u' }];
+      }
+      S.url = S.sources[0]?.url || ''; S.source = S.sources[0]?.source || 'm3u';
+      renderSources();
+      if (!multiSource) {
+        const urlInput = $('#m3u-url'); if (urlInput) urlInput.value = S.url;
+        document.querySelectorAll('#sync-source .chip').forEach(x => x.classList.toggle('active', x.dataset.source === S.source));
+      }
       if (r.config.mode) { S.mode = r.config.mode === 'fresh' ? 'fresh' : 'update'; updateModeUI(); }
+      if (r.config.category_mode) { S.categoryMode = ['platform', 'genre'].includes(r.config.category_mode) ? r.config.category_mode : 'manual'; updateCategoryModeUI(); }
       if (r.config.adult_bouquet !== undefined) S.adultBouquet = r.config.adult_bouquet;
       $('#sync-bouquet').value = r.config.bouquet || $('#sync-bouquet').value;
       const abSel2 = $('#sync-adult-bouquet');
       if (abSel2) abSel2.value = r.config.adult_bouquet || '';
-      $('#m3u-out').innerHTML = '<div class="msg show ok">Configuração salva carregada. Clique em Ler link para aplicar o mapeamento às categorias da lista.</div>';
+      markSourcesChanged();
+      $('#m3u-out').innerHTML = `<div class="msg show ok">Configuração salva carregada${multiSource ? ` (${S.sources.length} fonte(s) em ordem de prioridade)` : ''}. Clique em ${multiSource ? 'Ler links' : 'Ler link'} para aplicar o mapeamento às categorias.</div>`;
     } catch (e) { $('#m3u-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
   };
 
   $('#m3u-read').onclick = async () => {
-    const url = $('#m3u-url').value.trim();
-    S.url = url;
-    $('#m3u-out').innerHTML = '<p class="sub">Lendo a lista inteira…</p>';
+    const sources = readSourcesUI().filter(s => s.url);
+    if (!sources.length) { $('#m3u-out').innerHTML = `<div class="msg show err">Informe o link da ${multiSource ? 'Fonte 1' : 'lista'} para ler.</div>`; return; }
+    $('#m3u-out').innerHTML = `<p class="sub">${multiSource ? `Lendo ${sources.length} fonte(s) e mesclando em ordem de prioridade…` : 'Lendo a lista inteira…'}</p>`;
     try {
-      const r = await api('/api/m3u/read', { method: 'POST', body: JSON.stringify({ url, kind, source: S.source }) });
+      const r = await api('/api/m3u/read', { method: 'POST', body: JSON.stringify({ sources, url: sources[0].url, kind, source: sources[0].source }) });
       state.m3u = r;
       applyReadResult(r);
-    } catch (e) { $('#m3u-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+    } catch (e) { if (!e.cancelled) $('#m3u-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
   };
 
   $('#cfg-save').onclick = async () => {
-    try { await saveConfig(); $('#sync-out').innerHTML = '<div class="msg show ok">Configuração salva — da próxima vez ela já vem preenchida para este link.</div>'; }
+    try { await saveConfig(); $('#sync-out').innerHTML = '<div class="msg show ok">Configuração salva — da próxima vez ela já vem preenchida, com as fontes na mesma ordem de prioridade.</div>'; }
     catch (e) { $('#sync-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
   };
 
@@ -890,7 +1688,9 @@ async function vSync(kind) {
       const lp0 = $('#sync-log-panel'); if (lp0) lp0.hidden = false;
       $('#sync-out').innerHTML = '<p class="sub">Iniciando sincronia…</p>';
       const abSel3 = $('#sync-adult-bouquet');
-      const r = await api('/api/sync/' + kind, { method: 'POST', body: JSON.stringify({ bouquet: $('#sync-bouquet').value, adult_bouquet: abSel3 ? abSel3.value : '', mappings, adult, selected, source: S.source, url: $('#m3u-url').value.trim(), mode: S.mode }) });
+      const sources = readSourcesUI().filter(s => s.url);
+      if (!sources.length) { $('#sync-out').innerHTML = `<div class="msg show err">Informe o link da ${multiSource ? 'Fonte 1' : 'lista'} antes de sincronizar.</div>`; $('#sync-run').disabled = false; return; }
+      const r = await api('/api/sync/' + kind, { method: 'POST', body: JSON.stringify({ bouquet: $('#sync-bouquet').value, adult_bouquet: abSel3 ? abSel3.value : '', mappings, adult, selected, sources, source: sources[0].source, url: sources[0].url, mode: S.mode, category_mode: S.categoryMode }) });
       if (r.status === 'blocked' || r.blocked_by_quantity_gate) {
         $('#sync-out').innerHTML = `<div class="verdict equal">${badge('bloqueado', 'warn')} Sem diferença de quantidade — nada foi alterado.</div>`;
         $('#sync-run').disabled = false;
@@ -935,11 +1735,13 @@ async function vSync(kind) {
     if (snap && snap.saved_config && (snap.category_counts || []).length) {
       state.m3u = snap;
       applyReadResult(snap);
-      $('#sync-out').innerHTML = '<div class="msg show ok">Configuração salva carregada da última leitura — confira o mapeamento e clique em Iniciar sincronia. Só leia o link de novo se a lista mudou.</div>';
+      $('#sync-out').innerHTML = snap.sources_stale
+        ? '<div class="msg show warn">Configuração salva carregada, mas as fontes mudaram desde a última leitura — clique em Ler links para atualizar a prévia da mesclagem e as categorias antes de sincronizar.</div>'
+        : '<div class="msg show ok">Configuração salva carregada da última leitura — confira o mapeamento e clique em Iniciar sincronia. Só leia os links de novo se alguma lista mudou.</div>';
     } else if (_mw) {
-      _mw.innerHTML = '<div class="empty">Leia o link primeiro para ver as categorias da lista.</div>';
+      _mw.innerHTML = `<div class="empty">${multiSource ? 'Leia os links primeiro para ver as categorias da mesclagem.' : 'Leia o link primeiro para ver as categorias da lista.'}</div>`;
     }
-  } catch (e) { if (_mw) _mw.innerHTML = '<div class="empty">Leia o link primeiro para ver as categorias da lista.</div>'; }
+  } catch (e) { if (_mw) _mw.innerHTML = `<div class="empty">${multiSource ? 'Leia os links primeiro para ver as categorias da mesclagem.' : 'Leia o link primeiro para ver as categorias da lista.'}</div>`; }
   try {
     const jobs = await api('/api/jobs');
     const mine = (jobs.jobs || []).filter(j => j.kind === kind);
@@ -1902,7 +2704,7 @@ async function vMoverCanais() {
     <div class="check-grid" id="mv-servers"><p class="sub">Lendo os servidores…</p></div>
   </div>
   <div class="tool-box" style="margin-top:14px"><h3>Opções dos canais (igual ao XUI)</h3>
-    <p class="sub">Opcional. Com <strong>Aplicar opções</strong> desligado, só move e não mexe em nenhuma opção. Ligando, valem as chavinhas abaixo em todos os canais selecionados, inclusive nos que já estão no destino. <strong>Direct Source</strong> ligado joga o canal direto e desativa todas as outras opções. <strong>Restart on Edit</strong> restarta os canais ao terminar de aplicar, para quando o <strong>ON DEMAND</strong> está desligado (canal on demand só roda no clique do cliente, não tem processo para restartar). O restart encerra o processo do canal no servidor de destino via SSH e o monitor do XUI sobe de novo — precisa do acesso SSH configurado na tela Conexão.</p>
+    <p class="sub">Opcional. Com <strong>Aplicar opções</strong> desligado, só move e não mexe em nenhuma opção. Ligando, valem as chavinhas abaixo em todos os canais selecionados, inclusive nos que já estão no destino. <strong>Direct Source</strong> ligado joga o canal direto e desativa todas as outras opções. <strong>Restart on Edit</strong> restarta os canais ao terminar de aplicar, para quando o <strong>ON DEMAND</strong> está desligado (canal on demand só roda no clique do cliente, não tem processo para restartar). O restart encerra o processo do canal no servidor de destino via SSH e o monitor do XUI sobe de novo — precisa da chave do painel instalada pelo comando de conexão automática na tela Conexão.</p>
     <div id="mv-ssh-warn"></div>
     <label class="mv-opt mv-opt-master"><span>Aplicar opções</span><span class="mv-switch"><input type="checkbox" id="mv-apply-options"><span class="mv-track"></span></span></label>
     <div class="mv-options-grid" id="mv-options"><p class="sub">Lendo as opções…</p></div>
@@ -2091,7 +2893,7 @@ async function vMoverCanais() {
     const warn = $('#mv-ssh-warn');
     if (warn) warn.innerHTML = (applyOptions && optState.restart_on_edit === 1
       && optState.on_demand !== 1 && !directOn && data && !data.ssh_configured)
-      ? '<div class="msg show warn">Restart on Edit precisa do acesso SSH configurado na tela Conexão. Sem ele, os canais são movidos mas não restartados.</div>' : '';
+      ? '<div class="msg show warn">Restart on Edit precisa da chave do painel (comando de conexão automática na tela Conexão). Sem ela, os canais são movidos mas não restartados.</div>' : '';
     document.querySelectorAll('[data-mv-option]').forEach(el => el.addEventListener('change', () => {
       optState[el.dataset.mvOption] = el.checked ? 1 : 0;
       invalidate(); renderOptions();

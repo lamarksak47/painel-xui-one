@@ -544,6 +544,8 @@ def _admin_panel_action(panel_id, action, actor, days=0):
             panel.status = "blocked"
         elif action == "unblock":
             panel.status = "active"
+        elif action == "reset-allow":
+            panel.reset_limit = int(panel.reset_limit or 5) + 1
         elif action == "extend":
             base = max(panel.expires_at, utcnow_dt())
             panel.expires_at = base + timedelta(days=int(days))
@@ -563,6 +565,15 @@ def admin_panel_block(panel_id: int, adm=Depends(require_admin)):
 @admin_router.post("/api/admin/panels/{panel_id}/unblock")
 def admin_panel_unblock(panel_id: int, adm=Depends(require_admin)):
     return _admin_panel_action(panel_id, "unblock", adm.username)
+
+
+@admin_router.post("/api/admin/panels/{panel_id}/reset-allow")
+def admin_panel_reset_allow(panel_id: int,
+                            adm=Depends(require_admin)):
+    """Libera mais uma redefinição (Redefinir tudo) para o
+    painel, com auditoria."""
+    return _admin_panel_action(panel_id, "reset-allow",
+                               adm.username)
 
 
 @admin_router.post("/api/admin/panels/{panel_id}/extend")

@@ -113,7 +113,8 @@ class HostRoutingMiddleware(BaseHTTPMiddleware):
         if (path.startswith("/api/")
                 and not path.startswith(("/api/site/", "/api/account/",
                                          "/api/admin/",
-                                         "/api/connection/code/redeem"))
+                                         "/api/connection/code/redeem",
+                                         "/api/connection/code/public-key"))
                 and front != "panel"):
             return JSONResponse({"detail": "Não encontrado."}, status_code=404)
         if path.startswith("/static/panel/") and front != "panel":
@@ -135,6 +136,31 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 @app.get("/healthz")
 def healthz():
     return {"ok": True, "service": "alpsync-saas"}
+
+
+# PWA do painel do cliente: manifest e service worker na raiz do
+# subdomínio do painel (o SW precisa de escopo "/" para controlar a
+# página inicial; servido de /static/ ele só controlaria /static/).
+# Só na frente "panel"; site e admin não ganham PWA nesta entrega.
+@app.get("/manifest.webmanifest")
+def panel_manifest(request: Request):
+    if getattr(request.state, "front", "") != "panel":
+        return JSONResponse({"detail": "Não encontrado."}, status_code=404)
+    return FileResponse(
+        os.path.join(STATIC_DIR, "panel", "manifest.webmanifest"),
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/sw.js")
+def panel_service_worker(request: Request):
+    if getattr(request.state, "front", "") != "panel":
+        return JSONResponse({"detail": "Não encontrado."}, status_code=404)
+    return FileResponse(
+        os.path.join(STATIC_DIR, "panel", "sw.js"),
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache",
+                 "Service-Worker-Allowed": "/"})
 
 
 @app.get("/scripts/xui-connect.sh")

@@ -8,6 +8,7 @@ job, log e snapshot é filtrado por panel_id. Os módulos de sincronia,
 ferramentas, Jogos do dia e Telegram são os mesmos do painel atual
 (app/panel/), sem reescrita.
 """
+import base64
 import fcntl
 import json
 import os
@@ -20,9 +21,10 @@ from urllib.parse import urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import (FileResponse, JSONResponse,
+                               PlainTextResponse, Response)
 
-from . import config, models, premiere_epg, services, telegram_bot
+from . import config, models, premiere_epg, push, services, telegram_bot
 from .panel import backup_telegram as backup_tg
 from .panel import canal_jogos as canal_jg
 from .panel.jogos import (DEFAULT_SPORTS, LEAGUES, SPORT_LABELS,
@@ -33,7 +35,12 @@ from .panel import audience as channel_audience
 from .panel import monitor as channel_monitor
 from .panel import server_alerts
 from .panel import catalog_cleanup
+from .panel import auto_category
+from .panel import cover_logo
+from .panel import promo_news
 from .panel import source_quality
+from .panel import ssh_key
+from .panel import top10
 from .panel.linkcheck import domain_delete, domain_preview, run_link_check
 from .panel.lines_cleanup import (lines_preview, lines_stats,
                                   run_lines_cleanup)
@@ -42,6 +49,7 @@ from .panel.move_channels import (move_overview, move_preview,
 from .panel.resellers_cleanup import (resellers_preview, resellers_stats,
                                       run_resellers_cleanup)
 from .panel.m3u import fetch_m3u, parse_m3u  # noqa: F401
+from .panel import sync_sources
 from .panel.normalize import normalize, normalize_channel
 from .panel.sync import report_text, run_sync
 from .panel.target import LocalTarget, XuiTarget
@@ -102,6 +110,11 @@ _HEAVY_LABELS = {
     "channel-monitor": "monitor de canais",
     "server-alerts": "alertas de servidor",
     "catalog-cleanup": "faxina do catálogo",
+    "cover-logo": "logo nas capas",
+    "top10-movie": "atualização do Top 10 de filmes",
+    "top10-series": "atualização do Top 10 de séries",
+    "promo-movie": "geração do banner/vídeo das novidades de filmes",
+    "promo-series": "geração do banner/vídeo das novidades de séries",
 }
 
 
@@ -190,18 +203,25 @@ def _wait_heavy_clear(exclude_job_id=None, label="função automática",
     """Automática que cai em cima de outra função pesada espera a vez
     (com registro no log), sem empilhar. Só espera jobs que começaram
     antes dela — duas automáticas ao mesmo tempo não travam uma na
-    outra. Devolve False se estourar o tempo máximo de espera."""
+    outra. O desempate pelo id do job importa: started_at tem
+    precisão de segundo, e duas automáticas nascidas no mesmo
+    segundo (ex.: Top 10 de filmes e de séries ao salvar as duas
+    telas) esperariam uma à outra até o tempo máximo. Com a ordem
+    (started_at, id), uma roda e a outra espera a vez. Devolve
+    False se estourar o tempo máximo de espera."""
     own_started = None
     if exclude_job_id:
         own = db.get_job(exclude_job_id)
         own_started = (own or {}).get("started_at")
+    own_key = (own_started or "", exclude_job_id or "")
     deadline = time.time() + timeout_s
     waited = False
     while True:
         others = [j for j in _running_heavy_jobs()
                   if j["id"] != exclude_job_id
                   and (not own_started
-                       or (j.get("started_at") or "") <= own_started)]
+                       or (j.get("started_at") or "", j["id"])
+                       < own_key)]
         if not others:
             if waited:
                 db.log(f"{label.capitalize()}: caminho livre, "
@@ -380,8 +400,17 @@ def get_target():
 
 
 def _sanitize(text: str) -> str:
-    """Tira senha de link M3U de mensagens de erro/log."""
-    return re.sub(r"(password=)[^&\s]*", r"\1***", str(text))
+    """Tira credencial de link de fonte de mensagens de erro/log:
+    usuário/senha em parâmetro (?username=&password=), no caminho
+    (/movie/usuario/senha/id.mp4) ou antes do @ do host. Link de
+    fonte só aparece no campo que o próprio cliente preencheu."""
+    s = str(text)
+    s = re.sub(r"((?:username|password|user|pass|token)=)[^&\s'\"]*",
+               r"\1***", s, flags=re.IGNORECASE)
+    s = re.sub(r"(https?://)[^/@\s'\"]+@", r"\1***@", s)
+    s = re.sub(r"(/(?:movie|series|live)/)[^/\s'\"]+/[^/\s'\"]+/",
+               r"\1***/***/", s)
+    return s
 
 
 def require_user(request: Request,
@@ -605,18 +634,143 @@ async def mark_release_notes_read(req: Request,
         return {"ok": True, "unread": len(visible - already - ids)}
 
 
+# ---------------- Notificações push do aplicativo ----------------
+@router.get("/api/push/status")
+def push_status(user=Depends(require_user)):
+    panel = current_panel()
+    return {"public_key": push.public_key(),
+            "devices": push.device_count(panel.id),
+            "alert_channel": panel.alert_channel or "app"}
+
+
+@router.post("/api/push/subscribe")
+async def push_subscribe(req: Request, user=Depends(require_user)):
+    """Grava a assinatura deste aparelho para ESTE painel. O mesmo
+    endpoint reassina movendo para o painel atual (um aparelho, um
+    painel por vez)."""
+    body = await req.json()
+    endpoint = str(body.get("endpoint") or "").strip()
+    keys = body.get("keys") or {}
+    p256dh = str(keys.get("p256dh") or "").strip()
+    auth = str(keys.get("auth") or "").strip()
+    if not endpoint.startswith("https://") or not p256dh or not auth:
+        raise HTTPException(400, "Assinatura de notificação inválida.")
+    panel = current_panel()
+    with models.session() as s:
+        row = (s.query(models.PushSubscription)
+               .filter_by(endpoint=endpoint).first())
+        if row is None:
+            row = models.PushSubscription(endpoint=endpoint)
+            s.add(row)
+        row.panel_id = panel.id
+        row.p256dh = p256dh
+        row.auth = auth
+        row.user_agent = (req.headers.get("user-agent") or "")[:200]
+        row.last_seen_at = models.utcnow()
+        s.commit()
+        devices = (s.query(models.PushSubscription)
+                   .filter_by(panel_id=panel.id).count())
+    return {"ok": True, "devices": devices}
+
+
+@router.post("/api/push/unsubscribe")
+async def push_unsubscribe(req: Request, user=Depends(require_user)):
+    body = await req.json()
+    endpoint = str(body.get("endpoint") or "").strip()
+    panel = current_panel()
+    with models.session() as s:
+        (s.query(models.PushSubscription)
+         .filter_by(panel_id=panel.id, endpoint=endpoint)
+         .delete(synchronize_session=False))
+        s.commit()
+        devices = (s.query(models.PushSubscription)
+                   .filter_by(panel_id=panel.id).count())
+    return {"ok": True, "devices": devices}
+
+
+@router.post("/api/push/preference")
+async def push_preference(req: Request, user=Depends(require_user)):
+    body = await req.json()
+    channel = str(body.get("alert_channel") or "").strip()
+    if channel not in ("app", "whatsapp", "both"):
+        raise HTTPException(400, "Canal de alerta inválido.")
+    panel = current_panel()
+    with models.session() as s:
+        row = s.get(models.Panel, panel.id)
+        row.alert_channel = channel
+        s.commit()
+    return {"ok": True, "alert_channel": channel}
+
+
 # ---------------- Conexão ----------------
+# Acesso à máquina do cliente: só pela chave exclusiva do
+# painel, instalada pelo comando de conexão automática (ver
+# _ensure_ssh_key) — o campo de SSH manual saiu da tela
+# Conexão. Quem já tinha SSH manual salvo (settings
+# ssh_host/ssh_user/ssh_port/ssh_password_enc) continua
+# funcionando até rodar o comando de conexão automática uma
+# vez; na ativação da chave, a senha manual guardada é
+# apagada. A senha legada nunca volta para a tela nem log.
+def _ssh_access_public():
+    """Acesso SSH salvo, sem a senha. Host em branco no registro
+    significa 'mesma máquina da conexão SQL': para preencher a
+    tela, devolve esse host como sugestão (host_from_connection)."""
+    conn = db.get_connection() or {}
+    saved_host = (db.get_setting("ssh_host", "") or "").strip()
+    host = saved_host or (conn.get("host") or "").strip()
+    try:
+        port = int(db.get_setting("ssh_port", "22") or 22)
+    except (TypeError, ValueError):
+        port = 22
+    has_password = bool(db.get_setting("ssh_password_enc", ""))
+    return {"host": host, "saved_host": saved_host,
+            "host_from_connection": bool(host and not saved_host),
+            "user": (db.get_setting("ssh_user", "root")
+                     or "root").strip() or "root",
+            "port": port, "has_password": has_password,
+            "configured": has_password}
+
+
+def _clean_ssh_access(body):
+    """Valida host/usuário/porta digitados. Senha pode vir em
+    branco (= manter a salva); nunca é registrada em log."""
+    body = body if isinstance(body, dict) else {}
+    host = str(body.get("host") or "").strip()
+    user = str(body.get("user") or "root").strip() or "root"
+    if len(host) > 255 or any(c.isspace() for c in host) \
+            or "/" in host or "@" in host:
+        raise HTTPException(
+            400, "Host SSH inválido. Informe só o IP ou domínio da "
+                 "máquina do seu XUI, sem caminho.")
+    if len(user) > 64 or any(c.isspace() for c in user):
+        raise HTTPException(400, "Usuário SSH inválido.")
+    try:
+        port = int(body.get("port") or 22)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Porta SSH inválida.")
+    if not 1 <= port <= 65535:
+        raise HTTPException(
+            400, "Porta SSH inválida (use um número de 1 a 65535).")
+    return {"host": host, "user": user, "port": port,
+            "password": str(body.get("password") or "")}
+
+
+
 @router.get("/api/connection")
 def get_connection(user=Depends(require_user)):
     conn = db.get_connection() or {}
+    ssh = _ssh_access_public()
     return {"name": conn.get("name"), "host": conn.get("host"),
             "port": conn.get("port"), "database": conn.get("database"),
             "username": conn.get("username"), "target": conn.get("target", "local"),
             "has_password": bool(conn.get("password_enc")),
-            "ssh_host": db.get_setting("ssh_host", "") or "",
-            "ssh_user": db.get_setting("ssh_user", "root") or "root",
-            "ssh_port": int(db.get_setting("ssh_port", "22") or 22),
-            "has_ssh_password": bool(db.get_setting("ssh_password_enc", "")),
+            "ssh_host": ssh["saved_host"],
+            "ssh_user": ssh["user"],
+            "ssh_port": ssh["port"],
+            "has_ssh_password": ssh["has_password"],
+            "cover_access": _cover_access_state(),
+            "legacy_ssh_manual": ssh["has_password"],
+            "reset": _reset_info(),
             "panel_code": CURRENT_PANEL_CODE.get()}
 
 
@@ -663,23 +817,6 @@ async def save_conn(req: Request, user=Depends(require_user)):
     return {"ok": True, "target": data["target"]}
 
 
-@router.post("/api/connection/ssh")
-async def save_ssh(req: Request, user=Depends(require_user)):
-    """Acesso SSH usado só pelo botão Reiniciar de cada servidor.
-    Senha guardada criptografada (Fernet); em branco, mantém a já salva."""
-    body = await req.json()
-    fernet = get_fernet(DATA_DIR)
-    _pw = body.get("password", "")
-    if _pw:
-        db.set_setting("ssh_password_enc", fernet.encrypt(_pw.encode()).decode())
-    db.set_setting("ssh_host", (body.get("host") or "").strip())
-    db.set_setting("ssh_user", (body.get("user") or "root").strip() or "root")
-    try:
-        db.set_setting("ssh_port", str(int(body.get("port") or 22)))
-    except (TypeError, ValueError):
-        db.set_setting("ssh_port", "22")
-    db.log("Acesso SSH para reinício de servidores salvo.")
-    return {"ok": True}
 
 
 @router.post("/api/connection/target")
@@ -692,16 +829,185 @@ async def set_target(req: Request, user=Depends(require_user)):
     return {"ok": True, "target": conn["target"]}
 
 
+
+# ---- chave exclusiva do painel (conexão automática -> capas) ----
+# O comando de conexão automática instala a chave PÚBLICA deste
+# painel no authorized_keys da máquina do cliente; a PRIVADA
+# fica criptografada nas settings deste painel e nunca sai
+# daqui. Um par por painel, reaproveitado ao rodar o comando
+# de novo (script idempotente, sem duplicar a linha).
+def _ensure_ssh_key():
+    """Garante o par de chaves do painel e devolve o estado
+    público. Se já existe (pendente ou ativo), reaproveita —
+    rodar o comando de novo não troca a chave nem quebra o
+    acesso já instalado."""
+    if db.get_setting("ssh_key_private_enc", "") and \
+            db.get_setting("ssh_key_public", ""):
+        return _ssh_key_state()
+    private_pem, public_line, fp = ssh_key.generate_keypair(
+        CURRENT_PANEL_CODE.get())
+    db.set_setting("ssh_key_private_enc", get_fernet(DATA_DIR)
+                   .encrypt(private_pem.encode()).decode())
+    db.set_setting("ssh_key_public", public_line)
+    db.set_setting("ssh_key_fingerprint", fp)
+    db.set_setting("ssh_key_status", "pending")
+    db.log("Chave exclusiva do painel criada para o acesso às "
+           "capas (aguardando o comando de conexão automática).")
+    return _ssh_key_state()
+
+
+def _ssh_key_state():
+    """Estado público da chave (sem a privada, nunca). status:
+    none (sem chave) | pending (criada, script ainda não
+    instalou) | active (instalada na máquina do cliente) |
+    revoked (a máquina recusou a chave: foi removida lá)."""
+    public = db.get_setting("ssh_key_public", "") or ""
+    has_private = bool(db.get_setting("ssh_key_private_enc", ""))
+    status = (db.get_setting("ssh_key_status", "") or "").strip()
+    if not (public and has_private):
+        status = "none"
+    elif status not in ("pending", "active", "revoked"):
+        status = "pending"
+    try:
+        port = int(db.get_setting("ssh_key_port", "22") or 22)
+    except (TypeError, ValueError):
+        port = 22
+    return {"status": status,
+            "host": (db.get_setting("ssh_key_host", "")
+                     or "").strip(),
+            "user": (db.get_setting("ssh_key_user", "")
+                     or "").strip(),
+            "port": port,
+            "fingerprint": db.get_setting(
+                "ssh_key_fingerprint", "") or "",
+            "comment": ssh_key.key_comment(
+                CURRENT_PANEL_CODE.get())}
+
+
+def _cover_access_state():
+    """Como as capas chegam à máquina do cliente neste painel:
+    automatica (chave instalada), manual (senha SSH da tela
+    Conexão), pendente (chave criada/revogada, falta rodar o
+    comando) ou falta (nada configurado)."""
+    key = _ssh_key_state()
+    manual = _ssh_access_public()
+    if key["status"] == "active":
+        mode = "automatica"
+    elif manual["has_password"]:
+        mode = "manual"
+    elif key["status"] in ("pending", "revoked"):
+        mode = "pendente"
+    else:
+        mode = "falta"
+    return {"mode": mode, "key": key,
+            "manual_configured": manual["has_password"]}
+
+
+def _machine_ssh():
+    """Acesso SSH à máquina do cliente para capas, reinício de
+    servidor e Restart on Edit. Devolve dict com mode
+    (automatica|manual|''), host/user/port e auth (kwargs do
+    paramiko: pkey ou password) — ou mode '' sem acesso.
+    Chave exclusiva do painel primeiro; senha manual só como
+    legado de quem já tinha salvo, até reconectar pela chave."""
+    access = _cover_access_state()
+    if access["mode"] == "automatica":
+        key = access["key"]
+        try:
+            private_pem = get_fernet(DATA_DIR).decrypt(
+                db.get_setting("ssh_key_private_enc", "")
+                .encode()).decode()
+            pkey = ssh_key.load_private_key(private_pem)
+        except Exception:
+            return {"mode": "", "host": "", "user": "root",
+                    "port": 22, "auth": {}}
+        return {"mode": "automatica", "host": key["host"],
+                "user": key["user"] or "root",
+                "port": key["port"], "auth": {"pkey": pkey}}
+    if access["mode"] == "manual":
+        manual = _ssh_access_public()
+        try:
+            password = get_fernet(DATA_DIR).decrypt(
+                db.get_setting("ssh_password_enc", "")
+                .encode()).decode()
+        except Exception:
+            return {"mode": "", "host": "", "user": "root",
+                    "port": 22, "auth": {}}
+        return {"mode": "manual", "host": manual["host"],
+                "user": manual["user"], "port": manual["port"],
+                "auth": {"password": password}}
+    return {"mode": "", "host": "", "user": "root", "port": 22,
+            "auth": {}}
+
+
+def _reset_info():
+    """Redefinir tudo: usadas/limite/restam deste painel."""
+    panel = current_panel()
+    used = int(panel.reset_count or 0)
+    limit = int(panel.reset_limit or 5)
+    return {"used": used, "limit": limit,
+            "remaining": max(0, limit - used)}
+
+
+def _mark_ssh_key_revoked():
+    if _ssh_key_state()["status"] == "active":
+        db.set_setting("ssh_key_status", "revoked")
+        db.log("A máquina do cliente recusou a chave de acesso "
+               "às capas (pode ter sido removida lá). A logo "
+               "nas capas fica pausada até rodar o comando de "
+               "conexão automática de novo; a sincronia segue "
+               "normal.", level="warning")
+
 @router.post("/api/connection/code/generate")
 def gen_code(user=Depends(require_user)):
     from datetime import datetime, timezone
     code = secrets.token_hex(6).upper()
     exp = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="seconds")
     db.create_code(code, exp)
+    # O mesmo comando também instala a chave exclusiva do
+    # painel para as capas (sem pedir senha SSH depois).
+    key_state = _ensure_ssh_key()
     db.log(f"Código de conexão automática gerado (válido 10 min): {code}")
     host = f"{CURRENT_PANEL_CODE.get()}.{config.DOMAIN}"
     return {"code": code, "expires_at": exp,
+            "ssh_key_status": key_state["status"],
             "command": f"curl -fsSL -o /tmp/xui-connect.sh https://{host}/scripts/xui-connect.sh && PANEL_URL=https://{host} bash /tmp/xui-connect.sh {code}"}
+
+
+
+@router.get("/api/connection/code/public-key")
+def code_public_key(code: str = ""):
+    """Chave PÚBLICA do painel dono do código, para o script de
+    conexão instalar no authorized_keys da máquina do cliente.
+    Não consome o código e nunca devolve a privada. Sem código
+    válido (uso único, 10 min), não devolve nada."""
+    panel_id = TenantDB(0).peek_code((code or "").strip().upper())
+    if not panel_id:
+        raise HTTPException(400, "Código inválido, expirado ou "
+                                 "já usado.")
+    CURRENT_PANEL_ID.set(panel_id)
+    public = (db.get_setting("ssh_key_public", "") or "").strip()
+    if not public:
+        raise HTTPException(404, "Chave do painel ainda não "
+                                 "gerada; gere um código novo.")
+    return PlainTextResponse(public + "\n")
+
+
+@router.post("/api/connection/ssh-key/revoke")
+def revoke_ssh_key(user=Depends(require_user)):
+    """Revoga o acesso das capas pela chave: apaga a privada
+    guardada neste painel. A linha que restar no
+    authorized_keys da máquina do cliente vira inútil (e ele
+    pode removê-la lá também). A conexão SQL não é tocada."""
+    for setting in ("ssh_key_private_enc", "ssh_key_public",
+                    "ssh_key_fingerprint", "ssh_key_status",
+                    "ssh_key_host", "ssh_key_user",
+                    "ssh_key_port"):
+        db.set_setting(setting, "")
+    db.log("Chave de acesso às capas revogada neste painel "
+           "(chave privada apagada). Para voltar a usar, rode "
+           "o comando de conexão automática de novo.")
+    return {"ok": True, "access": _cover_access_state()}
 
 
 @router.post("/api/connection/code/redeem")
@@ -720,7 +1026,171 @@ async def redeem_code(req: Request):
             "target": "xui"}
     db.save_connection(data)
     db.log(f"Conexão automática ativada via código: {data['host']} / {data['database']}")
-    return {"ok": True}
+    # Acesso das capas: o script instalou a chave pública do
+    # painel e devolve host/usuário/porta do SSH dele. Sem
+    # isso (script antigo ou falha na instalação), a conexão
+    # SQL vale igual e a chave fica pendente para rodar de novo.
+    key_installed = bool(body.get("ssh_key_installed"))
+    if key_installed and db.get_setting("ssh_key_private_enc", ""):
+        try:
+            clean = _clean_ssh_access({
+                "host": body.get("ssh_host") or data["host"],
+                "user": body.get("ssh_user") or "root",
+                "port": body.get("ssh_port") or 22})
+        except HTTPException:
+            clean = None
+        if clean and clean["host"]:
+            db.set_setting("ssh_key_host", clean["host"])
+            db.set_setting("ssh_key_user", clean["user"])
+            db.set_setting("ssh_key_port", str(clean["port"]))
+            db.set_setting("ssh_key_status", "active")
+            if db.get_setting("ssh_password_enc", ""):
+                # Migração do SSH manual antigo: com a chave
+                # ativa, nenhuma senha SSH fica guardada.
+                for setting in ("ssh_password_enc", "ssh_host",
+                                "ssh_user", "ssh_port"):
+                    db.set_setting(setting, "")
+                db.log("SSH manual antigo removido: o acesso à "
+                       "máquina agora é só pela chave exclusiva "
+                       "deste painel, sem senha guardada.")
+            db.log("Acesso às capas instalado pela conexão "
+                   "automática (chave exclusiva deste painel, "
+                   "sem senha SSH).")
+            return {"ok": True, "ssh_key_status": "active"}
+    return {"ok": True,
+            "ssh_key_status": _ssh_key_state()["status"]}
+
+
+# ---------------- Redefinir tudo ----------------
+def _remove_key_from_client_machine():
+    """Melhor esforço: remove a linha da chave exclusiva deste
+    painel do authorized_keys da máquina do cliente, usando o
+    próprio acesso (chave ou legado). Devolve True/False; falha
+    não bloqueia a redefinição — a privada é apagada aqui de
+    qualquer forma e a linha que restar vira inútil."""
+    machine = _machine_ssh()
+    if not machine["mode"] or not machine["host"]:
+        return False
+    comment = ssh_key.key_comment(CURRENT_PANEL_CODE.get())
+    try:
+        import paramiko
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(
+            paramiko.AutoAddPolicy())
+        try:
+            client.connect(machine["host"], port=machine["port"],
+                           username=machine["user"], timeout=10,
+                           banner_timeout=10, auth_timeout=10,
+                           look_for_keys=False, allow_agent=False,
+                           **machine["auth"])
+            cmd = ('f="$HOME/.ssh/authorized_keys"; '
+                   'if [ -f "$f" ]; then '
+                   f"grep -v ' {comment}$' \"$f\" "
+                   '> "$f.alpsync-tmp" || true; '
+                   'cat "$f.alpsync-tmp" > "$f"; '
+                   'rm -f "$f.alpsync-tmp"; chmod 600 "$f"; fi')
+            _stdin, stdout, _stderr = client.exec_command(
+                cmd, timeout=20)
+            code = stdout.channel.recv_exit_status()
+            return code == 0
+        finally:
+            client.close()
+    except Exception:
+        return False
+
+
+@router.post("/api/connection/reset")
+async def reset_panel(req: Request, user=Depends(require_user)):
+    """Redefinir tudo: desconecta o painel do servidor do
+    cliente e apaga toda a configuração DESTE painel (conexão,
+    sincronias e categorias mapeadas, automáticas, monitor,
+    alertas, logo nas capas, vínculos do Telegram, logs/jobs e
+    arquivos do painel), como na primeira vez. NÃO apaga conta,
+    plano, vencimento, login do painel, sugestões nem o
+    contador de redefinições, e NÃO apaga nada no servidor do
+    cliente (só tenta remover a chave exclusiva instalada lá).
+    Limite por painel (padrão 5) para um painel não ficar
+    trocando entre vários servidores; o admin pode liberar
+    mais. Confirmação forte: body {"confirm": "REDEFINIR"}."""
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    if str(body.get("confirm") or "").strip().upper() \
+            != "REDEFINIR":
+        raise HTTPException(
+            400, "Confirmação necessária: digite REDEFINIR para "
+                 "redefinir o painel.")
+    panel_id = CURRENT_PANEL_ID.get()
+    panel = current_panel()
+    info = _reset_info()
+    if info["remaining"] <= 0:
+        with models.session() as s:
+            s.add(models.AuditLog(
+                actor=f"panel:{panel.code}",
+                action="panel.reset_blocked",
+                detail=(f"painel {panel.code}: limite de "
+                        f"{info['limit']} redefinições atingido")))
+            s.commit()
+        raise HTTPException(
+            403, f"Limite de redefinições atingido: este painel "
+                 f"já usou as {info['limit']} redefinições "
+                 "permitidas. Para liberar mais uma, fale com o "
+                 "suporte.")
+    running = []
+    try:
+        running = db.running_jobs()
+    except Exception:
+        running = []
+    if running:
+        raise HTTPException(
+            409, "Há uma função em andamento neste painel "
+                 "(sincronia ou outra função pesada). Aguarde "
+                 "terminar ou aborte antes de redefinir, para "
+                 "não interromper o trabalho no meio.")
+    key_removed = _remove_key_from_client_machine()
+    with models.session() as s:
+        row = s.get(models.Panel, panel_id)
+        row.reset_count = int(row.reset_count or 0) + 1
+        used = row.reset_count
+        limit = int(row.reset_limit or 5)
+        for model in (models.PanelConnection, models.ConnectCode,
+                      models.PanelSetting, models.M3USnapshot,
+                      models.PanelJob, models.PanelLog,
+                      models.CoverLogoOriginal,
+                      models.CoverLogoPending,
+                      models.ChannelAudienceSample,
+                      models.SourceQualityHour,
+                      models.TelegramDestination,
+                      models.TelegramLinkCode,
+                      models.StagingCategory,
+                      models.StagingStream):
+            s.query(model).filter_by(panel_id=panel_id).delete(
+                synchronize_session=False)
+        s.add(models.AuditLog(
+            actor=f"panel:{panel.code}", action="panel.reset",
+            detail=(f"painel {panel.code}: redefinição "
+                    f"{used}/{limit}; chave removida da máquina "
+                    f"do cliente: {'sim' if key_removed else 'não'}")))
+        s.commit()
+    # Arquivos deste painel na nossa máquina (logo enviada,
+    # banner/vídeo das novidades etc.).
+    import shutil
+    for panel_files in (cover_logo.panel_dir(DATA_DIR, panel_id),
+                        promo_news.panel_dir(DATA_DIR, panel_id)):
+        if os.path.isdir(panel_files):
+            shutil.rmtree(panel_files, ignore_errors=True)
+    db.log(f"Painel redefinido ({used} de {limit} redefinições "
+           "usadas). Conecte de novo na tela Conexão para "
+           "começar do zero.")
+    return {"ok": True, "reset": {"used": used, "limit": limit,
+                                  "remaining": max(0, limit - used)},
+            "key_removed_from_client": key_removed,
+            "message": ("Painel redefinido: desconectado do "
+                        "servidor e configurações apagadas, como "
+                        "na primeira vez. Sua conta, plano, "
+                        "vencimento e login continuam os mesmos. "
+                        "Conecte de novo para começar.")}
 
 
 # ---------------- Servidores / catálogos ----------------
@@ -782,19 +1252,14 @@ def restart_server(server_id: int, user=Depends(require_user)):
     srv = next((s for s in ov["servers"] if int(s["id"]) == server_id), None)
     if not srv:
         raise HTTPException(404, "Servidor não encontrado.")
-    ssh_host_cfg = (db.get_setting("ssh_host", "") or "").strip()
-    ssh_user = (db.get_setting("ssh_user", "root") or "root").strip()
-    try:
-        ssh_port = int(db.get_setting("ssh_port", "22") or 22)
-    except ValueError:
-        ssh_port = 22
-    ssh_pw_enc = db.get_setting("ssh_password_enc", "")
-    if not ssh_pw_enc:
-        raise HTTPException(400, "Acesso SSH não configurado. Preencha o usuário e a senha SSH na tela Conexão, na seção 'Acesso SSH', para poder reiniciar servidores.")
-    ssh_password = fernet.decrypt(ssh_pw_enc.encode()).decode()
+    machine = _machine_ssh()
+    if not machine["mode"]:
+        raise HTTPException(400, "Sem acesso à sua máquina para reiniciar. Rode o comando de conexão automática na tela Conexão: ele instala a chave exclusiva deste painel e o reinício passa a funcionar por ela, sem senha SSH.")
+    ssh_host_cfg = machine["host"]
+    ssh_user, ssh_port = machine["user"], machine["port"]
     host = _ssh_host_for(srv, ssh_host_cfg, conn.get("host") or "")
     if not host:
-        raise HTTPException(400, "Não foi possível determinar o host SSH deste servidor. Preencha o host SSH na tela Conexão.")
+        raise HTTPException(400, "Não foi possível determinar o host deste servidor para reiniciar.")
     try:
         import paramiko
     except ImportError:
@@ -802,13 +1267,19 @@ def restart_server(server_id: int, user=Depends(require_user)):
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     try:
-        client.connect(host, port=ssh_port, username=ssh_user, password=ssh_password,
-                       timeout=15, banner_timeout=15, auth_timeout=15)
+        client.connect(host, port=ssh_port, username=ssh_user,
+                       timeout=15, banner_timeout=15, auth_timeout=15,
+                       look_for_keys=False, allow_agent=False,
+                       **machine["auth"])
         _stdin, stdout, stderr = client.exec_command("service xuione restart", timeout=60)
         out = stdout.read().decode(errors="replace")[-2000:]
         err = stderr.read().decode(errors="replace")[-2000:]
         code = stdout.channel.recv_exit_status()
     except Exception as exc:  # noqa: BLE001
+        if machine["mode"] == "automatica" and \
+                exc.__class__.__name__ == "AuthenticationException":
+            _mark_ssh_key_revoked()
+            raise HTTPException(400, f"A máquina recusou a chave deste painel ao reiniciar {srv['server_name']} ({host}): ela pode ter sido removida de lá, ou este servidor é um load balancer onde a chave não foi instalada (ela fica na máquina principal). Rode o comando de conexão automática na tela Conexão para reinstalar.")
         db.log(f"Reinício de {srv['server_name']} ({host}): FALHOU ({exc})", level="error")
         raise HTTPException(400, f"Não foi possível reiniciar {srv['server_name']} via SSH ({host}): {exc}")
     finally:
@@ -872,19 +1343,64 @@ def _xui_categories_for(target, kind):
     return out
 
 
+def _saved_sync_config(kind):
+    """Configuração de sincronia salva deste painel/tipo, já com as
+    fontes (config antiga de fonte única migra como Fonte 1)."""
+    raw = db.get_setting(f"sync_config_{kind}")
+    if not raw:
+        return None
+    try:
+        cfg = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    cfg = sync_sources.config_with_sources(cfg, kind=kind)
+    # Configuração antiga (antes da categorização automática)
+    # continua no Padrão, sem reconfigurar nada.
+    cfg["category_mode"] = auto_category.clean_mode(
+        cfg.get("category_mode"), kind)
+    return cfg
+
+
+def _sources_from_body(body, kind, fallback_saved=False):
+    """Fontes pedidas no corpo (formato novo sources ou antigo
+    url+source), validadas. Sem fontes no corpo, usa as salvas
+    quando fallback_saved. Erro vira 400 com mensagem clara, sem
+    expor link nenhum."""
+    body = body or {}
+    raw = body.get("sources")
+    if isinstance(raw, list) and any(
+            isinstance(s, dict) and str(s.get("url") or "").strip()
+            for s in raw):
+        try:
+            return sync_sources.validate_sources(raw, kind=kind)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    url = (body.get("url") or "").strip()
+    if url:
+        try:
+            return sync_sources.validate_sources(
+                [{"url": url, "source": body.get("source")}],
+                kind=kind)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    if fallback_saved:
+        cfg = _saved_sync_config(kind)
+        if cfg and cfg.get("sources"):
+            return cfg["sources"]
+    return []
+
+
 @router.get("/api/sync/config")
 def get_sync_config(kind: str, url: str | None = None, user=Depends(require_user)):
     if kind not in ("movie", "series", "channel"):
         raise HTTPException(400, "Tipo inválido.")
-    raw = db.get_setting(f"sync_config_{kind}")
-    if not raw:
-        return {"config": None}
-    try:
-        cfg = json.loads(raw)
-    except Exception:
+    cfg = _saved_sync_config(kind)
+    if not cfg:
         return {"config": None}
     if url and cfg.get("url") != url:
-        # O link mudou: a config antiga não vale mais.
+        # O link principal mudou: a config antiga não vale mais.
         return {"config": None, "url_changed": True}
     return {"config": cfg}
 
@@ -895,117 +1411,177 @@ async def save_sync_config(req: Request, user=Depends(require_user)):
     kind = body.get("kind")
     if kind not in ("movie", "series", "channel"):
         raise HTTPException(400, "Tipo inválido.")
-    cfg = {"kind": kind, "url": (body.get("url") or "").strip(),
+    # Fontes em ordem de prioridade (Filmes/Séries); quem manda só
+    # url+source continua salvando como Fonte 1. Salvar ainda sem
+    # link continua permitido, como sempre foi.
+    sources = _sources_from_body(body, kind)
+    cfg = {"kind": kind,
+           "url": sources[0]["url"] if sources else "",
+           "source": sources[0]["source"] if sources else "m3u",
+           "sources": sources,
            "bouquet": body.get("bouquet", ""),
            "adult_bouquet": body.get("adult_bouquet", ""),
            "mappings": body.get("mappings") or {},
            "adult": body.get("adult") or {},
            "selected": body.get("selected") or [],
            "mode": body.get("mode") if body.get("mode") in ("update", "fresh") else "update",
-           "source": body.get("source") if body.get("source") in ("m3u", "api") else "m3u"}
+           # Categorização automática deste tipo (manual é o
+           # padrão de sempre; canais sempre manual).
+           "category_mode": auto_category.clean_mode(
+               body.get("category_mode"), kind)}
     db.set_setting(f"sync_config_{kind}", json.dumps(cfg, ensure_ascii=False))
-    db.log(f"Configuração de sincronia salva ({kind}): buquê {cfg['bouquet']}, "
-           f"{len(cfg['selected'])} categorias marcadas")
+    db.log(f"Configuração de sincronia salva ({kind}): "
+           f"{len(sources)} fonte(s) em ordem de prioridade, "
+           f"buquê {cfg['bouquet']}, "
+           f"{len(cfg['selected'])} categorias marcadas, "
+           f"categorização {cfg['category_mode']}")
     return {"ok": True, "config": cfg}
+
+
+def _fetch_and_merge_sources(kind, sources, job_id=None, preview=False):
+    """Baixa TODAS as fontes (na ordem de prioridade) e mescla.
+
+    Manual, automática e leitura de prévia usam o mesmo caminho:
+    lista nova sempre, de todas as fontes, antes de comparar. Se
+    uma fonte falhar, levanta erro claro nomeando a fonte (só host
+    e método, nunca o link com credencial) e NADA é sincronizado
+    com lista antiga nem apagado. Na prévia de séries via API, o
+    catálogo (nome+categoria) basta para mesclar e contar; os
+    episódios são buscados na hora da sincronia."""
+    lists = []
+    meta = []
+    for idx, src in enumerate(sources, 1):
+        host = sync_sources.host_of(src["url"])
+        method = src["source"]
+        episodes_pending = False
+        if preview:
+            db.log(f"Lendo a Fonte {idx} ({method.upper()}, {host})...",
+                   job_id=job_id)
+        elif method == "api":
+            db.log(f"Buscando dados novos na API do provedor da "
+                   f"Fonte {idx} ({host}) antes de sincronizar...",
+                   job_id=job_id)
+        else:
+            db.log(f"Baixando a lista M3U nova da Fonte {idx} "
+                   f"({host}) antes de sincronizar...", job_id=job_id)
+        try:
+            if method == "api":
+                from .panel import xtream
+                if preview and kind == "series":
+                    lst = xtream.fetch_api_catalog_items(src["url"], kind)
+                    episodes_pending = True
+                else:
+                    lst = xtream.fetch_api_items(src["url"], kind)
+            else:
+                lst = fetch_m3u(src["url"])
+        except Exception as exc:  # noqa: BLE001
+            if preview:
+                raise ValueError(
+                    f"Não foi possível ler a Fonte {idx} "
+                    f"({method.upper()}, {host}): {_sanitize(exc)}. "
+                    "Confira o link, o usuário e a senha dessa fonte "
+                    "com o fornecedor. Nenhuma prévia parcial foi "
+                    "usada e nada foi alterado.")
+            if method == "api":
+                raise ValueError(
+                    f"Não foi possível buscar os dados novos na API "
+                    f"do provedor da Fonte {idx} ({host}): "
+                    f"{_sanitize(exc)}. Sincronia não executada com "
+                    "dados antigos e nada foi apagado; confira o "
+                    f"link da Fonte {idx} com o fornecedor.")
+            raise ValueError(
+                f"Não foi possível baixar a lista M3U nova da "
+                f"Fonte {idx} ({host}): {_sanitize(exc)}. "
+                "Sincronia não executada com a lista antiga e nada "
+                f"foi apagado; confira o link da Fonte {idx} com o "
+                "fornecedor.")
+        # Fonte que responde vazia (sem nenhum item deste tipo) é
+        # falha, não lista válida: sincronizar assim poderia apagar
+        # no modo do zero ou fingir que a fonte complementar não
+        # tinha nada. Para com erro claro e nada é alterado.
+        if not any(i.kind == kind for i in lst.items):
+            _label = {"movie": "filme", "series": "série",
+                      "channel": "canal"}[kind]
+            raise ValueError(
+                f"A Fonte {idx} ({method.upper()}, {host}) não "
+                f"trouxe nenhum {_label}. Confira o link, o método "
+                f"(M3U/API) e o usuário/senha dessa fonte com o "
+                "fornecedor. "
+                + ("Nenhuma prévia parcial foi usada e nada foi "
+                   "alterado." if preview else
+                   "Sincronia não executada e nada foi apagado."))
+        lists.append(lst)
+        meta.append({"method": method, "host": host,
+                     "episodes_pending": episodes_pending})
+    merged, stats, total = sync_sources.merge_lists(lists, kind, meta)
+    for st in stats:
+        db.log(f"Fonte {st['index']} ({st['method'].upper()}, "
+               f"{st['host']}): {st['titles']} títulos na fonte, "
+               f"{st['kept_items']} itens entraram na mesclagem, "
+               f"{st['duplicates_skipped']} repetidos ignorados por "
+               "já existirem nas fontes anteriores.", job_id=job_id)
+    return merged, stats, total
+
+
+def _category_counts(lst):
+    cat_counts = {}
+    for i in lst.items:
+        key = (i.group or "Sem categoria", i.kind)
+        cat_counts[key] = cat_counts.get(key, 0) + 1
+    return [{"name": k[0], "kind": k[1], "count": v}
+            for k, v in sorted(cat_counts.items())]
 
 
 @router.post("/api/m3u/read")
 @_heavy_endpoint("m3u-read")
 async def m3u_read(req: Request, user=Depends(require_user)):
     body = await req.json()
-    url = (body.get("url") or "").strip()
     kind = body.get("kind") if body.get("kind") in ("movie", "series", "channel") else None
-    if not url.startswith(("http://", "https://")):
-        raise HTTPException(400, "Informe um link M3U válido (http:// ou https://).")
-    source = body.get("source") if body.get("source") in ("m3u", "api") else "m3u"
-    episodes_pending = False
-    if source == "api":
-        from .panel.xtream import fetch_api_catalog, fetch_api_items
-        try:
-            if kind == "series":
-                counts, category_counts, _ = fetch_api_catalog(url, kind)
-                # Séries via API: a leitura traz só o catálogo (nomes/categorias);
-                # os episódios são buscados na hora da sincronia, em segundo plano.
-                episodes_pending = True
-                db.save_snapshot(url, counts, [])
-            else:
-                lst = fetch_api_items(url, kind)
-                counts = lst.counts()
-                db.save_snapshot(url, counts, [
-                    {"name": i.name, "url": i.url, "group": i.group, "kind": i.kind,
-                     "series": i.series, "season": i.season, "episode": i.episode,
-                     "tvg_id": i.tvg_id, "tvg_logo": i.tvg_logo, "cover": i.cover,
-                     "tmdb_id": i.tmdb_id, "year": i.year, "rating": i.rating,
-                     "plot": i.plot, "cast": i.cast, "director": i.director,
-                     "genre": i.genre, "release_date": i.release_date,
-                     "trailer": i.trailer, "runtime": i.runtime}
-                    for i in lst.items])
-                category_counts = None
-        except Exception as exc:  # noqa: BLE001
-            db.log(f"Falha ao ler via API: {_sanitize(exc)}", level="error")
-            raise HTTPException(400, f"Não foi possível ler pela API do provedor ({_sanitize(exc)}). Confira o link, o usuário e a senha da lista com o fornecedor.")
-        if kind == "series":
-            out_counts = counts
-        else:
-            out_counts = counts
-    else:
-        try:
-            lst = fetch_m3u(url)
-        except Exception as exc:  # noqa: BLE001
-            db.log(f"Falha ao ler M3U: {_sanitize(exc)}", level="error")
-            raise HTTPException(400, f"Não foi possível ler o link M3U ({_sanitize(exc)}). Confira o link, o usuário e a senha da lista com o fornecedor.")
-        counts = lst.counts()
-        db.save_snapshot(url, counts, [
-            {"name": i.name, "url": i.url, "group": i.group, "kind": i.kind,
-             "series": i.series, "season": i.season, "episode": i.episode,
-             "tvg_id": i.tvg_id, "tvg_logo": i.tvg_logo}
-            for i in lst.items])
-        category_counts = None
-        out_counts = counts
-    from .panel.m3u import M3UList as _M3UList
-    if source == "api" and kind == "series":
-        lst = _M3UList([])
-    _host = urlparse(url).hostname or ""
-    db.log(f"Lista lida ({source}) em {_host}: {counts['movies']} filmes, {counts['series']} séries "
-           f"({counts['episodes']} episódios), {counts['channels']} canais")
+    effective_kind = kind or "movie"
+    sources = _sources_from_body(body, effective_kind)
+    if not sources:
+        raise HTTPException(400, "Informe o link da Fonte 1 "
+                                 "(http:// ou https://) para ler.")
+    try:
+        lst, stats, merge_total = _fetch_and_merge_sources(
+            effective_kind, sources, preview=True)
+    except ValueError as exc:
+        db.log(f"Falha ao ler as fontes: {_sanitize(exc)}", level="error")
+        raise HTTPException(400, str(exc))
+    counts = sync_sources.merged_counts(lst.items)
+    category_counts = _category_counts(lst)
+    episodes_pending = any(s["episodes_pending"] for s in stats)
+    fingerprint = sync_sources.sources_fingerprint(sources)
+    _save_fresh_snapshot(sources[0]["url"], lst, kind=effective_kind,
+                         stats=stats, merge_total=merge_total,
+                         fingerprint=fingerprint)
+    db.log(f"Fontes lidas e mescladas ({len(sources)} fonte(s)): "
+           f"{counts['movies']} filmes, {counts['series']} séries "
+           f"({counts['episodes']} episódios), "
+           f"{counts['channels']} canais; "
+           f"{merge_total['duplicates_skipped']} repetidos ignorados "
+           "na mesclagem.")
     target, _ = get_target()
-    # Contagem por categoria da lista (por tipo), para a tabela de mapeamento.
-    if category_counts is None:
-        cat_counts: dict[tuple[str, str], int] = {}
-        for i in lst.items:
-            key = (i.group or "Sem categoria", i.kind)
-            cat_counts[key] = cat_counts.get(key, 0) + 1
-        category_counts = [{"name": k[0], "kind": k[1], "count": v}
-                           for k, v in sorted(cat_counts.items())]
+    # Configuração salva continua valendo quando a Fonte 1 é a mesma
+    # (adicionar/remover fonte complementar não desfaz categorias,
+    # mapeamento nem buquê já configurados; categoria nova da fonte
+    # nova entra desmarcada para o cliente decidir).
     saved = None
-    raw = db.get_setting(f"sync_config_{kind}") if kind else None
-    if raw:
-        try:
-            cfg = json.loads(raw)
-            if cfg.get("url") == url:
-                saved = cfg
-        except Exception:
-            pass
-    out = {"counts": out_counts, "target_counts": target.counts(),
-           "categories": lst.categories or [c["name"] for c in category_counts],
+    cfg = _saved_sync_config(effective_kind) if kind else None
+    if cfg and cfg.get("sources") and (
+            sync_sources.sources_fingerprint(cfg["sources"]) == fingerprint
+            or cfg["sources"][0]["url"] == sources[0]["url"]):
+        saved = cfg
+    out = {"counts": counts, "target_counts": target.counts(),
+           "categories": lst.categories,
            "series": lst.series_names[:50],
            "category_counts": category_counts,
            "sample": [{"name": i.name, "group": i.group, "kind": i.kind}
                       for i in lst.items[:20]],
-           "saved_config": saved, "source": source,
+           "saved_config": saved, "source": sources[0]["source"],
+           "sources_preview": stats, "merge_total": merge_total,
+           "sources_count": len(sources),
            "episodes_pending": episodes_pending}
-    # Resumo pré-calculado da lista, guardado para a abertura da tela de
-    # sincronia não precisar reprocessar os ~288 mil itens do snapshot
-    # (~10 s a cada abertura). Só releia/reprocesse ao clicar Ler link.
-    try:
-        db.set_setting("m3u_summary", json.dumps({
-            "url": url, "counts": out_counts, "category_counts": category_counts,
-            "series": (lst.series_names or [])[:50],
-            "sample": [{"name": i.name, "group": i.group, "kind": i.kind}
-                       for i in lst.items[:20]],
-            "item_count": len(lst.items)}, ensure_ascii=False))
-    except Exception:
-        pass
     if kind:
         out["xui_categories"] = _xui_categories_for(target, kind)
     return out
@@ -1013,45 +1589,59 @@ async def m3u_read(req: Request, user=Depends(require_user)):
 
 @router.get("/api/m3u/snapshot")
 def m3u_snapshot(kind: str, user=Depends(require_user)):
-    """Reconstrói a resposta de /api/m3u/read a partir do último snapshot
-    guardado, SEM baixar o link de novo. Usado ao abrir a tela de sincronia
-    para a configuração (buquê + categorias/mapeamento) já vir preenchida
-    como estava. "Ler link" continua existindo para atualizar a lista."""
+    """Reconstrói a resposta de /api/m3u/read a partir da última
+    leitura guardada DESTE tipo, SEM baixar os links de novo. Usado
+    ao abrir a tela de sincronia para a configuração (fontes, buquê
+    e categorias/mapeamento) já vir preenchida como estava. Se as
+    fontes salvas mudaram desde a última leitura, avisa
+    (sources_stale) para o cliente ler os links de novo antes de
+    sincronizar — a prévia guardada não finge ser das fontes novas.
+    "Ler link" continua existindo para atualizar as listas."""
     if kind not in ("movie", "series", "channel"):
         raise HTTPException(400, "Tipo inválido (movie, series ou channel).")
+    cfg = _saved_sync_config(kind)
     snap = db.latest_snapshot()
-    if not snap:
-        raise HTTPException(404, "Nenhuma lista lida ainda. Leia o link primeiro.")
-    # Resumo pré-calculado (guardado ao ler o link, em "m3u_summary"):
-    # a tela abre servindo contagens/categorias já calculadas, SEM
-    # reprocessar os ~288 mil itens do snapshot (~10 s a cada abertura).
-    # Só o Ler link reprocessa a lista completa. As contagens do banco
-    # (target_counts) e as categorias do XUI continuam frescas, com
-    # cache curto de 30/60 s.
+    # Resumo pré-calculado por tipo (guardado ao ler os links): a
+    # tela abre servindo contagens/categorias já calculadas, SEM
+    # reprocessar os ~288 mil itens do snapshot. Resumo antigo, sem
+    # tipo, só vale se for do mesmo link do snapshot guardado.
     summary = None
-    try:
-        raw_sum = db.get_setting("m3u_summary")
-        if raw_sum:
-            summary = json.loads(raw_sum)
-            if summary.get("url") != snap.get("url"):
-                summary = None
-    except Exception:
-        summary = None
+    for key in (f"m3u_summary_{kind}", "m3u_summary"):
+        try:
+            raw_sum = db.get_setting(key)
+            if not raw_sum:
+                continue
+            candidate = json.loads(raw_sum)
+        except Exception:
+            continue
+        if key == "m3u_summary" and snap \
+                and candidate.get("url") != snap.get("url"):
+            continue
+        # Resumo de outro tipo (mesmo link serve Filmes e Séries)
+        # não vale para esta tela: a prévia seria do tipo errado.
+        if candidate.get("kind") and candidate["kind"] != kind:
+            continue
+        summary = candidate
+        break
     if summary is not None:
         counts = summary["counts"]
         category_counts = summary["category_counts"]
         series_names = list(summary.get("series") or [])
         sample = summary.get("sample") or []
         item_count = int(summary.get("item_count") or 0)
-    else:
-        # Snapshot antigo, sem resumo guardado: calcula uma vez e guarda,
-        # para as próximas aberturas já virem do resumo.
+        stats = summary.get("sources_preview") or []
+        merge_total = summary.get("merge_total")
+        fingerprint = summary.get("sources_fingerprint") or ""
+        summary_url = summary.get("url") or ""
+    elif snap:
+        # Snapshot antigo, sem resumo guardado: calcula uma vez e
+        # guarda, para as próximas aberturas já virem do resumo.
         try:
             counts = json.loads(snap["counts"])
             items = json.loads(snap["items_json"] or "[]")
         except Exception:
             raise HTTPException(400, "Snapshot guardado inválido. Leia o link de novo.")
-        cat_counts: dict[tuple[str, str], int] = {}
+        cat_counts = {}
         for i in items:
             key = (i.get("group") or "Sem categoria", i.get("kind") or "")
             cat_counts[key] = cat_counts.get(key, 0) + 1
@@ -1059,27 +1649,37 @@ def m3u_snapshot(kind: str, user=Depends(require_user)):
                            for k, v in sorted(cat_counts.items())]
         series_names = []
         for i in items:
-            if i.get("kind") == "series" and i.get("series") and i["series"] not in series_names:
+            if i.get("kind") == "series" and i.get("series") \
+                    and i["series"] not in series_names:
                 series_names.append(i["series"])
-        sample = [{"name": i.get("name"), "group": i.get("group"), "kind": i.get("kind")}
-                  for i in items[:20]]
+        sample = [{"name": i.get("name"), "group": i.get("group"),
+                   "kind": i.get("kind")} for i in items[:20]]
         item_count = len(items)
+        stats, merge_total, fingerprint = [], None, ""
+        summary_url = snap.get("url") or ""
         try:
-            db.set_setting("m3u_summary", json.dumps({
-                "url": snap.get("url"), "counts": counts,
-                "category_counts": category_counts, "series": series_names[:50],
-                "sample": sample, "item_count": item_count}, ensure_ascii=False))
+            db.set_setting(f"m3u_summary_{kind}", json.dumps({
+                "url": summary_url, "counts": counts,
+                "category_counts": category_counts,
+                "series": series_names[:50], "sample": sample,
+                "item_count": item_count}, ensure_ascii=False))
         except Exception:
             pass
+    else:
+        raise HTTPException(404, "Nenhuma lista lida ainda. Leia o link primeiro.")
+    # Fontes salvas diferentes das da leitura guardada: prévia velha.
+    sources_stale = False
+    if cfg and cfg.get("sources"):
+        if fingerprint:
+            sources_stale = fingerprint != \
+                sync_sources.sources_fingerprint(cfg["sources"])
+        elif summary_url:
+            sources_stale = cfg["sources"][0]["url"] != summary_url
     saved = None
-    raw = db.get_setting(f"sync_config_{kind}")
-    if raw:
-        try:
-            cfg = json.loads(raw)
-            if cfg.get("url") == snap.get("url"):
-                saved = cfg
-        except Exception:
-            pass
+    if cfg and cfg.get("sources") and (
+            not sources_stale
+            or cfg["sources"][0]["url"] == summary_url):
+        saved = cfg
     target, _ = get_target()
     return {"counts": counts, "target_counts": _target_counts(),
             "categories": [c["name"] for c in category_counts],
@@ -1087,9 +1687,13 @@ def m3u_snapshot(kind: str, user=Depends(require_user)):
             "category_counts": category_counts,
             "sample": sample,
             "saved_config": saved,
-            "source": (saved or {}).get("source", "m3u"),
-            "episodes_pending": bool(saved and saved.get("source") == "api"
-                                    and kind == "series" and not item_count),
+            "source": (cfg or {}).get("source", "m3u"),
+            "sources_preview": stats, "merge_total": merge_total,
+            "sources_stale": sources_stale,
+            "episodes_pending": bool(
+                any(s.get("episodes_pending") for s in stats)
+                or (cfg and cfg.get("source") == "api"
+                    and kind == "series" and not item_count)),
             "xui_categories": _xui_categories_for(target, kind),
             "from_snapshot": True}
 
@@ -1109,28 +1713,106 @@ async def sync_kind(kind: str, req: Request, user=Depends(require_user)):
     mode = body.get("mode") if body.get("mode") in ("update", "fresh") else "update"
     if kind == "channel":
         mode = "update"
-    source = body.get("source") if body.get("source") in ("m3u", "api") else "m3u"
-    url = (body.get("url") or "").strip()
-    if not url:
-        # Sem link no pedido: usa o link da última leitura para baixar
-        # a lista nova; sem nenhum link, não há o que sincronizar.
+    # Categorização deste tipo: a da tela, ou a salva na
+    # configuração deste painel/tipo. Valor inválido é recusado
+    # com explicação, sem sincronizar no modo errado.
+    if body.get("category_mode") is not None:
+        if body.get("category_mode") not in auto_category.MODES:
+            raise HTTPException(
+                400, "Modo de categorização inválido (manual, "
+                     "platform ou genre).")
+        category_mode = auto_category.clean_mode(
+            body.get("category_mode"), kind)
+    else:
+        saved_cfg = _saved_sync_config(kind) or {}
+        category_mode = auto_category.clean_mode(
+            saved_cfg.get("category_mode"), kind)
+    # Fontes em ordem de prioridade: as da tela, ou as salvas na
+    # configuração deste tipo, ou o link da última leitura.
+    sources = _sources_from_body(body, kind, fallback_saved=True)
+    if not sources:
         snap = db.latest_snapshot()
-        url = (snap or {}).get("url") or ""
-    if not url:
-        raise HTTPException(400, "Informe o link da lista (Ler link) antes de sincronizar.")
-    # A lista é baixada DE NOVO em segundo plano dentro do worker,
-    # antes de comparar quantidades e sincronizar (pedido do Alan:
-    # nunca sincronizar a partir do snapshot antigo). A trava de
-    # quantidade roda lá dentro, já com as contagens da lista nova.
+        snap_url = (snap or {}).get("url") or ""
+        if snap_url:
+            sources = [{"url": snap_url,
+                        "source": body.get("source")
+                        if body.get("source") in ("m3u", "api")
+                        else "m3u"}]
+    if not sources:
+        raise HTTPException(400, "Informe o link da Fonte 1 (Ler link) antes de sincronizar.")
+    # As listas são baixadas DE NOVO, de todas as fontes, em segundo
+    # plano dentro do worker, antes de comparar quantidades e
+    # sincronizar (pedido do Alan: nunca sincronizar a partir do
+    # snapshot antigo). A trava de quantidade roda lá dentro, já com
+    # as contagens da mesclagem nova.
     _guard_heavy(body, _heavy_label(kind), hard_kinds=(kind,))
-    job_id = _start_sync_job(kind, bouquet, mappings, selected, source=source, url=url,
-                             adult_map=adult, adult_bouquet=adult_bouquet, mode=mode)
+    job_id = _start_sync_job(kind, bouquet, mappings, selected,
+                             source=sources[0]["source"],
+                             url=sources[0]["url"], sources=sources,
+                             adult_map=adult, adult_bouquet=adult_bouquet,
+                             mode=mode, category_mode=category_mode)
     if not job_id:
         raise HTTPException(409, f"Já existe uma sincronia de {kind} em andamento. "
                                  "Aguarde terminar ou aborte a atual antes de iniciar outra.")
     return {"job_id": job_id, "status": "running", "kind": kind,
-            "bouquet": bouquet, "total": 0, "target": get_target()[1]}
+            "bouquet": bouquet, "total": 0,
+            "sources_count": len(sources),
+            "category_mode": category_mode,
+            "target": get_target()[1]}
 
+
+
+@router.post("/api/sync/auto-category/preview")
+async def auto_category_preview(req: Request,
+                                user=Depends(require_user)):
+    """Prévia da categorização automática deste tipo, sem alterar
+    nada e sem consultar o TMDB: usa o catálogo atual do XUI e o
+    que este painel já identificou antes (cache). Título ainda
+    não identificado entra como "a identificar na sincronia" —
+    a prévia nunca inventa categoria. Também diz se o TMDB está
+    ativo no XUI (chave configurada, lida na hora e nunca
+    devolvida nem gravada)."""
+    body = await req.json()
+    kind = body.get("kind")
+    if kind not in ("movie", "series"):
+        raise HTTPException(
+            400, "Tipo inválido (movie ou series).")
+    mode = body.get("category_mode") or body.get("mode")
+    if mode not in ("platform", "genre"):
+        raise HTTPException(
+            400, "Escolha Por plataforma ou Por gênero para ver "
+                 "a prévia da categorização automática.")
+    target, _target_kind = get_target()
+    try:
+        api_key, _language = target.get_tmdb_key()
+    except Exception:
+        api_key = ""
+    tmdb_active = bool(api_key)
+    catalog = []
+    if hasattr(target, "top10_catalog"):
+        try:
+            catalog = target.top10_catalog(kind) or []
+        except Exception:
+            catalog = []
+    cache_entries = auto_category.load_cache(db, kind, mode)
+    preview = auto_category.preview_from_catalog(
+        catalog, kind, mode, cache_entries)
+    label = "filmes" if kind == "movie" else "séries"
+    mode_label = "plataforma" if mode == "platform" else "gênero"
+    warning = ""
+    if not tmdb_active:
+        warning = (
+            "Não encontrei a chave do TMDB configurada no seu "
+            f"XUI: sem TMDB ativo, a categorização por "
+            f"{mode_label} não é aplicada e a sincronia de "
+            f"{label} segue pelo mapeamento manual, com aviso. "
+            "Configure a chave do TMDB no XUI (é a mesma que a "
+            "sincronia usa para capa e sinopse).")
+    return {"kind": kind, "category_mode": mode,
+            "tmdb_active": tmdb_active, "warning": warning,
+            "reserve_name": auto_category.category_name(
+                kind, mode, ""),
+            "preview": preview}
 
 
 # ---------------- Sincronia: job em segundo plano + automática ----------------
@@ -1156,9 +1838,13 @@ def _running_job(kind):
     return None
 
 
-def _save_fresh_snapshot(url, lst):
-    """Guarda a lista recém-baixada como snapshot + resumo da tela."""
-    counts = lst.counts()
+def _save_fresh_snapshot(url, lst, kind=None, stats=None,
+                         merge_total=None, fingerprint=None):
+    """Guarda a lista recém-baixada (já mesclada) como snapshot +
+    resumo da tela daquele tipo. O resumo nunca guarda link de
+    fonte além do link principal que já era guardado — as fontes
+    entram só como host/método/contagens e impressão digital."""
+    counts = sync_sources.merged_counts(lst.items)
     db.save_snapshot(url, counts, [
         {"name": i.name, "url": i.url, "group": i.group, "kind": i.kind,
          "series": i.series, "season": i.season, "episode": i.episode,
@@ -1168,69 +1854,70 @@ def _save_fresh_snapshot(url, lst):
          "genre": i.genre, "release_date": i.release_date,
          "trailer": i.trailer, "runtime": i.runtime}
         for i in lst.items])
-    cat_counts = {}
-    for i in lst.items:
-        key = (i.group or "Sem categoria", i.kind)
-        cat_counts[key] = cat_counts.get(key, 0) + 1
+    summary = {
+        "url": url, "kind": kind or "", "counts": counts,
+        "category_counts": _category_counts(lst),
+        "series": (lst.series_names or [])[:50],
+        "sample": [{"name": i.name, "group": i.group, "kind": i.kind}
+                   for i in lst.items[:20]],
+        "item_count": len(lst.items),
+        "sources_preview": stats or [],
+        "merge_total": merge_total,
+        "sources_fingerprint": fingerprint or ""}
     try:
-        db.set_setting("m3u_summary", json.dumps({
-            "url": url, "counts": counts,
-            "category_counts": [{"name": k[0], "kind": k[1], "count": v}
-                                for k, v in sorted(cat_counts.items())],
-            "series": (lst.series_names or [])[:50],
-            "sample": [{"name": i.name, "group": i.group, "kind": i.kind}
-                       for i in lst.items[:20]],
-            "item_count": len(lst.items)}, ensure_ascii=False))
+        payload = json.dumps(summary, ensure_ascii=False)
+        db.set_setting("m3u_summary", payload)
+        if kind:
+            db.set_setting(f"m3u_summary_{kind}", payload)
     except Exception:
         pass
     return counts
 
 
-def _fetch_fresh_list(kind, source, url, job_id=None):
-    """Baixa a lista NOVA antes de sincronizar (manual e automática).
+def _fetch_fresh_sources(kind, sources, job_id=None):
+    """Baixa as listas NOVAS de todas as fontes e mescla, antes de
+    sincronizar (manual e automática).
 
-    Pedido do Alan: ao iniciar, o sistema baixa outra M3U nova em
+    Pedido do Alan: ao iniciar, o sistema baixa as listas novas em
     segundo plano, compara as quantidades com o banco e só então
     atualiza o que não tem — nunca sincroniza a partir do snapshot
-    antigo. Se o download falhar, levanta erro claro e a sincronia
-    NÃO roda com a lista velha (nunca fingir que baixou)."""
-    host = urlparse(url or "").hostname or ""
-    if source == "api":
-        from .panel.xtream import fetch_api_items
-        db.log(f"Buscando dados novos na API do provedor ({host}) "
-               "antes de sincronizar...", job_id=job_id)
-        try:
-            lst = fetch_api_items(url, kind)
-        except Exception as exc:  # noqa: BLE001
-            raise ValueError(
-                f"Não foi possível buscar os dados novos na API do "
-                f"provedor ({_sanitize(exc)}). Sincronia não executada "
-                "com dados antigos; confira o link com o fornecedor.")
-    else:
-        db.log(f"Baixando a lista M3U nova ({host}) antes de "
-               "sincronizar...", job_id=job_id)
-        try:
-            lst = fetch_m3u(url)
-        except Exception as exc:  # noqa: BLE001
-            raise ValueError(
-                f"Não foi possível baixar a lista M3U nova "
-                f"({_sanitize(exc)}). Sincronia não executada com a "
-                "lista antiga; confira o link com o fornecedor.")
-    counts = _save_fresh_snapshot(url, lst)
-    db.log(f"Lista nova baixada ({source}): {counts['movies']} filmes, "
-           f"{counts['series']} séries ({counts['episodes']} episódios), "
-           f"{counts['channels']} canais. Comparando com o banco...",
-           job_id=job_id)
+    antigo. Se uma fonte falhar, levanta erro claro nomeando a
+    fonte e a sincronia NÃO roda com lista velha nem apaga nada
+    (a limpeza do modo do zero só acontece depois, dentro do
+    run_sync, com a mesclagem já pronta)."""
+    lst, stats, merge_total = _fetch_and_merge_sources(
+        kind, sources, job_id=job_id, preview=False)
+    counts = _save_fresh_snapshot(
+        sources[0]["url"], lst, kind=kind, stats=stats,
+        merge_total=merge_total,
+        fingerprint=sync_sources.sources_fingerprint(sources))
+    db.log(f"Lista nova baixada (mesclagem de {len(sources)} "
+           f"fonte(s)): {counts['movies']} filmes, "
+           f"{counts['series']} séries ({counts['episodes']} "
+           f"episódios), {counts['channels']} canais; "
+           f"{merge_total['duplicates_skipped']} repetidos ignorados "
+           "na mesclagem. Comparando com o banco...", job_id=job_id)
+    return lst, stats, merge_total
+
+
+def _fetch_fresh_list(kind, source, url, job_id=None):
+    """Fonte única (compatibilidade): mesma regra de baixar a lista
+    nova antes de sincronizar."""
+    lst, _stats, _total = _fetch_fresh_sources(
+        kind, [{"url": url, "source": source}], job_id=job_id)
     return lst
 
 
 def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
                     adult_map=None, adult_bouquet=None, mode="update",
-                    automatic=False):
+                    automatic=False, sources=None,
+                    category_mode="manual"):
     """Inicia uma sincronia em segundo plano e devolve o job_id.
-    Toda sincronia (manual e automática) baixa a lista nova do link
-    configurado dentro do worker, antes de comparar quantidades e
-    sincronizar; o snapshot guardado é atualizado com a leitura nova.
+    Toda sincronia (manual e automática) baixa as listas novas de
+    todas as fontes configuradas (em ordem de prioridade) dentro do
+    worker, mescla, e só então compara quantidades e sincroniza; o
+    snapshot guardado é atualizado com a mesclagem nova. Sem
+    sources, vale a fonte única de sempre (url + source).
     Devolve None se já houver uma sincronia desse tipo em andamento.
     O job é criado no banco ANTES da thread, para a tela nunca dar
     "Relatório não encontrado" enquanto o worker ainda está carregando
@@ -1248,10 +1935,48 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
                  "log": [], "details": []})
 
     panel_id = CURRENT_PANEL_ID.get()
+    panel_code = CURRENT_PANEL_CODE.get()
 
     def _worker():
         CURRENT_PANEL_ID.set(panel_id)
+        CURRENT_PANEL_CODE.set(panel_code)
         summary = None
+        # Logo nas capas: filmes/séries novos desta sincronia são
+        # anotados e recebem a capa personalizada em segundo plano
+        # logo depois (gerar capa nunca trava a sincronia).
+        cover_collector = None
+        cover_warning = ""
+        if kind in ("movie", "series"):
+            try:
+                _cl_all = cover_logo.load_config(db)
+                _cl_cfg = cover_logo.kind_config(_cl_all, kind)
+                if _cl_cfg.get("enabled") \
+                        and _cl_cfg.get("logo_hash"):
+                    # As capas ficam na máquina do cliente: sem
+                    # SSH/domínio, a sincronia segue normal sem
+                    # logo e o aviso fica no log/relatório.
+                    _store, _reason = _cover_storage(kind, _cl_all)
+                    if _store is not None:
+                        cover_collector = []
+                    else:
+                        cover_warning = _reason
+            except Exception:
+                cover_collector = None
+        # Banner/vídeo das novidades daquele tipo: com alguma das
+        # opções ligada, as novidades são anotadas durante a
+        # sincronia e o material é gerado em segundo plano logo
+        # depois (gerar nunca trava a sincronia).
+        promo_collector = None
+        promo_banner = promo_video = False
+        if kind in ("movie", "series"):
+            try:
+                promo_banner, promo_video = promo_news.enabled_for(
+                    promo_news.load_config(db), kind)
+                if promo_banner or promo_video:
+                    promo_collector = []
+            except Exception:
+                promo_collector = None
+                promo_banner = promo_video = False
         if automatic and not _wait_heavy_clear(
                 exclude_job_id=job_id,
                 label=f"sincronia automática de "
@@ -1267,17 +1992,28 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
             return
         SYNC_SEMAPHORE.acquire()
         try:
-            fetch_url = url
-            if not fetch_url:
+            job_sources = sync_sources.clean_sources(
+                sources, url, source, kind=kind)
+            if not job_sources:
                 snap = db.latest_snapshot()
-                fetch_url = (snap or {}).get("url") or ""
-            if not fetch_url:
-                raise ValueError("Informe o link da lista (Ler link) antes de sincronizar.")
-            lst = _fetch_fresh_list(kind, source, fetch_url, job_id=job_id)
+                snap_url = (snap or {}).get("url") or ""
+                if snap_url:
+                    job_sources = [{"url": snap_url, "source": source}]
+            if not job_sources:
+                raise ValueError("Informe o link da Fonte 1 (Ler link) antes de sincronizar.")
+            lst, stats, _merge_total = _fetch_fresh_sources(
+                kind, job_sources, job_id=job_id)
             tgt, _ = get_target()
             summary = run_sync(db, tgt, lst, kind, bouquet, mappings=mappings,
-                               selected=selected, job_id=job_id, url=fetch_url,
-                               adult_map=adult_map, adult_bouquet=adult_bouquet, mode=mode)
+                               selected=selected, job_id=job_id,
+                               url=job_sources[0]["url"],
+                               urls=[s["url"] for s in job_sources],
+                               source_stats=stats,
+                               adult_map=adult_map, adult_bouquet=adult_bouquet, mode=mode,
+                               cover_collector=cover_collector,
+                               category_mode=auto_category.clean_mode(
+                                   category_mode, kind),
+                               new_items_collector=promo_collector)
         except Exception as exc:  # noqa: BLE001
             db.log(f"Sincronia {kind} ERRO: {_sanitize(exc)}", level="error", job_id=job_id)
             try:
@@ -1293,6 +2029,151 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
         # quebra a sincronia — qualquer falha vira só um log.
         finally:
             SYNC_SEMAPHORE.release()
+        # Logo nas capas dos novos: enfileira (persistido) e dispara
+        # o trabalho em segundo plano. Se outra função pesada estiver
+        # rodando, fica na fila e é aplicado no próximo Refazer/
+        # sincronia — nunca empilha nem quebra a sincronia.
+        if cover_warning and summary is not None:
+            summary["cover_logo"] = {"queued": 0, "job_id": None,
+                                     "warning": cover_warning}
+            try:
+                db.save_job(job_id, kind, bouquet,
+                            summary.get("status") or "done", summary)
+            except Exception:
+                pass
+            db.log(f"Logo nas capas: {cover_warning} A sincronia "
+                   "seguiu normal, sem logo nos novos.",
+                   level="warning", job_id=job_id)
+        if cover_collector:
+            try:
+                queued = cover_logo.enqueue_pending(panel_id,
+                                                    cover_collector)
+                cover_job = None
+                if queued and not _running_heavy_jobs():
+                    cover_job = _start_cover_logo_job(
+                        "pending", [kind], automatic=True)
+                if summary is not None:
+                    summary["cover_logo"] = {"queued": queued,
+                                             "job_id": cover_job}
+                    db.save_job(job_id, kind, bouquet,
+                                summary.get("status") or "done", summary)
+                db.log(f"Logo nas capas: {queued} item(ns) novo(s) na "
+                       "fila para receber a capa personalizada"
+                       + (" — aplicando em segundo plano."
+                          if cover_job else
+                          " — será aplicado quando o caminho estiver "
+                          "livre (botão Refazer capas)."),
+                       job_id=job_id)
+            except Exception as exc:  # noqa: BLE001
+                db.log(f"Logo nas capas: falha ao enfileirar os novos "
+                       f"({_sanitize(exc)}). A sincronia não foi "
+                       "afetada.", level="warning", job_id=job_id)
+        # Top 10 automático: ao fim de cada sincronia daquele tipo
+        # (manual e automática), a categoria especial é remontada
+        # em segundo plano com o ranking atual — inclusive quando
+        # a trava de quantidade bloqueou ou a sincronia foi
+        # abortada (o ranking muda com o tempo e o modo do zero
+        # apaga as categorias; a fase de correção preserva a
+        # referência do Top 10 nos itens). Erro de download não
+        # mexeu no catálogo, então não precisa remontar. Montar o
+        # Top 10 nunca trava nem quebra a sincronia: falha vira
+        # log e aviso na tela do bloco.
+        if kind in ("movie", "series") and summary is not None \
+                and summary.get("status") in ("done", "blocked",
+                                              "aborted"):
+            try:
+                if top10.load_config(db)[kind]["enabled"]:
+                    top10_job = _start_top10_job(kind, "refresh",
+                                                 automatic=True)
+                    summary["top10"] = {"job_id": top10_job}
+                    db.save_job(job_id, kind, bouquet,
+                                summary.get("status") or "done",
+                                summary)
+                    db.log(
+                        "Top 10: categoria automática sendo "
+                        "atualizada em segundo plano"
+                        + ("." if top10_job else
+                           " assim que a atualização atual terminar."),
+                        job_id=job_id)
+            except Exception as exc:  # noqa: BLE001
+                db.log(f"Top 10: falha ao disparar a atualização "
+                       f"({_sanitize(exc)}). A sincronia não foi "
+                       "afetada.", level="warning", job_id=job_id)
+        # Banner/vídeo das novidades: só ao fim de sincronia
+        # concluída daquele tipo (manual e automática) e só se
+        # entrou novidade — sem novidade, nada é gerado. Roda em
+        # segundo plano, sem travar nem quebrar a sincronia; o
+        # resultado entra no relatório desta sincronia quando a
+        # geração termina. Nenhum aviso novo é enviado: o
+        # material fica para baixar no bloco da tela.
+        if kind in ("movie", "series") and summary is not None \
+                and (promo_banner or promo_video):
+            label = promo_news.LABELS[kind].lower()
+            try:
+                if summary.get("status") != "done":
+                    summary["promo"] = {"skipped": (
+                        "não gerado porque a sincronia não foi "
+                        "concluída.")}
+                else:
+                    if kind == "movie":
+                        new_count = int(
+                            summary.get("inserted") or 0)
+                    else:
+                        new_count = int(
+                            summary.get("series_new_count") or 0) \
+                            + int(summary.get(
+                                "series_updated_count") or 0)
+                    items = promo_collector or []
+                    if not new_count:
+                        summary["promo"] = {"skipped": (
+                            "não gerado porque não entrou "
+                            "novidade nesta sincronia.")}
+                        db.log(
+                            f"Banner/vídeo das novidades de "
+                            f"{label}: sem novidade nesta "
+                            "sincronia, nada foi gerado.",
+                            job_id=job_id)
+                    elif not items:
+                        summary["promo"] = {"skipped": (
+                            "não gerado porque as novidades "
+                            "desta sincronia são só de conteúdo "
+                            "adulto, que fica fora do material "
+                            "de divulgação.")}
+                        db.log(
+                            f"Banner/vídeo das novidades de "
+                            f"{label}: novidades só de conteúdo "
+                            "adulto, nada foi gerado.",
+                            job_id=job_id)
+                    else:
+                        promo_job = _start_promo_job(
+                            kind, items, new_count,
+                            sync_job_id=job_id,
+                            automatic=automatic)
+                        summary["promo"] = {
+                            "job_id": promo_job,
+                            "banner_enabled": promo_banner,
+                            "video_enabled": promo_video,
+                            "new_count": new_count,
+                            "shown_count": min(
+                                len(promo_news.select_items(items)),
+                                promo_news.MAX_SHOWN)}
+                        db.log(
+                            f"Banner/vídeo das novidades de "
+                            f"{label}: gerando em segundo plano "
+                            f"com {new_count} novidade(s)"
+                            + ("." if promo_job else
+                               " assim que a geração atual "
+                               "terminar — esta sincronia fica "
+                               "para a próxima geração."),
+                            job_id=job_id)
+                db.save_job(job_id, kind, bouquet,
+                            summary.get("status") or "done",
+                            summary)
+            except Exception as exc:  # noqa: BLE001
+                db.log(f"Banner/vídeo das novidades: falha ao "
+                       f"disparar a geração ({_sanitize(exc)}). "
+                       "A sincronia não foi afetada.",
+                       level="warning", job_id=job_id)
         if summary:
             # Bot central, somente para os destinos deste painel.
             telegram_bot.notify_panel(panel_id, db, DATA_DIR, summary)
@@ -1329,6 +2210,1017 @@ async def save_auto_sync(req: Request, user=Depends(require_user)):
     db.set_setting(f"auto_sync_{kind}", json.dumps(cfg))
     db.log(f"Sincronia automática ({kind}): {'ligada às ' + time if cfg['enabled'] else 'desligada'}")
     return {"ok": True, "config": cfg}
+
+
+# ---------------- Logo nas capas (sincronia Filmes/Séries) ----------------
+# Configuração separada por tipo: a tela de Filmes só mostra e só
+# salva a configuração dos filmes (logo, canto, tamanho, fundo,
+# domínio do servidor e liga/desliga), e a de Séries só a das
+# séries — uma não interfere na outra. As capas geradas ficam na
+# máquina do CLIENTE (onde está o XUI dele): a conexão SQL só lê
+# e grava no banco, não grava arquivo, então o acesso para as
+# capas vem da conexão automática — o comando que o cliente já
+# cola no SSH dele instala a chave exclusiva deste painel na
+# máquina dele (sem pedir senha SSH em tela nenhuma). Quem
+# já tinha SSH manual salvo continua até reconectar pela
+# chave. O bloco da logo só mostra o estado desse acesso e o
+# botão de testar a publicação. O envio vai para uma subpasta
+# dentro do que o Nginx
+# dele já serve, sem editar configuração nem reiniciar serviço.
+# O endereço antigo na nossa máquina (/capas/...) é só legado da
+# versão anterior, mantido para nenhuma capa quebrar até migrar
+# no próximo Refazer.
+_CL_LABELS = {"movie": "Filmes", "series": "Séries"}
+
+
+def _ssh_configured():
+    """Há algum acesso para gravar capas na máquina do cliente
+    (chave da conexão automática ativa ou senha SSH manual)?"""
+    return _cover_access_state()["mode"] in ("automatica",
+                                             "manual")
+
+
+def _cover_storage(kind, cfg_all=None, server_url=None):
+    """Destino das capas daquele tipo na máquina do cliente.
+    Devolve (storage, "") ou (None, motivo) sem acesso/domínio
+    — a sincronia segue normal sem logo nesses casos. Acesso:
+    primeiro a chave exclusiva do painel (conexão automática);
+    sem ela, a senha SSH manual da tela Conexão."""
+    cfg_all = cfg_all or cover_logo.load_config(db)
+    one = cover_logo.kind_config(cfg_all, kind)
+    label = _CL_LABELS[kind].lower()
+    url = server_url if server_url is not None \
+        else one.get("server_url")
+    access = _cover_access_state()
+    if access["mode"] not in ("automatica", "manual"):
+        if access["mode"] == "pendente":
+            motivo = ("a chave de acesso às capas deste painel "
+                      "ainda não está instalada na sua máquina "
+                      "(ou foi removida de lá). Rode o comando "
+                      "de conexão automática uma vez na tela "
+                      "Conexão — ele instala o acesso sem pedir "
+                      "senha SSH e sem perder sua conexão nem "
+                      "suas configurações.")
+        else:
+            motivo = ("falta o acesso para gravar as capas no "
+                      "seu servidor: rode o comando de conexão "
+                      "automática na tela Conexão (ele instala "
+                      "a chave exclusiva deste painel na sua "
+                      "máquina, sem pedir senha SSH).")
+        return None, (f"{motivo} A logo nas capas de {label} "
+                      "não foi aplicada; as capas ficam no seu "
+                      "servidor, não no nosso, e a sincronia "
+                      "segue normal sem logo.")
+    if not url:
+        return None, (f"domínio/IP do servidor não configurado no "
+                      f"bloco Logo nas capas de {label}, então a "
+                      "logo não foi aplicada. Informe o domínio do "
+                      "seu servidor (onde as capas vão ficar).")
+    if access["mode"] == "automatica":
+        key = access["key"]
+        try:
+            private_pem = get_fernet(DATA_DIR).decrypt(
+                db.get_setting("ssh_key_private_enc", "")
+                .encode()).decode()
+        except Exception:
+            return None, ("não consegui ler a chave de acesso "
+                          "às capas guardada neste painel; rode "
+                          "o comando de conexão automática de "
+                          "novo na tela Conexão.")
+        return cover_logo.SshCoverStorage(
+            key["host"], key["port"], key["user"] or "root", "",
+            url, CURRENT_PANEL_CODE.get(), cfg_all["token"],
+            private_key_pem=private_pem), ""
+    conn = db.get_connection() or {}
+    manual = _ssh_access_public()
+    host = manual["host"] or (conn.get("host") or "").strip()
+    if not host:
+        return None, ("host SSH não determinado: preencha o host "
+                      "na tela Conexão.")
+    try:
+        password = get_fernet(DATA_DIR).decrypt(
+            db.get_setting("ssh_password_enc", "").encode()).decode()
+    except Exception:
+        return None, ("não consegui ler a senha SSH antiga "
+                      "guardada; rode o comando de conexão "
+                      "automática na tela Conexão para usar a "
+                      "chave do painel.")
+    return cover_logo.SshCoverStorage(
+        host, manual["port"], manual["user"], password, url,
+        CURRENT_PANEL_CODE.get(), cfg_all["token"]), ""
+
+
+def _cl_kind(value):
+    if value not in cover_logo.KINDS:
+        raise HTTPException(400, "Tipo inválido (movie ou series).")
+    return value
+
+
+def _latest_cover_logo_job(kind=None):
+    try:
+        for job in db.latest_jobs(30):
+            if job["kind"] == "cover-logo":
+                try:
+                    summary = json.loads(job["summary"] or "{}")
+                except Exception:
+                    summary = {}
+                if kind and kind not in (summary.get("kinds") or []):
+                    continue
+                return {**job, "summary_parsed": summary}
+    except Exception:
+        pass
+    return None
+
+
+def _cover_logo_status(kind=None):
+    cfg = cover_logo.load_config(db)
+    panel_id = CURRENT_PANEL_ID.get()
+    if kind in cover_logo.KINDS:
+        return {"kind": kind,
+                "config": cover_logo.public_config(cfg, kind),
+                "ssh_configured": _ssh_configured(),
+                "access": _cover_access_state(),
+                "pending": cover_logo.pending_count(panel_id, kind),
+                "applied": cover_logo.applied_count(panel_id, kind),
+                "latest_job": _latest_cover_logo_job(kind)}
+    return {"configs": cover_logo.public_config(cfg),
+            "ssh_configured": _ssh_configured(),
+            "access": _cover_access_state(),
+            "pending": cover_logo.pending_count(panel_id),
+            "applied": cover_logo.applied_count(panel_id),
+            "latest_job": _latest_cover_logo_job()}
+
+
+@router.get("/api/sync/cover-logo")
+def get_cover_logo(kind: str = "", user=Depends(require_user)):
+    return _cover_logo_status(kind if kind in cover_logo.KINDS
+                              else None)
+
+
+@router.post("/api/sync/cover-logo/config")
+async def save_cover_logo_config(req: Request,
+                                 user=Depends(require_user)):
+    body = await req.json()
+    kind = _cl_kind(body.get("kind"))
+    cfg = cover_logo.load_config(db)
+    one = dict(cfg[kind])
+    for field in ("enabled", "position", "size_percent",
+                  "bg_enabled", "bg_color", "bg_opacity"):
+        if field in body:
+            one[field] = body[field]
+    if "server_url" in body:
+        raw_url = str(body.get("server_url") or "").strip()
+        cleaned = cover_logo.clean_server_url(raw_url)
+        if raw_url and not cleaned:
+            raise HTTPException(
+                400, "Domínio do servidor inválido. Informe só o "
+                     "domínio/IP e a porta se houver (ex.: "
+                     "https://seuservidor.com ou "
+                     "http://123.45.67.89:8080), sem caminho.")
+        one["server_url"] = cleaned
+    cfg[kind] = cover_logo.clean_kind_config(one)
+    if cfg[kind]["enabled"] and not cfg[kind]["logo_hash"]:
+        raise HTTPException(
+            400, f"Envie a logo de {_CL_LABELS[kind].lower()} "
+                 "primeiro para ligar a função.")
+    cfg = cover_logo.save_config(db, cfg)
+    one = cfg[kind]
+    db.log(f"Logo nas capas de {_CL_LABELS[kind].lower()}: "
+           "configuração salva "
+           f"({'ligado' if one['enabled'] else 'desligado'}, "
+           f"canto {cover_logo.POSITION_LABELS[one['position']]}, "
+           f"tamanho {one['size_percent']}%)")
+    return {"ok": True, **_cover_logo_status(kind)}
+
+
+@router.post("/api/sync/cover-logo/logo")
+async def upload_cover_logo(req: Request, user=Depends(require_user)):
+    """Upload da logo de UM tipo em base64 (JSON): PNG transparente
+    validado no servidor (tipo, tamanho, dimensões, transparência),
+    regravado normalizado na pasta DESTE painel. Nada do arquivo é
+    executado e o outro tipo não é tocado."""
+    body = await req.json()
+    kind = _cl_kind(body.get("kind"))
+    raw = str(body.get("data_base64") or "")
+    if "," in raw[:64] and raw.startswith("data:"):
+        raw = raw.split(",", 1)[1]
+    if len(raw) > cover_logo.MAX_LOGO_BYTES * 2:
+        raise HTTPException(400, "A logo passa de 2 MB. Envie um "
+                                 "PNG menor.")
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except Exception:
+        raise HTTPException(400, "Não consegui ler o arquivo enviado. "
+                                 "Escolha a logo em PNG e tente de novo.")
+    try:
+        png, width, height, logo_hash = \
+            cover_logo.validate_logo_bytes(data)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    panel_id = CURRENT_PANEL_ID.get()
+    cover_logo.store_logo(DATA_DIR, panel_id, png, logo_hash)
+    cfg = cover_logo.load_config(db)
+    cfg[kind].update({"logo_hash": logo_hash, "logo_width": width,
+                      "logo_height": height})
+    cover_logo.save_config(db, cfg)
+    db.log(f"Logo nas capas de {_CL_LABELS[kind].lower()}: logo "
+           f"enviada ({width}x{height}).")
+    return {"ok": True, **_cover_logo_status(kind)}
+
+
+@router.post("/api/sync/cover-logo/logo/remove")
+async def remove_cover_logo(req: Request,
+                            user=Depends(require_user)):
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    kind = _cl_kind(body.get("kind"))
+    cfg = cover_logo.load_config(db)
+    cfg[kind].update({"logo_hash": "", "logo_width": 0,
+                      "logo_height": 0, "enabled": False})
+    cover_logo.save_config(db, cfg)
+    db.log(f"Logo nas capas de {_CL_LABELS[kind].lower()}: logo "
+           "removida e função desligada só desse tipo (as capas já "
+           "geradas continuam como estão).")
+    return {"ok": True, **_cover_logo_status(kind)}
+
+
+@router.get("/api/sync/cover-logo/logo.png")
+def cover_logo_image(kind: str = "", user=Depends(require_user)):
+    kind = _cl_kind(kind)
+    one = cover_logo.kind_config(cover_logo.load_config(db), kind)
+    if not one["logo_hash"]:
+        raise HTTPException(404, "Nenhuma logo enviada.")
+    path = cover_logo.logo_path(DATA_DIR, CURRENT_PANEL_ID.get(),
+                                one["logo_hash"])
+    if not os.path.exists(path):
+        raise HTTPException(404, "Logo não encontrada.")
+    return FileResponse(path, media_type="image/png",
+                        headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/sync/cover-logo/preview")
+async def cover_logo_preview(req: Request, user=Depends(require_user)):
+    """Prévia com capa de exemplo e a logo real DAQUELE tipo,
+    usando os ajustes ainda não salvos da tela (canto/tamanho/
+    fundo)."""
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    kind = _cl_kind(body.get("kind"))
+    one = cover_logo.kind_config(cover_logo.load_config(db), kind)
+    for field in ("position", "size_percent", "bg_enabled",
+                  "bg_color", "bg_opacity"):
+        if field in body:
+            one[field] = body[field]
+    one = cover_logo.kind_config(one, kind)
+    jpeg = cover_logo.preview_jpeg(DATA_DIR, CURRENT_PANEL_ID.get(),
+                                   one)
+    return Response(jpeg, media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/sync/cover-logo/test")
+async def test_cover_logo_publication(req: Request,
+                                      user=Depends(require_user)):
+    """Testa a publicação das capas ANTES de aplicar: conecta na
+    máquina do cliente com o acesso já configurado (chave da
+    conexão automática ou senha SSH manual), descobre somente
+    leitura a pasta que o Nginx dele já serve, grava uma capa
+    de exemplo e confirma que ela abre pelo domínio dele. Não
+    salva configuração, não troca capa nenhuma e não mexe na
+    configuração do servidor dele. Aceita o domínio ainda não
+    salvo da tela para testar antes de salvar."""
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    kind = _cl_kind(body.get("kind"))
+    cfg_all = cover_logo.load_config(db)
+    server_url = None
+    if "server_url" in body:
+        raw_url = str(body.get("server_url") or "").strip()
+        server_url = cover_logo.clean_server_url(raw_url)
+        if raw_url and not server_url:
+            raise HTTPException(
+                400, "Domínio do servidor inválido. Informe só o "
+                     "domínio/IP e a porta se houver (ex.: "
+                     "https://seuservidor.com ou "
+                     "http://123.45.67.89:8080), sem caminho.")
+    storage, reason = _cover_storage(kind, cfg_all,
+                                     server_url=server_url)
+    if storage is None:
+        raise HTTPException(400, reason[0].upper() + reason[1:])
+    try:
+        info = storage.ensure_ready()
+    except cover_logo.CoverAuthError as exc:
+        _mark_ssh_key_revoked()
+        db.log(f"Teste de publicação das capas de "
+               f"{_CL_LABELS[kind].lower()}: FALHOU ({exc})",
+               level="warning")
+        raise HTTPException(400, str(exc))
+    except cover_logo.CoverStorageError as exc:
+        db.log(f"Teste de publicação das capas de "
+               f"{_CL_LABELS[kind].lower()}: FALHOU ({exc})",
+               level="warning")
+        raise HTTPException(400, str(exc))
+    finally:
+        try:
+            storage.close()
+        except Exception:
+            pass
+    access = _cover_access_state()
+    via = ("pela chave da conexão automática"
+           if access["mode"] == "automatica"
+           else "pelo SSH manual antigo ainda salvo")
+    db.log(f"Teste de publicação das capas de "
+           f"{_CL_LABELS[kind].lower()}: OK {via} "
+           f"(pasta {info['remote_dir']}).")
+    return {"ok": True, "access": access,
+            "root": info["root"],
+            "remote_dir": info["remote_dir"],
+            "base_url": info["base_url"],
+            "message": ("Publicação testada e funcionando: "
+                        f"conectei {via}, gravei uma capa de "
+                        "exemplo na pasta que o seu servidor já "
+                        "serve e confirmei que ela abre pelo "
+                        "seu domínio. Nenhuma capa foi trocada "
+                        "no teste.")}
+
+
+def _start_cover_logo_job(mode, kinds, automatic=False):
+    """Trabalho em segundo plano da logo nas capas (fila dos novos,
+    refazer os já cadastrados ou voltar as originais), com
+    progresso/aborto no job. Devolve job_id ou None se já houver um
+    em andamento neste painel."""
+    if _running_job("cover-logo"):
+        return None
+    panel_id = CURRENT_PANEL_ID.get()
+    panel_code = CURRENT_PANEL_CODE.get()
+    job_id = f"cover-logo-{secrets.token_hex(4)}"
+    label = {"pending": "aplicando nos novos da sincronia",
+             "redo": "refazendo as capas já cadastradas",
+             "restore": "voltando as capas originais"}[mode]
+    summary = {"tool": "cover_logo", "job_id": job_id,
+               "kind": "cover-logo", "status": "running", "mode": mode,
+               "kinds": list(kinds), "phase": "preparando",
+               "total": 0, "processed": 0, "generated": 0,
+               "from_cache": 0, "already": 0, "skipped": 0,
+               "failed": 0, "restored": 0, "percent": 0,
+               "automatic": bool(automatic), "log": [], "details": [],
+               "examples": []}
+    db.save_job(job_id, "cover-logo", "", "running", summary)
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        CURRENT_PANEL_CODE.set(panel_code)
+        try:
+            target, _tkind = get_target()
+
+            def _progress(partial):
+                summary.update(partial)
+                summary["status"] = "running"
+                db.save_job(job_id, "cover-logo", "", "running",
+                            summary)
+
+            # Destino das capas: máquina do cliente, por tipo.
+            storages = {}
+            _cfg_all = cover_logo.load_config(db)
+            for _kind in kinds:
+                _store, _reason = _cover_storage(_kind, _cfg_all)
+                if _store is not None:
+                    storages[_kind] = _store
+            result = cover_logo.run_cover_job(
+                db, target, DATA_DIR, panel_id, panel_code, mode,
+                list(kinds), progress_cb=_progress,
+                abort_cb=lambda: db.abort_requested(job_id),
+                storage=storages)
+            # Novos que entraram na fila enquanto este trabalho
+            # rodava (outra sincronia terminou no meio): drena a
+            # fila sem precisar de outro clique. Itens que falharam
+            # continuam na fila e NÃO viram laço infinito: só repete
+            # se aparecer item novo na fila.
+            seen_pending = {it["pending_id"] for it in
+                            cover_logo.pending_items(panel_id)
+                            if it["kind"] in kinds}
+            rounds = 0
+            while result.get("status") == "done" and rounds < 3:
+                now_pending = {it["pending_id"] for it in
+                               cover_logo.pending_items(panel_id)
+                               if it["kind"] in kinds}
+                if not (now_pending - seen_pending):
+                    break
+                seen_pending = now_pending
+                rounds += 1
+                result = cover_logo.run_cover_job(
+                    db, target, DATA_DIR, panel_id, panel_code,
+                    "pending", list(kinds), progress_cb=_progress,
+                    abort_cb=lambda: db.abort_requested(job_id),
+                    storage=storages)
+            summary.update(result)
+            summary["status"] = result.get("status") or "done"
+            if mode == "restore":
+                detail = (f"Logo nas capas: {summary['restored']} "
+                          "capa(s) original(is) restaurada(s).")
+            else:
+                detail = (f"Logo nas capas ({label}): "
+                          f"{summary['generated']} capa(s) "
+                          f"personalizada(s), {summary['already']} já "
+                          f"estava(m) com a logo atual, "
+                          f"{summary['skipped']} pulada(s), "
+                          f"{summary['failed']} falha(s).")
+            summary["details"] = [detail]
+            summary["report_text"] = (
+                "Relatório da logo nas capas\n"
+                f"Job: {job_id}\n{detail}\n"
+                + ("\nExemplos de itens pulados/com falha:\n"
+                   + "\n".join(summary.get("examples") or [])
+                   if summary.get("examples") else ""))
+            db.save_job(job_id, "cover-logo", "", summary["status"],
+                        summary)
+            db.log(detail, job_id=job_id,
+                   level="warning" if summary["failed"] else "info")
+        except cover_logo.CoverAuthError as exc:
+            # Chave removida da máquina do cliente (revogação) ou
+            # senha manual trocada: marca e avisa, sem quebrar
+            # a sincronia (que já terminou normalmente).
+            _mark_ssh_key_revoked()
+            summary["status"] = "error"
+            summary["details"] = [f"Erro na logo nas capas: "
+                                  f"{_sanitize(exc)}"]
+            summary["report_text"] = summary["details"][0] + "\n"
+            try:
+                db.save_job(job_id, "cover-logo", "", "error", summary)
+            except Exception:
+                pass
+            db.log(f"Logo nas capas ERRO: {_sanitize(exc)}",
+                   level="error", job_id=job_id)
+        except Exception as exc:  # noqa: BLE001
+            summary["status"] = "error"
+            summary["details"] = [f"Erro na logo nas capas: "
+                                  f"{_sanitize(exc)}"]
+            summary["report_text"] = summary["details"][0] + "\n"
+            try:
+                db.save_job(job_id, "cover-logo", "", "error", summary)
+            except Exception:
+                pass
+            db.log(f"Logo nas capas ERRO: {_sanitize(exc)}",
+                   level="error", job_id=job_id)
+        finally:
+            for _store in {id(v): v for v in
+                           (locals().get("storages") or {}).values()
+                           }.values():
+                try:
+                    _store.close()
+                except Exception:
+                    pass
+            try:
+                db.clear_abort(job_id)
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return job_id
+
+
+@router.post("/api/sync/cover-logo/start")
+async def start_cover_logo(req: Request, user=Depends(require_user)):
+    body = await req.json()
+    kind = body.get("kind")
+    mode = body.get("mode") if body.get("mode") in (
+        "redo", "restore", "pending") else "redo"
+    if kind not in ("movie", "series"):
+        raise HTTPException(400, "Tipo inválido (movie ou series).")
+    one = cover_logo.kind_config(cover_logo.load_config(db), kind)
+    if mode != "restore":
+        label = _CL_LABELS[kind]
+        if not one["logo_hash"]:
+            raise HTTPException(
+                400, f"Envie a logo de {label.lower()} primeiro.")
+        if not one["enabled"]:
+            raise HTTPException(
+                400, f"Ligue a logo nas capas para {label} e salve "
+                     "antes de refazer as capas.")
+        _store, _reason = _cover_storage(
+            kind, cover_logo.load_config(db))
+        if _store is None:
+            raise HTTPException(400, _reason[0].upper()
+                                + _reason[1:])
+    _guard_heavy(body, _heavy_label("cover-logo"),
+                 hard_kinds=("cover-logo",),
+                 hard_message="Já existe um trabalho de logo nas "
+                              "capas em andamento. Aguarde terminar "
+                              "ou aborte o atual.")
+    job_id = _start_cover_logo_job(mode, [kind])
+    if not job_id:
+        raise HTTPException(409, "Já existe um trabalho de logo nas "
+                                 "capas em andamento.")
+    return {"ok": True, "job_id": job_id, "mode": mode, "kind": kind}
+
+
+# ---------------- Top 10 automático (sincronia Filmes/Séries) ----------------
+# Categoria especial com os mais populares do momento que já
+# existem no catálogo do cliente, configurada separadamente em
+# cada tela: Filmes liga/desliga só o Top 10 Filmes e Séries só
+# o Top 10 Séries. Atualiza ao fim de cada sincronia daquele
+# tipo (manual e automática) e pelo botão Atualizar agora,
+# sempre em segundo plano. Desligar esvazia a categoria sem
+# apagar filme/série nenhum (ver app/panel/top10.py).
+_TOP10_LABELS = {"movie": "Filmes", "series": "Séries"}
+
+
+def _top10_kind(value):
+    if value not in top10.KINDS:
+        raise HTTPException(400, "Tipo inválido (movie ou series).")
+    return value
+
+
+def _latest_top10_job(kind):
+    try:
+        for job in db.latest_jobs(30):
+            if job["kind"] == f"top10-{kind}":
+                try:
+                    summary = json.loads(job["summary"] or "{}")
+                except Exception:
+                    summary = {}
+                return {**job, "summary_parsed": summary}
+    except Exception:
+        pass
+    return None
+
+
+def _top10_status(kind):
+    return {"kind": kind,
+            "config": top10.public_config(top10.load_config(db),
+                                          kind),
+            "latest_job": _latest_top10_job(kind)}
+
+
+def _start_top10_job(kind, mode="refresh", automatic=False):
+    """Atualização do Top 10 em segundo plano (montar/remontar ou
+    esvaziar ao desligar), com progresso/resultado no job.
+    Devolve job_id ou None se já houver uma daquele tipo em
+    andamento neste painel — o outro tipo segue independente.
+    Automática espera a vez se outra função pesada estiver
+    rodando, sem empilhar nem sobrecarregar o XUI do cliente."""
+    job_kind = f"top10-{kind}"
+    if _running_job(job_kind):
+        return None
+    panel_id = CURRENT_PANEL_ID.get()
+    panel_code = CURRENT_PANEL_CODE.get()
+    job_id = f"{job_kind}-{secrets.token_hex(4)}"
+    summary = {"tool": "top10", "job_id": job_id, "kind": job_kind,
+               "sync_kind": kind, "status": "running", "mode": mode,
+               "automatic": bool(automatic), "items": [],
+               "added": 0, "removed": 0, "log": [], "details": []}
+    db.save_job(job_id, job_kind, "", "running", summary)
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        CURRENT_PANEL_CODE.set(panel_code)
+        label = _TOP10_LABELS[kind].lower()
+        try:
+            if automatic and not _wait_heavy_clear(
+                    exclude_job_id=job_id,
+                    label=f"atualização automática do Top 10 de "
+                          f"{label}"):
+                summary["status"] = "aborted"
+                summary["details"] = [
+                    "Atualização do Top 10 pulada: outra função "
+                    "pesada não terminou a tempo. Ela roda de novo "
+                    "na próxima sincronia ou pelo botão Atualizar "
+                    "agora."]
+                db.save_job(job_id, job_kind, "", "aborted", summary)
+                return
+            target, target_kind = get_target()
+            if mode == "refresh" and target_kind != "xui":
+                raise top10.Top10Error(
+                    "Conecte o painel ao seu XUI One para montar a "
+                    f"categoria Top 10 de {label}: ela é criada no "
+                    "seu servidor, com os títulos que já existem "
+                    "no seu catálogo.")
+            if mode == "clear":
+                result = top10.clear(db, target, kind)
+            else:
+                result = top10.refresh(db, target, kind)
+            summary.update(result)
+            summary["status"] = result.get("status") or "done"
+            if summary["status"] == "skipped":
+                summary["status"] = "done"
+            summary["details"] = [result.get("detail") or
+                                  "Top 10 atualizado."]
+            lines = [f"Relatório do Top 10 de {label}",
+                     f"Job: {job_id}", summary["details"][0]]
+            if result.get("items"):
+                lines.append("")
+                lines.extend(
+                    f"{it['position']}. {it['name']}"
+                    for it in result["items"])
+            summary["report_text"] = "\n".join(lines)
+            db.save_job(job_id, job_kind, "", summary["status"],
+                        summary)
+            db.log(summary["details"][0], job_id=job_id)
+            # Ligou/desligou enquanto este trabalho rodava: acerta
+            # o estado final sem precisar de outro clique.
+            enabled_now = top10.load_config(db)[kind]["enabled"]
+            if mode == "clear" and enabled_now:
+                _start_top10_job(kind, "refresh", automatic=True)
+            elif mode == "refresh" and not enabled_now:
+                _start_top10_job(kind, "clear", automatic=True)
+        except top10.Top10Error as exc:
+            top10.record_error(db, kind, str(exc))
+            summary["status"] = "error"
+            summary["details"] = [str(exc)]
+            summary["report_text"] = str(exc)
+            try:
+                db.save_job(job_id, job_kind, "", "error", summary)
+            except Exception:
+                pass
+            db.log(f"Top 10 de {label}: {exc}", level="warning",
+                   job_id=job_id)
+        except Exception as exc:  # noqa: BLE001
+            message = (f"Erro ao atualizar o Top 10 de {label}: "
+                       f"{_sanitize(exc)}. A categoria ficou como "
+                       "estava.")
+            top10.record_error(db, kind, message)
+            summary["status"] = "error"
+            summary["details"] = [message]
+            summary["report_text"] = message
+            try:
+                db.save_job(job_id, job_kind, "", "error", summary)
+            except Exception:
+                pass
+            db.log(message, level="error", job_id=job_id)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return job_id
+
+
+@router.get("/api/sync/top10")
+def get_top10(kind: str = "", user=Depends(require_user)):
+    return _top10_status(_top10_kind(kind))
+
+
+@router.post("/api/sync/top10/config")
+async def save_top10_config(req: Request,
+                            user=Depends(require_user)):
+    body = await req.json()
+    kind = _top10_kind(body.get("kind"))
+    cfg = top10.load_config(db)
+    enabled = bool(body.get("enabled"))
+    cfg[kind] = {**cfg[kind], "enabled": enabled}
+    top10.save_config(db, cfg)
+    label = _TOP10_LABELS[kind]
+    db.log(f"Top 10 de {label.lower()}: "
+           f"{'ligado' if enabled else 'desligado'} na tela de "
+           f"sincronia de {label}.")
+    # Ligar já monta a categoria e desligar já esvazia, em
+    # segundo plano (esperando a vez se houver função pesada).
+    job_id = _start_top10_job(
+        kind, "refresh" if enabled else "clear", automatic=True)
+    return {"ok": True, "job_id": job_id, **_top10_status(kind)}
+
+
+@router.post("/api/sync/top10/start")
+async def start_top10(req: Request, user=Depends(require_user)):
+    body = await req.json()
+    kind = _top10_kind(body.get("kind"))
+    if not top10.load_config(db)[kind]["enabled"]:
+        raise HTTPException(
+            400, f"Ligue o Top 10 de {_TOP10_LABELS[kind]} e salve "
+                 "antes de atualizar agora.")
+    _guard_heavy(body, _heavy_label(f"top10-{kind}"),
+                 hard_kinds=(f"top10-{kind}",),
+                 hard_message="Já existe uma atualização do Top 10 "
+                              f"de {_TOP10_LABELS[kind].lower()} em "
+                              "andamento. Aguarde terminar.")
+    job_id = _start_top10_job(kind, "refresh")
+    if not job_id:
+        raise HTTPException(
+            409, "Já existe uma atualização do Top 10 em andamento.")
+    return {"ok": True, "job_id": job_id, "kind": kind}
+
+
+# ---------------- Banner e vídeo das novidades ----------------
+# Parte da sincronia Filmes/Séries, configurada separadamente em
+# cada tela: banner e vídeo têm liga/desliga próprios por tipo.
+# Ao fim da sincronia daquele tipo (manual e automática) com
+# novidade, o material é gerado em segundo plano e fica para
+# baixar no bloco da tela (download autenticado, isolado por
+# painel, últimas gerações por tipo). Sem novidade, nada é
+# gerado; falha de geração não quebra a sincronia nem apaga
+# nada (ver app/panel/promo_news.py).
+_PROMO_LABELS = promo_news.LABELS
+# Uma geração por vez no sistema inteiro: banner/vídeo é CPU
+# (FFmpeg) na nossa máquina; as demais aguardam a vez no job.
+_PROMO_SEMAPHORE = threading.BoundedSemaphore(1)
+
+
+def _promo_kind(value):
+    if value not in promo_news.KINDS:
+        raise HTTPException(400, "Tipo inválido (movie ou series).")
+    return value
+
+
+def _latest_promo_job(kind):
+    try:
+        for job in db.latest_jobs(30):
+            if job["kind"] == f"promo-{kind}":
+                try:
+                    summary = json.loads(job["summary"] or "{}")
+                except Exception:
+                    summary = {}
+                return {**job, "summary_parsed": summary}
+    except Exception:
+        pass
+    return None
+
+
+def _promo_status(kind):
+    one = promo_news.load_config(db)[kind]
+    history = []
+    for entry in one["history"]:
+        item = {k: entry[k] for k in
+                ("id", "created_at", "date_label", "new_count",
+                 "shown_count", "titles", "warning")}
+        for key in ("banner", "video"):
+            info = entry.get(key)
+            item[key] = None
+            if info:
+                base = (f"/api/sync/promo/download?kind={kind}"
+                        f"&gen={entry['id']}&file={key}")
+                item[key] = {
+                    "size": info.get("size") or 0,
+                    "duration": info.get("duration") or 0,
+                    "download_url": base,
+                    "view_url": base + "&inline=1",
+                }
+        history.append(item)
+    return {"kind": kind,
+            "config": {"banner_enabled": one["banner_enabled"],
+                       "video_enabled": one["video_enabled"],
+                       "last_error": one["last_error"]},
+            "history": history,
+            "latest": history[0] if history else None,
+            "max_shown": promo_news.MAX_SHOWN,
+            "max_history": promo_news.MAX_HISTORY,
+            "latest_job": _latest_promo_job(kind)}
+
+
+def _promo_update_sync_summary(sync_job_id, kind, promo_info):
+    """Registra o resultado da geração no resumo/relatório da
+    sincronia que trouxe as novidades."""
+    if not sync_job_id:
+        return
+    try:
+        job = db.get_job(sync_job_id)
+        if not job:
+            return
+        summary = json.loads(job["summary"] or "{}")
+        summary["promo"] = {**(summary.get("promo") or {}),
+                            **promo_info}
+        db.save_job(sync_job_id, kind, job.get("bouquet") or "",
+                    summary.get("status") or job["status"],
+                    summary)
+    except Exception:
+        pass
+
+
+def _start_promo_job(kind, items, new_count, sync_job_id="",
+                     automatic=False):
+    """Geração do banner/vídeo das novidades em segundo plano,
+    com progresso/resultado no job. Devolve job_id ou None se
+    já houver uma daquele tipo em andamento neste painel — o
+    outro tipo segue independente. Não espera função pesada do
+    XUI (não toca no servidor do cliente: só baixa as capas
+    escolhidas e gera o material aqui), mas uma geração por
+    vez no sistema inteiro para não pesar a nossa máquina."""
+    job_kind = f"promo-{kind}"
+    if _running_job(job_kind):
+        return None
+    panel_id = CURRENT_PANEL_ID.get()
+    panel_code = CURRENT_PANEL_CODE.get()
+    banner_enabled, video_enabled = promo_news.enabled_for(
+        promo_news.load_config(db), kind)
+    job_id = f"{job_kind}-{secrets.token_hex(4)}"
+    label = _PROMO_LABELS[kind].lower()
+    summary = {"tool": "promo_news", "job_id": job_id,
+               "kind": job_kind, "sync_kind": kind,
+               "status": "running", "phase": "aguardando",
+               "automatic": bool(automatic),
+               "banner_enabled": banner_enabled,
+               "video_enabled": video_enabled,
+               "new_count": int(new_count or 0),
+               "shown_count": len(promo_news.select_items(items)),
+               "total": 0, "processed": 0, "percent": 0,
+               "sync_job_id": sync_job_id or "",
+               "log": [], "details": []}
+    db.save_job(job_id, job_kind, "", "running", summary)
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        CURRENT_PANEL_CODE.set(panel_code)
+        _PROMO_SEMAPHORE.acquire()
+        try:
+            def _progress(partial):
+                summary.update(partial)
+                total = summary.get("total") or 0
+                done = summary.get("processed") or 0
+                phase = summary.get("phase")
+                base = {"baixando_capas": 0, "gerando_banner": 35,
+                        "gerando_video": 50, "concluido": 100}
+                pct = base.get(phase, 0)
+                if phase == "baixando_capas" and total:
+                    pct = round(35 * done / total)
+                elif phase == "gerando_video" and total:
+                    pct = 50 + round(50 * done / total)
+                summary["percent"] = max(
+                    summary.get("percent") or 0, min(100, pct))
+                summary["status"] = "running"
+                db.save_job(job_id, job_kind, "", "running",
+                            summary)
+
+            # Logo do cliente daquele tipo, se houver no bloco
+            # Logo nas capas (mesmo com a logo nas capas
+            # desligada: a logo configurada é a identidade dele
+            # no material de divulgação).
+            logo_img = None
+            try:
+                one = cover_logo.kind_config(
+                    cover_logo.load_config(db), kind)
+                logo_img = cover_logo.load_logo_image(
+                    DATA_DIR, panel_id, one)
+            except Exception:
+                logo_img = None
+            entry = promo_news.generate_files(
+                DATA_DIR, panel_id, kind, items, new_count,
+                banner_enabled, video_enabled, logo_img=logo_img,
+                progress_cb=_progress,
+                abort_cb=lambda: db.abort_requested(job_id),
+                sync_job_id=sync_job_id)
+            promo_news.record_generation(
+                db, DATA_DIR, panel_id, kind, entry)
+            parts = []
+            if entry["banner"]:
+                parts.append("banner")
+            if entry["video"]:
+                parts.append("vídeo de apresentação")
+            detail = (
+                f"Banner/vídeo das novidades de {label}: "
+                f"{' e '.join(parts)} gerado(s) com "
+                f"{entry['shown_count']} capa(s) de "
+                f"{entry['new_count']} novidade(s). Baixe no "
+                f"bloco Banner e vídeo das novidades da tela de "
+                f"sincronia de {_PROMO_LABELS[kind]}.")
+            if entry["warning"]:
+                detail += " " + entry["warning"]
+            summary.update({
+                "status": "done", "phase": "concluido",
+                "percent": 100, "generation_id": entry["id"],
+                "banner": bool(entry["banner"]),
+                "video": bool(entry["video"]),
+                "titles": entry["titles"],
+                "warning": entry["warning"],
+                "details": [detail]})
+            lines = [f"Relatório do banner/vídeo das novidades "
+                     f"de {label}", f"Job: {job_id}", detail]
+            if entry["titles"]:
+                lines.append("")
+                lines.append("Capas mostradas:")
+                lines.extend(f"• {t}" for t in entry["titles"])
+            summary["report_text"] = "\n".join(lines)
+            db.save_job(job_id, job_kind, "", "done", summary)
+            db.log(detail, job_id=job_id)
+            _promo_update_sync_summary(sync_job_id, kind, {
+                "generated": True,
+                "banner": bool(entry["banner"]),
+                "video": bool(entry["video"]),
+                "shown_count": entry["shown_count"],
+                "new_count": entry["new_count"],
+                "warning": entry["warning"],
+                "generation_id": entry["id"]})
+        except Exception as exc:  # noqa: BLE001
+            aborted = "abort" in str(exc).lower()
+            message = (
+                f"Geração do banner/vídeo das novidades de "
+                f"{label} abortada. Nada foi apagado e a "
+                "sincronia não foi afetada."
+                if aborted else
+                f"Não foi possível gerar o banner/vídeo das "
+                f"novidades de {label}: {_sanitize(exc)}. A "
+                "sincronia não foi afetada e nada foi apagado; "
+                "a próxima sincronia com novidade tenta de novo.")
+            summary.update({
+                "status": "aborted" if aborted else "error",
+                "details": [message], "report_text": message})
+            try:
+                db.save_job(job_id, job_kind, "",
+                            summary["status"], summary)
+            except Exception:
+                pass
+            promo_news.set_last_error(db, kind, message)
+            db.log(message, level="warning", job_id=job_id)
+            _promo_update_sync_summary(sync_job_id, kind, {
+                "generated": False, "error": _sanitize(exc)})
+        finally:
+            _PROMO_SEMAPHORE.release()
+            try:
+                db.clear_abort(job_id)
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return job_id
+
+
+@router.get("/api/sync/promo")
+def get_promo(kind: str = "", user=Depends(require_user)):
+    return _promo_status(_promo_kind(kind))
+
+
+@router.post("/api/sync/promo/config")
+async def save_promo_config(req: Request,
+                            user=Depends(require_user)):
+    body = await req.json()
+    kind = _promo_kind(body.get("kind"))
+    cfg = promo_news.load_config(db)
+    # Só o liga/desliga daquele tipo: histórico e o outro tipo
+    # ficam como estão.
+    cfg[kind] = {**cfg[kind],
+                 "banner_enabled": bool(
+                     body.get("banner_enabled")),
+                 "video_enabled": bool(body.get("video_enabled"))}
+    promo_news.save_config(db, cfg)
+    label = _PROMO_LABELS[kind]
+    db.log(
+        f"Banner/vídeo das novidades de {label.lower()}: banner "
+        f"{'ligado' if cfg[kind]['banner_enabled'] else 'desligado'}, "
+        f"vídeo {'ligado' if cfg[kind]['video_enabled'] else 'desligado'} "
+        f"na tela de sincronia de {label}.")
+    return {"ok": True, **_promo_status(kind)}
+
+
+@router.get("/api/sync/promo/download")
+def download_promo(kind: str = "", gen: str = "", file: str = "",
+                   inline: int = 0, user=Depends(require_user)):
+    """Download autenticado do banner/vídeo DESTE painel: a
+    geração precisa estar no histórico daquele tipo neste
+    painel — geração de outro painel não abre aqui."""
+    kind = _promo_kind(kind)
+    if file not in ("banner", "video"):
+        raise HTTPException(404, "Não encontrado.")
+    one = promo_news.load_config(db)[kind]
+    entry = next((e for e in one["history"] if e["id"] == gen),
+                 None)
+    info = (entry or {}).get(file)
+    if not info:
+        raise HTTPException(404, "Não encontrado.")
+    path = promo_news.file_path(DATA_DIR, CURRENT_PANEL_ID.get(),
+                                kind, info["file"])
+    if not path or not os.path.exists(path):
+        raise HTTPException(404, "Não encontrado.")
+    media = "image/jpeg" if file == "banner" else "video/mp4"
+    if inline:
+        return FileResponse(
+            path, media_type=media,
+            headers={"Cache-Control": "private, max-age=3600"})
+    date_part = (entry.get("date_label") or "").replace("/", "-")
+    ext = "jpg" if file == "banner" else "mp4"
+    slug = "filmes" if kind == "movie" else "series"
+    filename = f"novidades-{slug}-{date_part}.{ext}"
+    return FileResponse(path, media_type=media,
+                        filename=filename)
+
+
+@router.get("/capas/{panel_code}/{token}/{filename}")
+def cover_logo_public(panel_code: str, token: str, filename: str):
+    """LEGADO: capas geradas na nossa máquina pela versão anterior
+    continuam servidas aqui para nenhuma capa quebrar; as novas
+    ficam na máquina do cliente e as antigas migram no próximo
+    Refazer. Endereço não adivinhável por painel: código + token
+    daquele painel + chave. Token de outro painel não abre."""
+    if not filename.endswith(".jpg"):
+        raise HTTPException(404, "Não encontrado.")
+    key = filename[:-4]
+    if not cover_logo._KEY_RE.match(key) \
+            or not cover_logo._TOKEN_RE.match(token):
+        raise HTTPException(404, "Não encontrado.")
+    with models.session() as s:
+        panel = s.query(models.Panel).filter_by(code=panel_code).first()
+        panel_id = panel.id if panel else None
+    if panel_id is None:
+        raise HTTPException(404, "Não encontrado.")
+    cfg = cover_logo.load_config(TenantDB(panel_id))
+    if not secrets.compare_digest(cfg["token"], token):
+        raise HTTPException(404, "Não encontrado.")
+    path = cover_logo.cover_file_path(DATA_DIR, panel_id, key)
+    if not os.path.exists(path):
+        raise HTTPException(404, "Não encontrado.")
+    return FileResponse(
+        path, media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 # ---------------- Telegram: aviso ao fim da sincronia ----------------
@@ -1698,9 +3590,19 @@ def _acquire_panel_lock(name, panel_id):
 
 
 def _monitor_enqueue(panel_id, marco, text, detail="Alerta do monitor de canais."):
-    """Enfileira o alerta no WhatsApp do dono deste painel.
-    Sem conta vinculada ou sem WhatsApp: devolve False e o alerta
-    fica só no histórico do painel, sem quebrar o ciclo."""
+    """Entrega o alerta do monitoramento: primeiro pelo aplicativo
+    (push nos aparelhos assinados deste painel); o WhatsApp do dono
+    é reserva, só quando nenhum aparelho recebe (ou conforme a
+    preferência do painel). Sem nenhum canal: devolve False e o
+    alerta fica só no histórico, sem quebrar o ciclo."""
+    return push.route_alert(
+        panel_id, marco, text,
+        whatsapp_fallback=lambda: _monitor_enqueue_whatsapp(
+            panel_id, marco, text, detail))
+
+
+def _monitor_enqueue_whatsapp(panel_id, marco, text, detail):
+    """Reserva: enfileira o alerta no WhatsApp do dono deste painel."""
     with models.session() as s:
         panel = s.get(models.Panel, panel_id)
         account = (s.get(models.Account, panel.account_id)
@@ -2611,8 +4513,7 @@ def tool_move_channels_overview(user=Depends(require_user)):
     target = _move_target()
     try:
         out = move_overview(target)
-        out["ssh_configured"] = bool(
-            db.get_setting("ssh_password_enc", ""))
+        out["ssh_configured"] = bool(_machine_ssh()["mode"])
         return out
     except ValueError as exc:
         raise HTTPException(400, str(exc))
@@ -2632,7 +4533,7 @@ async def tool_move_channels_preview(req: Request,
         return move_preview(
             target, body.get("selection"),
             body.get("destination_ids"), body.get("options"),
-            ssh_configured=bool(db.get_setting("ssh_password_enc", "")))
+            ssh_configured=bool(_machine_ssh()["mode"]))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:  # noqa: BLE001
@@ -2645,18 +4546,12 @@ def _channel_restarter():
     servidor de destino via SSH, para o monitor do XUI subir o
     canal de novo. Sem SSH configurado, retorna (None, False) e o
     relatório diz que não restartou, sem fingir."""
-    ssh_pw_enc = db.get_setting("ssh_password_enc", "")
-    if not ssh_pw_enc:
+    machine = _machine_ssh()
+    if not machine["mode"]:
         return None, False
     conn = db.get_connection() or {}
-    fernet = get_fernet(DATA_DIR)
-    ssh_password = fernet.decrypt(ssh_pw_enc.encode()).decode()
-    ssh_host_cfg = (db.get_setting("ssh_host", "") or "").strip()
-    ssh_user = (db.get_setting("ssh_user", "root") or "root").strip()
-    try:
-        ssh_port = int(db.get_setting("ssh_port", "22") or 22)
-    except ValueError:
-        ssh_port = 22
+    ssh_host_cfg = machine["host"]
+    ssh_user, ssh_port = machine["user"], machine["port"]
     target, _kind = get_target()
     from .panel.xui import read_overview
     ov = read_overview(target.cfg, target.password)
@@ -2674,8 +4569,9 @@ def _channel_restarter():
         killed = 0
         try:
             client.connect(host, port=ssh_port, username=ssh_user,
-                           password=ssh_password, timeout=15,
-                           banner_timeout=15, auth_timeout=15)
+                           timeout=15, banner_timeout=15,
+                           auth_timeout=15, look_for_keys=False,
+                           allow_agent=False, **machine["auth"])
             clean = [int(p) for p in pids if int(p) > 0]
             for i in range(0, len(clean), 200):
                 chunk = clean[i:i + 200]
@@ -2710,8 +4606,7 @@ async def tool_move_channels_start(req: Request,
         # Valida seleção/destino já na largada (prévia rápida), para
         # não nascer job condenado a erro.
         move_preview(target, selection, destination_ids, options,
-                     ssh_configured=bool(
-                         db.get_setting("ssh_password_enc", "")))
+                     ssh_configured=bool(_machine_ssh()["mode"]))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:  # noqa: BLE001
@@ -2734,7 +4629,7 @@ async def tool_move_channels_start(req: Request,
         try:
             tgt, _ = get_target()
             restarter = None
-            ssh_ok = bool(db.get_setting("ssh_password_enc", ""))
+            ssh_ok = bool(_machine_ssh()["mode"])
             if (options or {}).get("restart_on_edit") in (1, True, "1"):
                 try:
                     restarter, _ok = _channel_restarter()
@@ -3466,10 +5361,18 @@ def _backup_panel_config():
         except Exception:
             cfg = {}
         if cfg:
+            cfg = sync_sources.config_with_sources(cfg, kind=kind)
             sync_configs[kind] = {
                 key: cfg.get(key) for key in (
                     "bouquet", "adult_bouquet", "selected", "mappings",
-                    "adult", "source", "mode") if key in cfg}
+                    "adult", "source", "mode",
+                    "category_mode") if key in cfg}
+            # Fontes só como quantidade e métodos: link de fonte
+            # traz credencial e não vai para o backup.
+            sync_configs[kind]["quantidade_fontes"] = len(
+                cfg.get("sources") or [])
+            sync_configs[kind]["metodos_fontes"] = [
+                s["source"] for s in cfg.get("sources") or []]
         raw_auto = db.get_setting(f"auto_sync_{kind}")
         try:
             auto_sync[kind] = json.loads(raw_auto) if raw_auto else None

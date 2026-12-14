@@ -32,7 +32,17 @@ class FakeCursor:
         elif "FROM streams_categories" in sql:
             self._rows = [{"id": 10}, {"id": 11}]
         elif "FROM streams" in sql:
-            self._rows = [{"cid": 10, "n": 50}, {"cid": 11, "n": 7}]
+            # Formato atual da contagem: agrupa pelo texto de
+            # category_id e soma cada id do array — item em duas
+            # categorias ('[10, 11]', ex.: original + Top 10)
+            # conta nas duas. O fake antigo devolvia {'cid', 'n'}
+            # (só a primeira categoria) e ficou desatualizado
+            # quando a contagem passou a enxergar o array inteiro;
+            # a contagem nova é a certa, senão a categoria Top 10
+            # apareceria com 0 itens no Organizar categorias.
+            self._rows = [{"category_id": "[10]", "n": 40},
+                          {"category_id": "[10, 11]", "n": 10},
+                          {"category_id": "[11]", "n": 7}]
         else:
             self._rows = []
         self.rowcount = len(self._rows)
@@ -74,7 +84,9 @@ def test_categories_with_counts_fala_com_xui():
     conn = FakeConn()
     cats = _target(conn).categories_with_counts("channel")
     assert [c["name"] for c in cats] == ["CANAIS | ABERTOS", "CANAIS | ESPORTE"]
-    assert [c["items"] for c in cats] == [50, 7]
+    # 40 só na 10 + 10 nas duas + 7 só na 11: quem está em duas
+    # categorias conta nas duas.
+    assert [c["items"] for c in cats] == [50, 17]
     assert all("staging" not in sql for sql, _ in conn.queries)
 
 

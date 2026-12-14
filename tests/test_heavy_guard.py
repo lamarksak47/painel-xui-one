@@ -131,3 +131,28 @@ def test_automatica_espera_e_nao_trava_em_outra_automatica(fake_db,
                                        label="sincronia automática")
     assert calls["n"] == 1
     assert any("aguardando" in m for m in fake_db.logs)
+
+
+def test_automaticas_no_mesmo_segundo_nao_travam_uma_na_outra(
+        fake_db, monkeypatch):
+    # started_at tem precisão de segundo: duas automáticas
+    # nascidas no mesmo segundo (ex.: Top 10 de filmes e de
+    # séries) não podem esperar uma à outra até o tempo máximo.
+    # Com o desempate pelo id, uma roda e a outra espera a vez.
+    monkeypatch.setattr(panel_api.time, "sleep", lambda s: None)
+    fake_db.jobs = [
+        _job("top10-movie", "top10-movie-aaaa"),
+        _job("top10-series", "top10-series-bbbb"),
+    ]
+    # A de menor id não espera a outra do mesmo segundo.
+    assert panel_api._wait_heavy_clear(
+        exclude_job_id="top10-movie-aaaa",
+        label="atualização automática do Top 10 de filmes")
+    # A de maior id espera — e segue quando a primeira termina.
+    def fake_sleep(_s):
+        fake_db.jobs[0]["status"] = "done"
+
+    monkeypatch.setattr(panel_api.time, "sleep", fake_sleep)
+    assert panel_api._wait_heavy_clear(
+        exclude_job_id="top10-series-bbbb",
+        label="atualização automática do Top 10 de séries")

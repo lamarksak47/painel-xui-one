@@ -91,7 +91,7 @@ async function loadDashboard() {
     <td><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.code)}</a></td>
     <td>${esc(p.account_name || 'Sem cliente')}</td><td>${esc(p.plan_name || 'Avulso')}</td>
     <td>${fmtDate(p.expires_at)}</td>
-    <td><span class="badge ${p.status}">${STATUS[p.status]||p.status}</span></td></tr>`).join('')
+    <td><span class="badge ${p.status}">${STATUS[p.status]||p.status}</span><br><span class="muted">Redefinições: ${p.reset_count ?? 0}/${p.reset_limit ?? 5}</span></td></tr>`).join('')
     || '<tr><td colspan="5" class="muted">Nenhum painel ainda.</td></tr>';
 }
 let ACCOUNT_ROWS = [];
@@ -190,10 +190,11 @@ async function loadPanels() {
     <td><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.code)}</a></td>
     <td>${esc(p.account_name || 'Sem cliente')}<br><span class="muted">${esc(p.account_email)}</span></td>
     <td>${esc(p.plan_name || 'Avulso')}</td><td>${fmtDate(p.expires_at)}</td>
-    <td><span class="badge ${p.status}">${STATUS[p.status]||p.status}</span></td>
+    <td><span class="badge ${p.status}">${STATUS[p.status]||p.status}</span><br><span class="muted">Redefinições: ${p.reset_count ?? 0}/${p.reset_limit ?? 5}</span></td>
     <td><div class="row">
       <button class="btn secondary small" onclick="editPanel(${p.id})">Editar</button>
       <button class="btn secondary small" onclick="panelAction(${p.id},'extend')">+ dias</button>
+      <button class="btn secondary small" onclick="panelAction(${p.id},'reset-allow')">+1 redefinição</button>
       ${p.status==='blocked'
         ? `<button class="btn small" onclick="panelAction(${p.id},'unblock')">Desbloquear</button>`
         : `<button class="btn danger small" onclick="panelAction(${p.id},'block')">Bloquear</button>`}
@@ -365,6 +366,7 @@ async function panelAction(id, action) {
     body = {days:Number(days)};
   }
   if (action === 'block' && !confirm('Bloquear este painel? O cliente perde o acesso até desbloquear.')) return;
+  if (action === 'reset-allow' && !confirm('Liberar mais uma redefinição (Redefinir tudo) para este painel?')) return;
   try {
     await api(`/api/admin/panels/${id}/${action}`, {method:'POST', body:JSON.stringify(body)});
     msg('Painel atualizado.'); await loadPanels();
@@ -376,7 +378,7 @@ async function loadPayments() {
     <td>${fmtDate(p.created_at)}</td><td>${esc(p.account_name)}</td>
     <td>${p.kind==='purchase'?'Compra':'Renovação'}</td><td>${esc(p.plan_name)}</td>
     <td>${p.panel_code?esc(p.panel_code):'—'}</td><td>${money(p.amount_cents)}${p.discount_cents ? `<br><span class="muted">desconto indicação −${money(p.discount_cents)}</span>` : ''}</td>
-    <td><span class="badge ${p.status}">${STATUS[p.status]||p.status}</span></td>
+    <td><span class="badge ${p.status}">${STATUS[p.status]||p.status}</span><br><span class="muted">Redefinições: ${p.reset_count ?? 0}/${p.reset_limit ?? 5}</span></td>
     <td>${p.status==='pending' ? `<div class="row">
       <button class="btn small" onclick="confirmPayment(${p.id})">Confirmar</button>
       <button class="btn secondary small" onclick="cancelPayment(${p.id})">Cancelar</button></div>` : ''}</td></tr>`).join('')

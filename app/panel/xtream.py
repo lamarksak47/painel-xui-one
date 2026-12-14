@@ -89,6 +89,45 @@ def fetch_api_catalog(url: str, kind: str, timeout: int = 30):
     return counts, category_counts, cat_name
 
 
+def fetch_api_catalog_items(url: str, kind: str, timeout: int = 30):
+    """Catálogo via API como itens (nome + categoria), sem baixar
+    episódios: uma chamada só, para a prévia da mesclagem de fontes
+    saber quais séries a fonte tem antes da sincronia. Série vira
+    item sem episódio (season/episode 0); os episódios de verdade
+    continuam sendo buscados na hora da sincronia."""
+    parsed = parse_api_url(url)
+    if not parsed:
+        raise ValueError("Não consegui tirar usuário/senha do link para usar a API. Confira o link.")
+    base, user, pw = parsed
+    s = requests.Session()
+    s.headers.update({"User-Agent": "Painel-XUI-One/1.0 (sincronizador API)"})
+    actions = {"movie": ("get_vod_categories", "get_vod_streams"),
+               "series": ("get_series_categories", "get_series"),
+               "channel": ("get_live_categories", "get_live_streams")}
+    cat_action, item_action = actions[kind]
+    cats = _api_get(s, base, user, pw, cat_action, timeout=timeout)
+    raw = _api_get(s, base, user, pw, item_action, timeout=timeout)
+    if not isinstance(cats, list):
+        cats = []
+    if not isinstance(raw, list):
+        raw = []
+    cat_name = {str(c.get("category_id")): c.get("category_name", "")
+                for c in cats if isinstance(c, dict)}
+    items = []
+    for it in raw:
+        if not isinstance(it, dict) or not it.get("name"):
+            continue
+        cover = it.get("cover") or it.get("stream_icon") or ""
+        items.append(M3UItem(
+            name=it.get("name", ""), url="",
+            group=cat_name.get(str(it.get("category_id")), ""),
+            tvg_logo=cover, kind=kind,
+            series=it.get("name", "") if kind == "series" else "",
+            year=_to_int(it.get("year")),
+            rating=_to_float(it.get("rating")), cover=cover))
+    return M3UList(items)
+
+
 def _to_int(v):
     try:
         return int(v)

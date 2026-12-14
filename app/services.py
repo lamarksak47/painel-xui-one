@@ -676,7 +676,9 @@ def panel_dict(s, panel: Panel) -> dict:
             "plan_name": plan.name if plan else "",
             "status": panel_effective_status(panel),
             "expires_at": panel.expires_at.isoformat(timespec="seconds"),
-            "created_at": panel.created_at.isoformat(timespec="seconds")}
+            "created_at": panel.created_at.isoformat(timespec="seconds"),
+            "reset_count": int(panel.reset_count or 0),
+            "reset_limit": int(panel.reset_limit or 5)}
 
 
 def generate_panel_code(s) -> str:

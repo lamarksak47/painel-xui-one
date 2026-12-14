@@ -207,6 +207,92 @@ def tmdb_season_episodes(api_key: str, series_tmdb_id, season,
     return out
 
 
+def tmdb_trending(api_key: str, media_type="movie", page=1,
+                  language="pt-BR", timeout=15):
+    """Uma página do ranking "em alta na semana" do TMDB
+    (/trending/movie/week ou /trending/tv/week), já na ordem do
+    ranking. É a fonte de popularidade da categoria automática
+    Top 10: o TMDB ordena pelo interesse do público nos últimos
+    7 dias, e o painel só aproveita quem já existe no catálogo do
+    cliente (casamento pelo TMDB id, nunca por chute de nome).
+    Título adulto marcado pelo TMDB fica fora aqui mesmo. Falha de
+    comunicação levanta TmdbError — quem chama mantém a categoria
+    como estava, sem esvaziar nada por erro de rede."""
+    kind = "movie" if media_type == "movie" else "tv"
+    data = _get_json(api_key, f"/trending/{kind}/week",
+                     params={"page": max(1, int(page or 1))},
+                     language=language, timeout=timeout)
+    out = []
+    for res in data.get("results") or []:
+        if not isinstance(res, dict) or not res.get("id"):
+            continue
+        if res.get("adult"):
+            continue
+        out.append({
+            "tmdb_id": str(res["id"]),
+            "title": res.get("title") or res.get("name") or "",
+            "popularity": res.get("popularity") or 0,
+        })
+    return out
+
+
+def tmdb_classification(api_key: str, tmdb_id, media_type="movie",
+                        language="pt-BR", timeout=10):
+    """Dados de classificação de um filme/série pelo TMDB id, para
+    a categorização automática da sincronia: gêneros (na ordem do
+    TMDB), plataforma de streaming no Brasil e marca de adulto.
+
+    Uma só chamada aos detalhes com append_to_response=
+    watch/providers. Plataforma é onde o título está em streaming
+    no Brasil (BR) por assinatura (flatrate), grátis (free) ou
+    com anúncios (ads), na ordem de prioridade do TMDB —
+    aluguel/compra (rent/buy) não é plataforma do catálogo.
+    Sem streaming no Brasil, platform volta vazio e quem chama
+    usa a categoria de reserva, sem chute. Id inexistente
+    devolve None; falha de comunicação levanta TmdbError (quem
+    chama separa chave recusada/limite de erro passageiro)."""
+    kind = "movie" if media_type == "movie" else "tv"
+    try:
+        data = _get_json(
+            api_key, f"/{kind}/{tmdb_id}",
+            params={"append_to_response": "watch/providers"},
+            language=language, timeout=timeout)
+    except TmdbError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    if not data.get("id"):
+        return None
+    providers = []
+    watch = data.get("watch/providers") or {}
+    br = ((watch.get("results") or {}).get("BR") or {})
+    for tier, field in enumerate(("flatrate", "free", "ads")):
+        for prov in br.get(field) or []:
+            if not isinstance(prov, dict) or not prov.get(
+                    "provider_name"):
+                continue
+            try:
+                priority = int(prov.get("display_priority") or 999)
+            except (TypeError, ValueError):
+                priority = 999
+            providers.append((tier, priority,
+                              str(prov["provider_name"])))
+    providers.sort()
+    names = []
+    for _tier, _priority, name in providers:
+        if name not in names:
+            names.append(name)
+    return {
+        "tmdb_id": str(data.get("id") or ""),
+        "adult": bool(data.get("adult")),
+        "genres": [g.get("name") or ""
+                   for g in (data.get("genres") or [])
+                   if isinstance(g, dict) and g.get("name")],
+        "platform": names[0] if names else "",
+        "providers": names,
+    }
+
+
 def tmdb_image(path: str, size: str = "w600_and_h900_bestv2") -> str:
     if not path:
         return ""
