@@ -230,7 +230,8 @@ class MessageLog(Base):
     marco = Column(String(40), nullable=False)
     # account_confirmation|password_reset|admin_password_reset|
     # panel_password_recovery|welcome|renewed|pix_charge|
-    # referral_discount|warn_5|warn_3|warn_1|warn_0|expired
+    # standalone_panel_created|referral_discount|
+    # warn_5|warn_3|warn_1|warn_0|expired
     expires_on = Column(String(10), default="")  # dedupe dos avisos
     destination = Column(EncryptedText, default="")
     # queued|sending|sent|failed|skipped (sending = reivindicada por um
@@ -865,6 +866,36 @@ _SEED_RELEASE_NOTES = [
      "a chegar como notificação do aplicativo, e o WhatsApp fica "
      "só de reserva. No iPhone, a notificação funciona com o "
      "aplicativo instalado na Tela de Início."),
+    ("aguardando-conexao-20261214",
+     "Conexão automática agora mostra aguardando conexão",
+     "Na tela Conexão, ao clicar em Gerar código, o painel fica "
+     "em aguardando conexão com a contagem do tempo de validade. "
+     "Você roda o comando no SSH da sua máquina e, ao voltar para "
+     "a página, ela já mostra conectado sozinha — selo, "
+     "contadores e dados novos — sem precisar atualizar a "
+     "página. Se o código expirar sem conexão, a tela avisa e "
+     "oferece gerar outro."),
+    ("sincronia-avancada-20261214",
+     "Nova função: Sincronia avançada para troca de fornecedor",
+     "Nas telas de sincronia de Filmes e de Séries, no modo da "
+     "sincronia, entrou a opção Avançada — troca de fornecedor, "
+     "só troca o link. Ela é para quando você muda o fornecedor "
+     "de VOD: a lista nova tem os mesmos títulos, organizada "
+     "diferente e com links diferentes. Em vez de apagar tudo e "
+     "subir do zero (o que muda os IDs e quebra o aplicativo do "
+     "cliente), a avançada casa a lista nova com o que já está "
+     "no seu banco e troca só o link — ID, nome, capa, categoria "
+     "e buquê ficam os mesmos. Ao iniciar, ela mostra primeiro "
+     "uma prévia em três grupos: casados, só na lista nova e só "
+     "no banco. Nada é alterado até você conferir e confirmar; "
+     "você decide se os novos entram e se os que só estão no "
+     "banco ficam ou saem. Item novo entra na categoria de mesmo "
+     "nome ou, sem ela, na categoria do gênero. Adulto novo sem "
+     "casamento é descartado e o adulto que já está no banco "
+     "fica como está. Depois da primeira vez, ela só processa o "
+     "que o fornecedor adicionar ou trocar. A configuração é "
+     "separada por tipo e a sincronia automática nunca usa este "
+     "modo."),
     ("alertas-servidor-20261214",
      "Alertas de servidor e load balancer",
      "Em Monitoramento > Alertas de servidor, ligue os alertas e "
@@ -873,6 +904,37 @@ _SEED_RELEASE_NOTES = [
      "do limite avisam no seu WhatsApp, confirmado em "
      "verificações seguidas para não alertar por pico passageiro. "
      "Quando normalizar, você também é avisado."),
+    ("tema-claro-escuro-20261215",
+     "Tema claro e escuro no painel",
+     "Agora você escolhe como quer ver o painel: na barra "
+     "lateral, ao lado do nome AlpSync, toque na lua para "
+     "usar o tema claro ou no sol para voltar ao tema "
+     "escuro. A escolha fica guardada neste navegador e "
+     "vale também na tela de login e no aplicativo do "
+     "celular. Quem nunca trocar continua no tema escuro "
+     "de sempre."),
+    ("organizar-canais-20261215",
+     "Nova ferramenta: Organizar canais",
+     "Em Ferramentas > Organizar canais, escolha o buquê e a "
+     "categoria e organize só os canais dela, na ordem que o seu "
+     "cliente vê no aplicativo: arraste, use os botões de subir e "
+     "descer ou clique em Ordem natural para deixar, por exemplo, "
+     "Premiere Clube, 1, 2, 3 até o fim, na sequência certa. "
+     "Salvar grava só aquele trecho do buquê, sem mexer nas "
+     "outras categorias, e o botão Desfazer volta a ordem "
+     "anterior se você não gostar."),
+    ("organizar-buques-20261215",
+     "Nova ferramenta: Organizar buquês",
+     "Em Ferramentas > Organizar buquês você move canais de um "
+     "buquê para outro em massa, do mesmo jeito do Mover canais: "
+     "escolha o buquê de origem, marque canais escolhidos, a "
+     "categoria inteira ou tudo, escolha o buquê de destino e "
+     "confira a prévia antes de aplicar. No modo Mover, o canal "
+     "sai da origem e entra no destino — ideal para tirar canal "
+     "adulto que subiu no meio dos normais e colocar no buquê "
+     "adulto. No modo Só adicionar, ele entra no destino e "
+     "continua onde estava. Quem já está no destino não duplica, "
+     "e link, nome e categoria do canal não mudam."),
 ]
 
 

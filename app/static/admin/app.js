@@ -216,6 +216,9 @@ async function openPanelCreate() {
     '<option value="">Sem cliente</option>' + ACCOUNTS.map(a =>
       `<option value="${a.id}">${esc(a.name)} — ${esc(a.email)}</option>`).join('');
   $('#panel-create-code').value = '';
+  $('#panel-create-whatsapp').value = '';
+  $('#panel-create-whatsapp-status').textContent = '';
+  $('#panel-create-whatsapp-status').classList.add('hidden');
   $('#panel-create-expires').min = dateInputValue(0);
   $('#panel-create-expires').value = dateInputValue(30);
   $('#panel-create-error').textContent = '';
@@ -241,6 +244,21 @@ $('#panel-create-modal').addEventListener('click', e => {
 });
 $('#panel-create-code').addEventListener('input', e => {
   e.target.value = e.target.value.toLowerCase();
+});
+$('#panel-create-whatsapp').addEventListener('input', e => {
+  let digits = e.target.value.replace(/\D/g, '');
+  if (digits.length > 11 && digits.startsWith('55'))
+    digits = digits.slice(2);
+  digits = digits.slice(0, 11);
+  if (digits.length > 6) {
+    const cut = digits.length > 10 ? 7 : 6;
+    e.target.value =
+      `(${digits.slice(0, 2)}) ${digits.slice(2, cut)}-${digits.slice(cut)}`;
+  } else if (digits.length > 2) {
+    e.target.value = `(${digits.slice(0, 2)}) ${digits.slice(2)}`;
+  } else {
+    e.target.value = digits;
+  }
 });
 document.querySelectorAll('.panel-create-days').forEach(btn =>
   btn.addEventListener('click', () => {
@@ -268,6 +286,7 @@ $('#panel-create-form').addEventListener('submit', async e => {
   const payload = {
     account_id: accountId ? Number(accountId) : null,
     code: $('#panel-create-code').value.trim().toLowerCase(),
+    whatsapp: $('#panel-create-whatsapp').value.trim(),
     expires_at: $('#panel-create-expires').value};
   const saveBtn = $('#panel-create-save');
   saveBtn.disabled = true;
@@ -280,6 +299,9 @@ $('#panel-create-form').addEventListener('submit', async e => {
     $('#panel-create-username').textContent = r.panel_username;
     $('#panel-create-password').textContent = r.panel_temp_password;
     $('#panel-create-expiry').textContent = fmtDate(r.panel.expires_at);
+    const whatsappStatus = $('#panel-create-whatsapp-status');
+    whatsappStatus.textContent = r.whatsapp?.message || '';
+    whatsappStatus.classList.toggle('hidden', !r.whatsapp?.message);
     createdPanelText =
       `Painel AlpSync: ${r.panel.url}\n` +
       `Usuário: ${r.panel_username}\n` +

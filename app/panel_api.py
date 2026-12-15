@@ -35,6 +35,7 @@ from .panel import audience as channel_audience
 from .panel import monitor as channel_monitor
 from .panel import server_alerts
 from .panel import catalog_cleanup
+from .panel import advanced_sync
 from .panel import auto_category
 from .panel import cover_logo
 from .panel import promo_news
@@ -44,8 +45,13 @@ from .panel import top10
 from .panel.linkcheck import domain_delete, domain_preview, run_link_check
 from .panel.lines_cleanup import (lines_preview, lines_stats,
                                   run_lines_cleanup)
+from .panel.bouquet_organize import (bouquet_overview, bouquet_preview,
+                                     run_bouquet_organize)
 from .panel.move_channels import (move_overview, move_preview,
                                   run_move_channels)
+from .panel.organize_channels import (organize_channels_list,
+                                      organize_overview, organize_save,
+                                      organize_undo)
 from .panel.resellers_cleanup import (resellers_preview, resellers_stats,
                                       run_resellers_cleanup)
 from .panel.m3u import fetch_m3u, parse_m3u  # noqa: F401
@@ -107,6 +113,7 @@ _HEAVY_LABELS = {
     "lines-cleanup": "limpeza de linhas",
     "resellers-cleanup": "limpeza de revendas",
     "move-channels": "mover canais de servidor",
+    "bouquet-organize": "organizar buquês",
     "channel-monitor": "monitor de canais",
     "server-alerts": "alertas de servidor",
     "catalog-cleanup": "faxina do catálogo",
@@ -780,9 +787,21 @@ async def test_conn(req: Request, user=Depends(require_user)):
     body = await req.json()
     _pw = body.get("password", "")
     if not _pw:
-        # Testar sem digitar a senha usa a senha já guardada (ex.: automática)
+        # Testar sem digitar a senha usa a senha já guardada (ex.:
+        # automática) — mas só se o formulário ainda é o da conexão
+        # guardada. Se a conexão automática rodou com a tela aberta,
+        # o formulário mostra o usuário antigo e a senha guardada já
+        # é a do usuário novo: testar esse par só gera "acesso
+        # negado" confuso. Avisa para recarregar a tela.
         _stored = db.get_connection() or {}
-        if _stored.get("password_enc") and _stored.get("username") == body.get("username"):
+        if _stored.get("password_enc"):
+            if _stored.get("username") != body.get("username"):
+                raise HTTPException(
+                    409, "A conexão deste painel foi atualizada "
+                         "(usuário do banco mudou, ex.: conexão "
+                         "automática rodada com esta tela aberta). "
+                         "Recarregue a página para ver os dados "
+                         "novos e testar de novo; nada foi alterado.")
             _pw = get_fernet(DATA_DIR).decrypt(_stored["password_enc"].encode()).decode()
     try:
         result = test_connection(body, _pw)
@@ -799,12 +818,38 @@ async def save_conn(req: Request, user=Depends(require_user)):
     body = await req.json()
     fernet = get_fernet(DATA_DIR)
     # Se a senha vier em branco, mantém a senha já guardada (ex.: da
-    # conexão automática). Antes, salvar em branco apagava a senha.
+    # conexão automática) — SOMENTE se host/porta/banco/usuário forem
+    # os mesmos da conexão guardada. Senha guardada pareada com
+    # usuário diferente é o erro de 2026-12-14: a conexão automática
+    # trocou usuário+senha com a tela Conexão aberta, o formulário
+    # antigo (usuário velho, senha em branco) foi salvo e voltou o
+    # usuário velho mantendo a senha nova -> "acesso negado" com a
+    # chave das capas ativa. Nesse caso recusa e manda recarregar.
     _pw = body.get("password", "")
     if _pw:
         _pw_enc = fernet.encrypt(_pw.encode()).decode()
     else:
         _existing = db.get_connection() or {}
+        _same = (
+            (_existing.get("host") or "") == (body.get("host") or "")
+            and int(_existing.get("port") or 3306)
+            == int(body.get("port") or 3306)
+            and (_existing.get("database") or "xui")
+            == (body.get("database") or "xui")
+            and (_existing.get("username") or "")
+            == (body.get("username") or ""))
+        if _existing.get("password_enc") and not _same:
+            raise HTTPException(
+                409, "A conexão deste painel foi atualizada (ex.: "
+                     "conexão automática rodada com esta tela "
+                     "aberta) e o formulário está com dados "
+                     "antigos. Nada foi salvo, para não misturar "
+                     "usuário antigo com a senha nova. Recarregue "
+                     "a página para ver a conexão atual.")
+        if not _existing.get("password_enc"):
+            raise HTTPException(
+                400, "Informe a senha do banco para salvar a "
+                     "conexão manual, ou use a conexão automática.")
         _pw_enc = _existing.get("password_enc", "")
     data = {"name": body.get("name", "XUI One"), "host": body.get("host"),
             "port": int(body.get("port") or 3306),
@@ -970,8 +1015,30 @@ def gen_code(user=Depends(require_user)):
     db.log(f"Código de conexão automática gerado (válido 10 min): {code}")
     host = f"{CURRENT_PANEL_CODE.get()}.{config.DOMAIN}"
     return {"code": code, "expires_at": exp,
+            "seconds_remaining": 600,
             "ssh_key_status": key_state["status"],
             "command": f"curl -fsSL -o /tmp/xui-connect.sh https://{host}/scripts/xui-connect.sh && PANEL_URL=https://{host} bash /tmp/xui-connect.sh {code}"}
+
+
+@router.get("/api/connection/code/status")
+def code_status(code: str = "", user=Depends(require_user)):
+    """Consulta leve da tela Conexão enquanto ela está
+    "aguardando conexão": o cliente clica em Gerar código, vai
+    ao SSH, roda o comando e, ao voltar, a tela já mostra
+    conectado sem atualizar a página. Autenticado e escopado
+    ao painel da sessão (código de outro painel = unknown).
+    Nunca devolve credencial: no máximo host/usuário do banco
+    já conectados e o estado do acesso das capas."""
+    result = db.code_status((code or "").strip().upper())
+    if result["state"] == "connected":
+        conn = db.get_connection() or {}
+        result["connection"] = {
+            "host": conn.get("host"), "port": conn.get("port"),
+            "database": conn.get("database"),
+            "username": conn.get("username"),
+            "has_password": bool(conn.get("password_enc")),
+            "cover_access": _cover_access_state()}
+    return result
 
 
 
@@ -1013,6 +1080,17 @@ def revoke_ssh_key(user=Depends(require_user)):
 @router.post("/api/connection/code/redeem")
 async def redeem_code(req: Request):
     body = await req.json()
+    # Valida ANTES de consumir o código e de tocar na conexão
+    # guardada: redeem incompleto (sem host/usuário/senha) não pode
+    # queimar o código nem sobrescrever uma conexão boa com vazia.
+    if not (str(body.get("host") or "").strip()
+            and str(body.get("username") or "").strip()
+            and str(body.get("password") or "")):
+        raise HTTPException(
+            400, "Conexão automática incompleta: faltou host, "
+                 "usuário ou senha do banco. Gere um código novo "
+                 "e rode o comando de novo; sua conexão atual "
+                 "não foi alterada.")
     panel_id = TenantDB(0).redeem_code(body.get("code", ""))
     if not panel_id:
         raise HTTPException(400, "Código inválido, expirado ou já usado.")
@@ -1424,7 +1502,14 @@ async def save_sync_config(req: Request, user=Depends(require_user)):
            "mappings": body.get("mappings") or {},
            "adult": body.get("adult") or {},
            "selected": body.get("selected") or [],
-           "mode": body.get("mode") if body.get("mode") in ("update", "fresh") else "update",
+           # Modo deste tipo: atualização, do zero ou avançada
+           # (troca de fornecedor, só Filmes/Séries; a automática
+           # nunca usa do zero nem avançada).
+           "mode": body.get("mode") if body.get("mode") in
+           ("update", "fresh", "advanced") and kind != "channel"
+           else "update",
+           "advanced": advanced_sync.clean_config(
+               body.get("advanced")),
            # Categorização automática deste tipo (manual é o
            # padrão de sempre; canais sempre manual).
            "category_mode": auto_category.clean_mode(
@@ -1708,11 +1793,18 @@ async def sync_kind(kind: str, req: Request, user=Depends(require_user)):
     bouquet = body.get("bouquet", "")
     adult = body.get("adult") or {}
     adult_bouquet = body.get("adult_bouquet", "")
-    # Modo da sincronia: "update" (padrão) ou "fresh" (do zero — apaga
-    # tudo do tipo e refaz). Canais não têm modo do zero.
-    mode = body.get("mode") if body.get("mode") in ("update", "fresh") else "update"
+    # Modo da sincronia: "update" (padrão), "fresh" (do zero — apaga
+    # tudo do tipo e refaz) ou "advanced" (troca de fornecedor —
+    # casa a lista nova com o banco e troca só o link; Iniciar gera
+    # a PRÉVIA, nada é alterado até o cliente confirmar na tela).
+    # Canais só têm atualização.
+    mode = body.get("mode") if body.get("mode") in \
+        ("update", "fresh", "advanced") else "update"
     if kind == "channel":
         mode = "update"
+    advanced_config = advanced_sync.clean_config(
+        body.get("advanced")
+        or (_saved_sync_config(kind) or {}).get("advanced"))
     # Categorização deste tipo: a da tela, ou a salva na
     # configuração deste painel/tipo. Valor inválido é recusado
     # com explicação, sem sincronizar no modo errado.
@@ -1750,16 +1842,88 @@ async def sync_kind(kind: str, req: Request, user=Depends(require_user)):
                              source=sources[0]["source"],
                              url=sources[0]["url"], sources=sources,
                              adult_map=adult, adult_bouquet=adult_bouquet,
-                             mode=mode, category_mode=category_mode)
+                             mode=mode, category_mode=category_mode,
+                             advanced_phase="preview"
+                             if mode == "advanced" else None,
+                             advanced_config=advanced_config)
     if not job_id:
         raise HTTPException(409, f"Já existe uma sincronia de {kind} em andamento. "
                                  "Aguarde terminar ou aborte a atual antes de iniciar outra.")
     return {"job_id": job_id, "status": "running", "kind": kind,
             "bouquet": bouquet, "total": 0,
             "sources_count": len(sources),
-            "category_mode": category_mode,
+            "category_mode": category_mode, "mode": mode,
             "target": get_target()[1]}
 
+
+
+@router.post("/api/sync/advanced/apply")
+async def advanced_apply(req: Request, user=Depends(require_user)):
+    """Aplica a Sincronia avançada depois da prévia confirmada.
+
+    Exige a prévia deste painel/tipo (job em status preview, mesmo
+    modo e mesmas fontes): sem prévia conferida, nada é aplicado.
+    As decisões vêm da tela: incluir os só-na-lista-nova, remover os
+    só-no-banco e manter o link antigo como reserva. A aplicação
+    relê as listas novas e recalcula o casamento em segundo plano,
+    com a mesma trava de funções pesadas da sincronia."""
+    body = await req.json()
+    kind = body.get("kind")
+    if kind not in ("movie", "series"):
+        raise HTTPException(400, "Tipo inválido (movie ou series).")
+    preview_job_id = str(body.get("preview_job_id") or "")
+    job = db.get_job(preview_job_id) if preview_job_id else None
+    if not job or job.get("kind") != kind \
+            or job.get("status") != "preview":
+        raise HTTPException(
+            409, "Prévia não encontrada ou já aplicada. Rode a "
+                 "prévia da sincronia avançada de novo e confira "
+                 "antes de aplicar.")
+    try:
+        preview_summary = json.loads(job.get("summary") or "{}")
+    except Exception:
+        preview_summary = {}
+    if preview_summary.get("mode") != "advanced":
+        raise HTTPException(
+            409, "Esse job não é uma prévia da sincronia avançada. "
+                 "Rode a prévia de novo.")
+    sources = _sources_from_body(body, kind, fallback_saved=True)
+    if not sources:
+        raise HTTPException(
+            400, "Informe o link da Fonte 1 antes de aplicar.")
+    fingerprint = sync_sources.sources_fingerprint(sources)
+    saved_fp = (preview_summary.get("advanced") or {}).get(
+        "sources_fingerprint") or ""
+    if saved_fp and saved_fp != fingerprint:
+        raise HTTPException(
+            409, "As fontes mudaram desde a prévia. Rode a prévia "
+                 "de novo com as fontes atuais e confira antes de "
+                 "aplicar.")
+    decisions = {
+        "include_new": bool(body.get("include_new")),
+        "remove_orphans": bool(body.get("remove_orphans")),
+        "keep_old_link": bool(body.get("keep_old_link")),
+    }
+    advanced_config = advanced_sync.clean_config(
+        body.get("advanced")
+        or (_saved_sync_config(kind) or {}).get("advanced"))
+    _guard_heavy(body, _heavy_label(kind), hard_kinds=(kind,))
+    job_id = _start_sync_job(
+        kind, body.get("bouquet", ""), body.get("mappings") or {},
+        body.get("selected"), source=sources[0]["source"],
+        url=sources[0]["url"], sources=sources,
+        adult_map=body.get("adult") or {},
+        adult_bouquet=body.get("adult_bouquet", ""),
+        mode="advanced", advanced_phase="apply",
+        advanced_decisions=decisions,
+        advanced_config=advanced_config)
+    if not job_id:
+        raise HTTPException(
+            409, f"Já existe uma sincronia de {kind} em andamento. "
+                 "Aguarde terminar ou aborte a atual antes de "
+                 "iniciar outra.")
+    return {"job_id": job_id, "status": "running", "kind": kind,
+            "mode": "advanced", "phase": "apply"}
 
 
 @router.post("/api/sync/auto-category/preview")
@@ -1911,7 +2075,8 @@ def _fetch_fresh_list(kind, source, url, job_id=None):
 def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
                     adult_map=None, adult_bouquet=None, mode="update",
                     automatic=False, sources=None,
-                    category_mode="manual"):
+                    category_mode="manual", advanced_phase=None,
+                    advanced_decisions=None, advanced_config=None):
     """Inicia uma sincronia em segundo plano e devolve o job_id.
     Toda sincronia (manual e automática) baixa as listas novas de
     todas as fontes configuradas (em ordem de prioridade) dentro do
@@ -2004,7 +2169,25 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
             lst, stats, _merge_total = _fetch_fresh_sources(
                 kind, job_sources, job_id=job_id)
             tgt, _ = get_target()
-            summary = run_sync(db, tgt, lst, kind, bouquet, mappings=mappings,
+            if mode == "advanced":
+                # Troca de fornecedor: prévia somente leitura ou
+                # aplicação das decisões confirmadas. A automática
+                # nunca chega aqui (o agendador força atualização).
+                summary = advanced_sync.run_advanced(
+                    db, tgt, lst, kind, bouquet, mappings=mappings,
+                    selected=selected, job_id=job_id,
+                    adult_map=adult_map,
+                    adult_bouquet=adult_bouquet,
+                    phase=advanced_phase or "preview",
+                    decisions=advanced_decisions,
+                    config=advanced_config,
+                    sources_fingerprint=(
+                        sync_sources.sources_fingerprint(job_sources)),
+                    cover_collector=cover_collector,
+                    new_items_collector=promo_collector,
+                    source_stats=stats)
+            else:
+                summary = run_sync(db, tgt, lst, kind, bouquet, mappings=mappings,
                                selected=selected, job_id=job_id,
                                url=job_sources[0]["url"],
                                urls=[s["url"] for s in job_sources],
@@ -2033,7 +2216,9 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
         # o trabalho em segundo plano. Se outra função pesada estiver
         # rodando, fica na fila e é aplicado no próximo Refazer/
         # sincronia — nunca empilha nem quebra a sincronia.
-        if cover_warning and summary is not None:
+        _is_preview = bool(summary) and \
+            summary.get("status") == "preview"
+        if cover_warning and summary is not None and not _is_preview:
             summary["cover_logo"] = {"queued": 0, "job_id": None,
                                      "warning": cover_warning}
             try:
@@ -2044,7 +2229,7 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
             db.log(f"Logo nas capas: {cover_warning} A sincronia "
                    "seguiu normal, sem logo nos novos.",
                    level="warning", job_id=job_id)
-        if cover_collector:
+        if cover_collector and not _is_preview:
             try:
                 queued = cover_logo.enqueue_pending(panel_id,
                                                     cover_collector)
@@ -2080,7 +2265,8 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
         # log e aviso na tela do bloco.
         if kind in ("movie", "series") and summary is not None \
                 and summary.get("status") in ("done", "blocked",
-                                              "aborted"):
+                                              "aborted") \
+                and not _is_preview:
             try:
                 if top10.load_config(db)[kind]["enabled"]:
                     top10_job = _start_top10_job(kind, "refresh",
@@ -2107,7 +2293,7 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
         # geração termina. Nenhum aviso novo é enviado: o
         # material fica para baixar no bloco da tela.
         if kind in ("movie", "series") and summary is not None \
-                and (promo_banner or promo_video):
+                and (promo_banner or promo_video) and not _is_preview:
             label = promo_news.LABELS[kind].lower()
             try:
                 if summary.get("status") != "done":
@@ -2174,8 +2360,9 @@ def _start_sync_job(kind, bouquet, mappings, selected, source="m3u", url="",
                        f"disparar a geração ({_sanitize(exc)}). "
                        "A sincronia não foi afetada.",
                        level="warning", job_id=job_id)
-        if summary:
+        if summary and not _is_preview:
             # Bot central, somente para os destinos deste painel.
+            # Prévia da avançada nunca avisa: nada foi alterado.
             telegram_bot.notify_panel(panel_id, db, DATA_DIR, summary)
 
     threading.Thread(target=_worker, daemon=True).start()
@@ -2489,10 +2676,14 @@ async def test_cover_logo_publication(req: Request,
     máquina do cliente com o acesso já configurado (chave da
     conexão automática ou senha SSH manual), descobre somente
     leitura a pasta que o Nginx dele já serve, grava uma capa
-    de exemplo e confirma que ela abre pelo domínio dele. Não
-    salva configuração, não troca capa nenhuma e não mexe na
-    configuração do servidor dele. Aceita o domínio ainda não
-    salvo da tela para testar antes de salvar."""
+    de exemplo (com a logo daquele tipo) e confirma que ela
+    abre pelo domínio dele. A capa de exemplo fica mantida na
+    pasta do painel e a resposta traz o link DIRETO da imagem
+    para o cliente abrir e conferir — link de pasta não é
+    mostrado, porque pasta sem índice responde 403, o que é
+    normal. Não salva configuração, não troca capa nenhuma e
+    não mexe na configuração do servidor dele. Aceita o
+    domínio e os ajustes ainda não salvos da tela."""
     try:
         body = await req.json()
     except Exception:
@@ -2513,8 +2704,16 @@ async def test_cover_logo_publication(req: Request,
                                      server_url=server_url)
     if storage is None:
         raise HTTPException(400, reason[0].upper() + reason[1:])
+    one = cover_logo.kind_config(cfg_all, kind)
+    for field in ("position", "size_percent", "bg_enabled",
+                  "bg_color", "bg_opacity"):
+        if field in body:
+            one[field] = body[field]
+    one = cover_logo.kind_config(one, kind)
+    example = cover_logo.preview_jpeg(DATA_DIR,
+                                      CURRENT_PANEL_ID.get(), one)
     try:
-        info = storage.ensure_ready()
+        info = storage.ensure_ready(example_jpeg=example)
     except cover_logo.CoverAuthError as exc:
         _mark_ssh_key_revoked()
         db.log(f"Teste de publicação das capas de "
@@ -2539,15 +2738,18 @@ async def test_cover_logo_publication(req: Request,
            f"{_CL_LABELS[kind].lower()}: OK {via} "
            f"(pasta {info['remote_dir']}).")
     return {"ok": True, "access": access,
-            "root": info["root"],
-            "remote_dir": info["remote_dir"],
-            "base_url": info["base_url"],
+            "example_url": info["example_url"],
             "message": ("Publicação testada e funcionando: "
-                        f"conectei {via}, gravei uma capa de "
-                        "exemplo na pasta que o seu servidor já "
-                        "serve e confirmei que ela abre pelo "
-                        "seu domínio. Nenhuma capa foi trocada "
-                        "no teste.")}
+                        f"conectei {via}, gravei a capa de "
+                        "exemplo com a sua logo no seu servidor "
+                        "e confirmei que ela abre pelo seu "
+                        "domínio. Abra o link da imagem de "
+                        "exemplo abaixo para conferir. Se abrir "
+                        "só a pasta das capas, o servidor responde "
+                        "403 Forbidden — isso é normal e até bom: "
+                        "a pasta não lista os arquivos, só abre "
+                        "cada imagem pelo link direto dela. "
+                        "Nenhuma capa foi trocada no teste.")}
 
 
 def _start_cover_logo_job(mode, kinds, automatic=False):
@@ -4496,6 +4698,125 @@ async def tool_categories_order(req: Request, user=Depends(require_user)):
     return {"ok": True, **result}
 
 
+# ---------------- Organizar canais ----------------
+_ORGANIZE_BACKUP_KEY = "organize_channels_backup"
+
+
+def _organize_backup_info():
+    raw = db.get_setting(_ORGANIZE_BACKUP_KEY)
+    if not raw:
+        return None
+    try:
+        backup = json.loads(raw)
+    except Exception:
+        return None
+    return {"bouquet_name": backup.get("bouquet_name") or "",
+            "category_name": backup.get("category_name") or "",
+            "at": backup.get("at") or ""}
+
+
+@router.get("/api/tools/organize-channels/overview")
+def tool_organize_channels_overview(user=Depends(require_user)):
+    """Organizar canais: buquês do XUI com a quantidade de canais.
+    Somente leitura."""
+    target, _ = get_target()
+    try:
+        out = organize_overview(target)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível ler os buquês: "
+                                 f"{_sanitize(exc)}")
+    out["undo"] = _organize_backup_info()
+    return out
+
+
+@router.get("/api/tools/organize-channels/channels")
+def tool_organize_channels_list(bouquet_id: int,
+                                category_id: int = None,
+                                user=Depends(require_user)):
+    """Organizar canais: categorias com contagem dentro do buquê e,
+    com category_id, os canais da categoria na ordem atual do
+    buquê. Somente leitura."""
+    target, _ = get_target()
+    try:
+        return organize_channels_list(target, bouquet_id, category_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível ler os canais: "
+                                 f"{_sanitize(exc)}")
+
+
+@router.post("/api/tools/organize-channels/order")
+async def tool_organize_channels_order(req: Request,
+                                       user=Depends(require_user)):
+    """Organizar canais: grava a ordem nova só do trecho da
+    categoria dentro do buquê, guardando a ordem anterior para
+    desfazer. body: {bouquet_id, category_id, category_name, ids}."""
+    body = await req.json()
+    try:
+        bouquet_id = int(body.get("bouquet_id"))
+        category_id = int(body.get("category_id"))
+        ids = [int(i) for i in body.get("ids", [])]
+    except Exception:
+        raise HTTPException(400, "Buquê, categoria ou lista de "
+                                 "canais inválida.")
+    target, _ = get_target()
+    try:
+        result = organize_save(target, bouquet_id, category_id, ids)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível salvar a ordem: "
+                                 f"{_sanitize(exc)}")
+    if result["changed"]:
+        backup = {
+            "bouquet_id": bouquet_id,
+            "bouquet_name": result["bouquet_name"],
+            "category_id": category_id,
+            "category_name": str(body.get("category_name") or "")[:120],
+            "order": result["previous_order"],
+            "at": datetime.now(ZoneInfo("America/Sao_Paulo"))
+                  .strftime("%d/%m/%Y %H:%M"),
+        }
+        db.set_setting(_ORGANIZE_BACKUP_KEY, json.dumps(backup))
+        db.log(f"Organizar canais: categoria "
+               f"{backup['category_name'] or category_id} do buquê "
+               f"{result['bouquet_name']} reorganizada "
+               f"({result['changed']} canais mudaram de posição)")
+    return {"ok": True, "changed": result["changed"],
+            "undo": _organize_backup_info()}
+
+
+@router.post("/api/tools/organize-channels/undo")
+async def tool_organize_channels_undo(req: Request,
+                                      user=Depends(require_user)):
+    """Organizar canais: desfaz a última organização, voltando a
+    ordem guardada do buquê."""
+    raw = db.get_setting(_ORGANIZE_BACKUP_KEY)
+    if not raw:
+        raise HTTPException(400, "Não há organização anterior para "
+                                 "desfazer.")
+    try:
+        backup = json.loads(raw)
+    except Exception:
+        raise HTTPException(400, "Não há organização anterior para "
+                                 "desfazer.")
+    target, _ = get_target()
+    try:
+        result = organize_undo(target, backup)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível desfazer: "
+                                 f"{_sanitize(exc)}")
+    db.set_setting(_ORGANIZE_BACKUP_KEY, "")
+    db.log(f"Organizar canais: última organização desfeita "
+           f"(buquê {result['bouquet_name']})")
+    return {"ok": True, **result, "undo": None}
+
+
 # ---------------- Mover canais ----------------
 def _move_target():
     target, tkind = get_target()
@@ -4651,6 +4972,111 @@ async def tool_move_channels_start(req: Request,
                                          f"{_sanitize(exc)}"],
                              "report_text": "Erro ao mover canais: "
                                             f"{_sanitize(exc)}"})
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"job_id": job_id, "status": "running"}
+
+
+# ---------------- Organizar buquês ----------------
+def _bouquet_target():
+    target, tkind = get_target()
+    if tkind != "xui":
+        raise HTTPException(400, "Conecte o painel ao XUI One para "
+                                 "organizar buquês.")
+    return target
+
+
+@router.get("/api/tools/bouquet-organize/overview")
+def tool_bouquet_organize_overview(user=Depends(require_user)):
+    """Organizar buquês: buquês com contagem, categorias e canais
+    com os buquês de cada um. Somente leitura."""
+    target = _bouquet_target()
+    try:
+        return bouquet_overview(target)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível ler os buquês: "
+                                 f"{_sanitize(exc)}")
+
+
+@router.post("/api/tools/bouquet-organize/preview")
+async def tool_bouquet_organize_preview(req: Request,
+                                        user=Depends(require_user)):
+    """Prévia do organizar buquês: quantos mudam, de onde para
+    onde, quantos já estão no destino. Não altera nada."""
+    body = await req.json()
+    target = _bouquet_target()
+    try:
+        return bouquet_preview(
+            target, body.get("selection"), body.get("source_id"),
+            body.get("destination_id"), body.get("mode"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível verificar: "
+                                 f"{_sanitize(exc)}")
+
+
+@router.post("/api/tools/bouquet-organize/start")
+async def tool_bouquet_organize_start(req: Request,
+                                      user=Depends(require_user)):
+    """Organizar buquês em massa direto no banco, em lotes, em
+    segundo plano com progresso salvo. A tela confirma antes com
+    os números da prévia; a trava de funções pesadas vale como
+    nas outras."""
+    body = await req.json()
+    selection = body.get("selection")
+    source_id = body.get("source_id")
+    destination_id = body.get("destination_id")
+    mode = body.get("mode")
+    target = _bouquet_target()
+    try:
+        # Valida seleção/origem/destino já na largada (prévia
+        # rápida), para não nascer job condenado a erro.
+        bouquet_preview(target, selection, source_id,
+                        destination_id, mode)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"Não foi possível verificar: "
+                                 f"{_sanitize(exc)}")
+    _guard_heavy(body, _heavy_label("bouquet-organize"),
+                 hard_kinds=("bouquet-organize",),
+                 hard_message="Já existe um organizar buquês em "
+                              "andamento. Aguarde terminar ou "
+                              "aborte o atual.")
+    job_id = f"bouquet-organize-{secrets.token_hex(4)}"
+    db.save_job(job_id, "bouquet-organize", "", "running",
+                {"tool": "bouquet_organize", "job_id": job_id,
+                 "kind": "bouquet-organize", "status": "running",
+                 "total": 0, "processed": 0, "changed": 0,
+                 "skipped": 0, "log": [], "details": []})
+    panel_id = CURRENT_PANEL_ID.get()
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        try:
+            tgt, _ = get_target()
+            run_bouquet_organize(db, tgt, selection, source_id,
+                                 destination_id, mode, job_id)
+        except Exception as exc:  # noqa: BLE001
+            db.log(f"Organizar buquês ERRO: {_sanitize(exc)}",
+                   level="error", job_id=job_id)
+            try:
+                db.save_job(job_id, "bouquet-organize", "", "error",
+                            {"tool": "bouquet_organize",
+                             "job_id": job_id,
+                             "kind": "bouquet-organize",
+                             "status": "error",
+                             "total": 0, "processed": 0, "changed": 0,
+                             "skipped": 0, "log": [],
+                             "details": [f"Erro ao organizar buquês: "
+                                         f"{_sanitize(exc)}"],
+                             "report_text": "Erro ao organizar "
+                                            f"buquês: {_sanitize(exc)}"})
             except Exception:
                 pass
 

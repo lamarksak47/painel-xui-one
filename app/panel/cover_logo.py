@@ -836,10 +836,124 @@ class SshCoverStorage:
         code = stdout.channel.recv_exit_status()
         return code, out, err
 
+    def _read_remote_text(self, client, path):
+        """Lê um arquivo de texto do cliente (somente leitura,
+        com limite). Devolve "" se não der."""
+        if not re.match(r"^/[A-Za-z0-9/._+@-]+$", path or ""):
+            return ""
+        code, out, _err = self._exec(
+            client, f"head -c 524288 -- {shlex.quote(path)} "
+                    "2>/dev/null")
+        return out if code == 0 else ""
+
+    def _expand_nginx_includes(self, client, text, base_dirs,
+                               seen=None, depth=0):
+        """Expande ``include`` da configuração lendo os arquivos
+        incluídos (somente leitura), como o ``nginx -T`` faria.
+        Necessário porque o Nginx de algumas instalações XUI
+        quebra (segfault) ao responder ``-T``/``-t`` — conferido
+        no XUI real em 2026-12-14: o binário morre e a
+        configuração mora em conf/nginx.conf com includes de
+        ports/*.conf, codes/*.conf etc. Caminhos relativos são
+        tentados ao lado do arquivo atual, na pasta conf e no
+        prefixo. Limites de arquivos/profundidade contra loop."""
+        seen = seen if seen is not None else set()
+        if depth > 6 or len(seen) > 60:
+            return text
+
+        def _resolve(pattern):
+            if pattern.startswith("/"):
+                candidates = [pattern]
+            else:
+                candidates = [d.rstrip("/") + "/" + pattern
+                              for d in base_dirs if d]
+            for cand in candidates:
+                if "*" in cand or "?" in cand:
+                    if not re.match(r"^/[A-Za-z0-9/._+@*?-]+$",
+                                    cand):
+                        continue
+                    _c, listing, _e = self._exec(
+                        client, f"ls -1 -- {cand} 2>/dev/null")
+                    files = [ln.strip() for ln in
+                             listing.splitlines() if ln.strip()]
+                    if files:
+                        return files
+                else:
+                    body = self._read_remote_text(client, cand)
+                    if body:
+                        return [(cand, body)]
+            return []
+
+        def _sub(match):
+            pattern = match.group(1).strip().strip("\"'")
+            # Arquivos de apoio sem server/root: não precisam
+            # entrar (mime.types, fastcgi_params, uwsgi_params).
+            if os.path.basename(pattern) in (
+                    "mime.types", "fastcgi_params", "fastcgi.conf",
+                    "uwsgi_params", "scgi_params", "koi-utf",
+                    "koi-win", "win-utf"):
+                return ""
+            chunks = []
+            for item in _resolve(pattern):
+                if isinstance(item, tuple):
+                    path, body = item
+                else:
+                    path, body = item, self._read_remote_text(
+                        client, item)
+                if not body or path in seen:
+                    continue
+                seen.add(path)
+                sub_bases = [os.path.dirname(path)] + list(base_dirs)
+                chunks.append(self._expand_nginx_includes(
+                    client, body, sub_bases, seen, depth + 1))
+            return "\n".join(chunks)
+
+        return re.sub(r"include\s+([^;\s]+)\s*;", _sub, text)
+
+    def _nginx_config_from_files(self, client, binary, conf,
+                                 prefix):
+        """Plano B somente leitura: lê o nginx.conf direto do
+        disco e expande os includes, sem executar o binário do
+        Nginx do cliente (que pode quebrar no ``-T``)."""
+        candidates = []
+        if conf:
+            candidates.append(conf if conf.startswith("/")
+                              else (prefix.rstrip("/") + "/" + conf
+                                    if prefix else ""))
+        if prefix:
+            candidates.append(prefix.rstrip("/") + "/conf/nginx.conf")
+            candidates.append(prefix.rstrip("/") + "/nginx.conf")
+        if binary and "/" in binary:
+            bindir = os.path.dirname(binary)
+            candidates.append(bindir + "/../conf/nginx.conf")
+            candidates.append(bindir + "/../nginx.conf")
+        candidates += ["/home/xui/bin/nginx/conf/nginx.conf",
+                       "/home/xuione/bin/nginx/conf/nginx.conf",
+                       "/usr/local/nginx/conf/nginx.conf",
+                       "/etc/nginx/nginx.conf"]
+        for cand in candidates:
+            if not cand:
+                continue
+            cand = os.path.normpath(cand)
+            body = self._read_remote_text(client, cand)
+            if not body or "server" not in body:
+                continue
+            conf_dir = os.path.dirname(cand)
+            bases = [conf_dir, prefix,
+                     (prefix.rstrip("/") + "/conf") if prefix else ""]
+            text = self._expand_nginx_includes(
+                client, body, [b for b in bases if b], {cand})
+            if "server" in text and "root" in text:
+                return text
+        return ""
+
     def _nginx_config_text(self, client):
         """Somente leitura: acha o processo do Nginx e lê a
         configuração efetiva com ``nginx -T`` (não altera nem
-        reinicia nada)."""
+        reinicia nada). Se o binário do cliente não responder ao
+        ``-T`` (o Nginx de instalações XUI reais quebra com
+        segfault), lê os arquivos de configuração direto do
+        disco, expandindo os includes — também somente leitura."""
         _code, ps_out, _err = self._exec(
             client, "ps -eo args 2>/dev/null | grep -i nginx "
                     "| grep -v grep | head -20")
@@ -854,13 +968,18 @@ class SshCoverStorage:
                 parts = parts[3:]
             if not parts or "nginx" not in os.path.basename(parts[0]):
                 continue
+            # O XUI roda um segundo Nginx de RTMP ao lado do
+            # principal: o das capas é o principal (basename
+            # "nginx"), nunca o "nginx_rtmp".
+            if os.path.basename(parts[0]) != "nginx" and binary:
+                continue
             binary = parts[0] if "/" in parts[0] else ""
             for i, part in enumerate(parts):
                 if part == "-c" and i + 1 < len(parts):
                     conf = parts[i + 1]
                 elif part == "-p" and i + 1 < len(parts):
                     prefix = parts[i + 1]
-            if binary:
+            if binary and os.path.basename(binary) == "nginx":
                 break
         if not binary:
             _c, which, _e = self._exec(
@@ -889,13 +1008,20 @@ class SshCoverStorage:
             cmd += " -p " + shlex.quote(prefix)
         code, out, err = self._exec(client, cmd + " 2>/dev/null")
         text = out if "server" in out else (out + "\n" + err)
-        if code != 0 or "server" not in text:
-            raise CoverStorageError(
-                "não consegui ler a configuração do Nginx do "
-                "cliente (somente leitura) para achar a pasta já "
-                "servida. Nenhuma capa foi trocada e nada foi "
-                "alterado no servidor.")
-        return text
+        if code == 0 and "server" in text:
+            return text
+        # O binário não respondeu ao -T (no XUI real ele quebra
+        # com segfault): lê a configuração direto dos arquivos,
+        # somente leitura, expandindo os includes.
+        text = self._nginx_config_from_files(client, binary, conf,
+                                             prefix)
+        if text:
+            return text
+        raise CoverStorageError(
+            "não consegui ler a configuração do Nginx do "
+            "cliente (somente leitura) para achar a pasta já "
+            "servida. Nenhuma capa foi trocada e nada foi "
+            "alterado no servidor.")
 
     @staticmethod
     def _mkdirs(sftp, path):
@@ -912,13 +1038,29 @@ class SshCoverStorage:
                 except Exception:
                     pass
 
-    def ensure_ready(self):
+    def ensure_ready(self, example_jpeg=None):
         """Descobre e PROVA a pasta servida antes de qualquer capa
-        ser trocada. Devolve {root, remote_dir, base_url}."""
+        ser trocada. Devolve {root, remote_dir, base_url}.
+
+        Com ``example_jpeg`` (teste de publicação), a prova é a
+        capa de exemplo com a logo do cliente, gravada com nome
+        fixo ``exemplo.jpg`` e MANTIDA na pasta do painel: a tela
+        mostra o link direto dessa imagem para o cliente abrir e
+        conferir. Sem exemplo, a prova é descartável e removida
+        depois de confirmar, como antes."""
         if self.remote_dir:
-            return {"root": self.served_root,
+            info = {"root": self.served_root,
                     "remote_dir": self.remote_dir,
                     "base_url": self.base_url}
+            if example_jpeg:
+                info["example_url"] = self.put("exemplo",
+                                               example_jpeg)
+                if self._probe_fetcher(info["example_url"]) \
+                        != example_jpeg:
+                    raise CoverStorageError(
+                        "o domínio respondeu outra coisa para a "
+                        "capa de exemplo (domínio/porta errados?)")
+            return info
         if not self.host or not (self._password
                                  or self._private_key_pem):
             raise CoverStorageError(
@@ -948,8 +1090,9 @@ class SshCoverStorage:
             errors = []
             for root in roots:
                 remote_dir = f"{root}/{self.folder_rel}"
-                probe_name = f"prova-{secrets.token_hex(6)}.jpg"
-                probe_bytes = _probe_jpeg()
+                probe_name = ("exemplo.jpg" if example_jpeg else
+                              f"prova-{secrets.token_hex(6)}.jpg")
+                probe_bytes = example_jpeg or _probe_jpeg()
                 try:
                     self._mkdirs(sftp, remote_dir)
                     with sftp.open(f"{remote_dir}/{probe_name}",
@@ -973,14 +1116,19 @@ class SshCoverStorage:
                     except Exception:
                         pass
                     continue
-                try:
-                    sftp.remove(f"{remote_dir}/{probe_name}")
-                except Exception:
-                    pass
+                if not example_jpeg:
+                    try:
+                        sftp.remove(f"{remote_dir}/{probe_name}")
+                    except Exception:
+                        pass
                 self.served_root = root
                 self.remote_dir = remote_dir
-                return {"root": root, "remote_dir": remote_dir,
+                info = {"root": root, "remote_dir": remote_dir,
                         "base_url": self.base_url}
+                if example_jpeg:
+                    info["example_url"] = \
+                        f"{self.base_url}/exemplo.jpg"
+                return info
             raise CoverStorageError(
                 "não consegui provar uma pasta servida pelo Nginx "
                 "do cliente para as capas (sem permissão de "

@@ -59,6 +59,28 @@ def valid_whatsapp(value: str) -> bool:
     return 12 <= len(normalize_whatsapp(value)) <= 13
 
 
+def valid_br_whatsapp(value: str) -> bool:
+    """DDD brasileiro + número (celular de 9 dígitos ou fixo de 8)."""
+    digits = normalize_whatsapp(value)
+    if len(digits) not in (12, 13) or not digits.startswith("55"):
+        return False
+    ddd, subscriber = digits[2:4], digits[4:]
+    if not (11 <= int(ddd) <= 99 and ddd[1] != "0"):
+        return False
+    if len(subscriber) == 9:
+        return subscriber.startswith("9")
+    return subscriber[0] in "2345"
+
+
+def format_whatsapp(value: str) -> str:
+    digits = normalize_whatsapp(value)
+    if len(digits) == 13:
+        return f"+55 ({digits[2:4]}) {digits[4:9]}-{digits[9:]}"
+    if len(digits) == 12:
+        return f"+55 ({digits[2:4]}) {digits[4:8]}-{digits[8:]}"
+    return digits
+
+
 # ---------------- indicação entre clientes ----------------
 # Regra: cada cliente tem um link pessoal; quem se cadastra por ele
 # fica vinculado ao indicador e, na primeira compra paga, gera 1
@@ -694,13 +716,23 @@ def generate_panel_code(s) -> str:
 _PANEL_CODE_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])$")
 
 
-def create_standalone_panel(actor, account_id, code, expires_at) -> dict:
+def create_standalone_panel(actor, account_id, code, expires_at,
+                            whatsapp=None) -> dict:
     """Cria um painel avulso/promocional pelo admin.
 
     Não cria plano, venda nem pagamento: o acerto comercial é feito
     por fora. O painel nasce ativo, com vencimento definido, usuário
     'admin' e senha temporária devolvida somente nesta resposta.
+    Com WhatsApp informado, os mesmos dados mostrados na tela são
+    enfileirados para o cliente; falha de envio não desfaz o painel.
     """
+    whatsapp_number = ""
+    if whatsapp is not None and str(whatsapp).strip():
+        if not valid_br_whatsapp(str(whatsapp)):
+            raise ServiceError(
+                "Telefone/WhatsApp inválido. Use DDD + número "
+                "(ex.: (73) 99999-9999) ou deixe o campo em branco.")
+        whatsapp_number = normalize_whatsapp(str(whatsapp))
     if not expires_at or expires_at <= utcnow_dt():
         raise ServiceError("Informe um vencimento no futuro.")
     code = (code or "").strip().lower()
@@ -731,20 +763,66 @@ def create_standalone_panel(actor, account_id, code, expires_at) -> dict:
                         password_hash=hash_password(temp_password)))
         client_label = (f"{account.name} (#{account.id})" if account
                         else "sem cliente")
-        s.add(AuditLog(
-            actor=actor, action="panel.create_standalone",
-            detail=(f"painel avulso {panel.code}; cliente "
-                    f"{client_label}; vencimento "
-                    f"{expires_at.date().isoformat()}")))
+        audit_detail = (f"painel avulso {panel.code}; cliente "
+                        f"{client_label}; vencimento "
+                        f"{expires_at.date().isoformat()}")
+        if whatsapp_number:
+            audit_detail += ("; WhatsApp informado "
+                             f"(final {whatsapp_number[-4:]})")
+        s.add(AuditLog(actor=actor, action="panel.create_standalone",
+                       detail=audit_detail))
         try:
             s.commit()
         except IntegrityError:
             s.rollback()
             raise ServiceError(
                 "Este endereço já está em uso por outro painel.")
-        return {"ok": True, "panel": panel_dict(s, panel),
-                "panel_username": "admin",
-                "panel_temp_password": temp_password}
+        panel_data = panel_dict(s, panel)
+        panel_id = panel.id
+
+    whatsapp_result = {"requested": bool(whatsapp_number),
+                       "queued": False, "status": "not_requested",
+                       "destination": (format_whatsapp(whatsapp_number)
+                                       if whatsapp_number else ""),
+                       "message_id": None, "message": ""}
+    if whatsapp_number:
+        text = (f"Painel AlpSync: {panel_data['url']}\n"
+                "Usuário: admin\n"
+                f"Senha temporária: {temp_password}\n"
+                f"Vencimento: {expires_at.strftime('%d/%m/%Y')}")
+        try:
+            with models.session() as s:
+                row = MessageLog(
+                    account_id=account_id, panel_id=panel_id,
+                    channel="whatsapp",
+                    marco="standalone_panel_created",
+                    expires_on=f"s{panel_id}"[:10],
+                    destination=whatsapp_number,
+                    detail=("Dados de criação do painel avulso para o "
+                            "WhatsApp informado pelo admin."),
+                    # O texto leva a senha temporária: só criptografado.
+                    payload=json.dumps(
+                        {"text_enc": encrypt_secret(
+                            config.DATA_DIR, text)},
+                        ensure_ascii=False))
+                s.add(row)
+                s.commit()
+                whatsapp_result.update(
+                    queued=True, status="queued", message_id=row.id,
+                    message=("Mensagem enfileirada para o WhatsApp "
+                             f"{whatsapp_result['destination']}."))
+        except Exception:
+            # Painel já criado: falha ao enfileirar nunca o desfaz.
+            whatsapp_result.update(
+                status="failed",
+                message=("Painel criado, mas a mensagem não foi "
+                         "enfileirada para o WhatsApp "
+                         f"{whatsapp_result['destination']}. "
+                         "Use os dados abaixo para enviar manualmente."))
+    return {"ok": True, "panel": panel_data,
+            "panel_username": "admin",
+            "panel_temp_password": temp_password,
+            "whatsapp": whatsapp_result}
 
 
 # ---------------- compra / renovação ----------------

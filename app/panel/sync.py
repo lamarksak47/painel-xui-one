@@ -1713,6 +1713,32 @@ def report_text(summary: dict) -> str:
                 f"{_promo.get('new_count', 0)} novidade(s) — "
                 "acompanhe e baixe no bloco Banner e vídeo das "
                 f"novidades da tela de sincronia de {_label}.")
+    _adv = summary.get("advanced") or {}
+    if summary.get("mode") == "advanced" and _adv:
+        _label = "filmes" if summary["kind"] == "movie" else "séries"
+        if _adv.get("phase") == "preview":
+            _c = _adv.get("counts") or {}
+            lines.append(
+                f"Sincronia avançada de {_label} — PRÉVIA (nada foi "
+                f"alterado): {_c.get('matched', 0)} casados (só "
+                f"trocam o link), {_c.get('new', 0)} só na lista "
+                f"nova, {_c.get('orphans', 0)} só no banco, "
+                f"{_c.get('review', 0)} para revisão, "
+                f"{_c.get('unchanged', 0)} já iguais, "
+                f"{_adv.get('adult_discarded', 0)} adulto(s) novo(s) "
+                "descartado(s). Aplique na tela de sincronia depois "
+                "de conferir.")
+        else:
+            lines.append(
+                f"Sincronia avançada de {_label}: "
+                f"{_adv.get('link_swapped', 0)} trocaram só o link "
+                f"(ID, nome, capa e categoria preservados), "
+                f"{_adv.get('inserted_new', 0)} entraram novos, "
+                f"{_adv.get('review_left', 0)} ficaram para "
+                f"revisão, {_adv.get('removed_orphans', 0)} "
+                "removidos por decisão do cliente, "
+                f"{_adv.get('adult_discarded', 0)} adulto(s) "
+                "novo(s) descartado(s).")
     if summary["blocked_by_quantity_gate"]:
         lines.append("BLOQUEADO pela trava de quantidade: sem diferença, nada foi alterado.")
     _wiped = summary.get("wiped") or {}

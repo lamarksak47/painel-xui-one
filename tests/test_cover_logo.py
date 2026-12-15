@@ -850,6 +850,144 @@ def test_storage_prova_pasta_servida_sem_mexer_no_nginx():
     assert storage.exists("c" * 32) is False
 
 
+class _FakeSshClientNginxQuebrado(_FakeSshClient):
+    """XUI real (2026-12-14): o binário do Nginx quebra com
+    segfault no -T/-t e a configuração mora em
+    conf/nginx.conf com includes (ports/*.conf, codes/*.conf).
+    A descoberta tem que ler os arquivos, somente leitura."""
+
+    FILES = {
+        "/home/xui/bin/nginx/conf/nginx.conf": """
+http {
+    include mime.types;
+    include balance.conf;
+    server {
+        include ports/*.conf;
+        include codes/*.conf;
+        root /home/xui/www/;
+        location /images/ { alias /home/xui/www/images/; }
+        location ~ \\.php$ { include fastcgi_params; }
+    }
+}
+""",
+        "/home/xui/bin/nginx/conf/ports/http.conf":
+            "listen 80; listen 8080;\n",
+        "/home/xui/bin/nginx/conf/ports/https.conf":
+            "listen 443 ssl; listen 8443 ssl;\n",
+        "/home/xui/bin/nginx/conf/codes/cliente.conf":
+            "location /cliente/ { alias /home/xui/admin; }\n",
+        "/home/xui/bin/nginx/conf/balance.conf": "",
+    }
+
+    def exec_command(self, command, timeout=None):
+        self.commands.append(command)
+        code, out = 0, ""
+        if command.startswith("ps "):
+            out = ("nginx: master process /home/xui/bin/nginx/sbin/"
+                   "nginx\n"
+                   "nginx: master process /home/xui/bin/nginx_rtmp/"
+                   "sbin/nginx_rtmp\n")
+        elif " -V" in command:
+            out = "configure arguments: --prefix=/home/xui/bin/nginx"
+        elif " -T" in command:
+            code, out = 139, ""      # segfault, como no XUI real
+        elif command.startswith("head -c "):
+            path = command.split("-- ", 1)[1].split(" ")[0]
+            if path in self.FILES:
+                out = self.FILES[path]
+            else:
+                code = 1
+        elif command.startswith("ls -1 -- "):
+            import fnmatch
+            pattern = command[len("ls -1 -- "):].split(" ")[0]
+            out = "\n".join(sorted(
+                p for p in self.FILES if fnmatch.fnmatch(p, pattern)))
+            if not out:
+                code = 2
+        chan = type("C", (), {"recv_exit_status":
+                              lambda self, c=code: c})()
+        return (None,
+                type("O", (), {"read": lambda self: out.encode(),
+                               "channel": chan})(),
+                type("E", (), {"read": lambda self: b""})())
+
+
+def test_storage_teste_mantem_capa_exemplo_e_link_direto():
+    """Teste de publicação: a capa de exemplo fica mantida na
+    pasta do painel com nome fixo e o retorno traz o link
+    direto da imagem (.jpg), para o cliente abrir e ver a logo
+    dele — abrir a pasta sozinha dá 403, o que é normal."""
+    client = _FakeSshClient()
+    storage = _ssh_storage(
+        client,
+        probe=lambda url: client.sftp.files[
+            "/home/xui/www/" + url.split("servidor.cliente:8080/")[1]])
+    example = _cover_bytes()
+    info = storage.ensure_ready(example_jpeg=example)
+    assert info["example_url"].endswith("/exemplo.jpg")
+    assert "/alpsync-capas/painel1-" in info["example_url"]
+    kept = [path for path in client.sftp.files
+            if path.endswith("/exemplo.jpg")]
+    assert len(kept) == 1
+    assert client.sftp.files[kept[0]] == example
+    # Rodar o teste de novo regrava o mesmo exemplo, sem duplicar.
+    info2 = storage.ensure_ready(example_jpeg=example)
+    assert info2["example_url"] == info["example_url"]
+    assert [path for path in client.sftp.files
+            if path.endswith("/exemplo.jpg")] == kept
+
+
+def test_storage_nginx_quebra_no_T_le_arquivos_de_conf():
+    client = _FakeSshClientNginxQuebrado()
+    storage = _ssh_storage(
+        client,
+        probe=lambda url: client.sftp.files[
+            "/home/xui/www/" + url.split("servidor.cliente:8080/")[1]])
+    info = storage.ensure_ready()
+    assert info["root"] == "/home/xui/www"
+    assert info["remote_dir"].startswith(
+        "/home/xui/www/alpsync-capas/painel1-")
+    # Somente leitura: ps, -V, -T, head e ls. Nada de restart,
+    # reload ou escrita em arquivo de configuração.
+    assert all(c.startswith(("ps ", "head -c ", "ls -1 -- "))
+               or " -V" in c or " -T" in c for c in client.commands)
+    assert not any("restart" in c or "reload" in c
+                   or " > " in c.replace("2>/dev/null", "")
+                   for c in client.commands)
+
+
+def test_refazer_so_troca_capa_nao_recria_item(panel):
+    """Garantia pedida pelo Alan: Refazer capas só troca a URL da
+    capa dos itens já cadastrados — mesmo ID, sem recriar
+    filme/série, sem mexer em link/categoria/buquê. O alvo só
+    recebe update de capa por ID; qualquer método de
+    inserir/apagar/mover estoura o teste."""
+    panel_id, code = panel
+    db, _cfg = _setup_logo(panel_id)
+
+    class GuardTarget(FakeTarget):
+        def __getattr__(self, name):
+            raise AssertionError(
+                f"Refazer chamou {name}: só pode trocar capa")
+
+    target = GuardTarget()
+    ids_before = [it["id"] for it in target.movies + target.series]
+    result = cover_logo.run_cover_job(
+        db, target, config.DATA_DIR, panel_id, code, "redo",
+        ["movie", "series"], fetcher=lambda url: _cover_bytes(),
+        storage=FakeStorage())
+    assert result["status"] == "done"
+    assert [it["id"] for it in target.movies + target.series] \
+        == ids_before
+    # Só linhas {id, icon[, movie_properties]} e {id, cover}:
+    # nenhum campo de link/categoria/buquê viaja na troca.
+    for row in target.stream_updates:
+        assert set(row) <= {"id", "icon", "movie_properties"}
+    for row in target.series_updates:
+        assert set(row) <= {"id", "cover", "cover_big",
+                            "episode_ids"}
+
+
 def test_storage_dominio_errado_e_sem_permissao_e_ssh_fora():
     # Domínio errado: a prova não volta igual -> erro claro,
     # nenhuma pasta é aceita.

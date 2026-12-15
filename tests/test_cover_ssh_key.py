@@ -191,13 +191,16 @@ class _FakeStorage:
             "password": password, "server_url": server_url,
             "private_key_pem": private_key_pem})
 
-    def ensure_ready(self):
+    def ensure_ready(self, example_jpeg=None):
         if _FakeStorage.fail_auth:
             raise cover_logo.CoverAuthError(
                 "o servidor do cliente recusou a chave")
+        _FakeStorage.example = example_jpeg
         return {"root": "/home/xui/www",
                 "remote_dir": "/home/xui/www/alpsync-capas/x",
-                "base_url": "http://192.0.2.50:8080/alpsync-capas/x"}
+                "base_url": "http://192.0.2.50:8080/alpsync-capas/x",
+                "example_url": ("http://192.0.2.50:8080/"
+                                "alpsync-capas/x/exemplo.jpg")}
 
     def close(self):
         pass
@@ -225,6 +228,13 @@ def test_publicacao_com_chave_e_revogacao_detectada(fake_storage):
                     headers=_host(code), json={"kind": "movie"})
     assert r.status_code == 200, r.text
     assert "chave da conexão automática" in r.json()["message"]
+    # Link direto da imagem de exemplo, nunca link de pasta:
+    # pasta sem índice dá 403 e confundia o cliente.
+    assert r.json()["example_url"].endswith("/exemplo.jpg")
+    assert "base_url" not in r.json()
+    assert "remote_dir" not in r.json()
+    assert "403" in r.json()["message"]
+    assert fake_storage.example  # capa de exemplo foi gravada
     call = fake_storage.calls[-1]
     assert call["host"] == "192.0.2.50" and call["port"] == 2222
     assert call["password"] == ""  # sem senha SSH nenhuma

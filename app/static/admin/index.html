@@ -6,11 +6,12 @@
 <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=20261212-logo"><link rel="icon" type="image/png" sizes="64x64" href="/static/favicon.png?v=20261212-logo">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/shared.css?v=20261213-novidades">
+<script src="/static/theme.js?v=20261215-tema"></script>
+<link rel="stylesheet" href="/static/shared.css?v=20261215-tema">
 </head>
 <body>
 <div id="view-login"><div class="wrap"><div class="card form-card">
-  <a class="brand" href="/"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync Admin</a>
+  <div class="brand-row"><a class="brand" href="/"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync Admin</a><button class="theme-toggle" type="button" data-theme-toggle aria-label="Ativar tema claro" aria-pressed="false" title="Tema claro"></button></div>
   <h2>Administrador do sistema</h2>
   <form id="login-form">
     <label>E-mail</label><input id="login-email" type="email" required autocomplete="email" placeholder="seu@email.com">
@@ -23,7 +24,7 @@
 </div></div></div>
 
 <div id="view-forgot" class="hidden"><div class="wrap"><div class="card form-card">
-  <a class="brand" href="/"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync Admin</a>
+  <div class="brand-row"><a class="brand" href="/"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync Admin</a><button class="theme-toggle" type="button" data-theme-toggle aria-label="Ativar tema claro" aria-pressed="false" title="Tema claro"></button></div>
   <h2>Recuperar senha do administrador</h2>
   <p class="muted">Informe o e-mail cadastrado do administrador e enviamos um link para redefinir a senha.</p>
   <form id="forgot-form">
@@ -36,7 +37,7 @@
 </div></div></div>
 
 <div id="view-reset" class="hidden"><div class="wrap"><div class="card form-card">
-  <a class="brand" href="/"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync Admin</a>
+  <div class="brand-row"><a class="brand" href="/"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync Admin</a><button class="theme-toggle" type="button" data-theme-toggle aria-label="Ativar tema claro" aria-pressed="false" title="Tema claro"></button></div>
   <h2>Redefinir senha do administrador</h2>
   <form id="reset-form">
     <label>Nova senha (mínimo 10 caracteres)</label>
@@ -52,7 +53,7 @@
 
 <div id="view-app" class="hidden"><div class="layout">
   <aside class="side">
-    <a class="brand" href="/"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync</a>
+    <div class="brand-row"><a class="brand" href="/"><img class="brand-logo" src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">AlpSync</a><button class="theme-toggle" type="button" data-theme-toggle aria-label="Ativar tema claro" aria-pressed="false" title="Tema claro"></button></div>
     <p class="muted" style="font-size:13px">Administrador · <span id="admin-name"></span></p>
     <button class="nav-item active" data-view="dashboard">Dashboard</button>
     <button class="nav-item" data-view="accounts">Clientes</button>
@@ -146,6 +147,11 @@
               <span class="muted">.alpsync.xyz</span>
             </div>
             <p class="muted">Deixe em branco para gerar o endereço automaticamente.</p>
+            <label>Telefone/WhatsApp do cliente (opcional)</label>
+            <input id="panel-create-whatsapp" type="tel" inputmode="tel"
+                   autocomplete="tel" maxlength="20"
+                   placeholder="(73) 99999-9999">
+            <p class="muted">Se preencher, os dados de criação do painel são enviados direto para esse WhatsApp pelo sistema.</p>
             <label>Vencimento</label>
             <input id="panel-create-expires" type="date" required>
             <div class="row" style="margin:8px 0 14px">
@@ -166,6 +172,7 @@
             Usuário: <b id="panel-create-username"></b><br>
             Senha temporária: <b id="panel-create-password"></b><br>
             Vencimento: <b id="panel-create-expiry"></b></p>
+            <p id="panel-create-whatsapp-status" class="hidden"></p>
             <p class="muted">Anote ou copie agora: a senha temporária é mostrada uma única vez. O cliente pode redefinir a senha na área dele.</p>
             <div class="row">
               <button type="button" class="btn small" id="panel-create-copy">Copiar dados</button>
@@ -461,6 +468,6 @@
     </section>
   </main>
 </div></div>
-<script src="/static/admin/app.js?v=20261214-redefinir"></script>
+<script src="/static/admin/app.js?v=20261215-painel-avulso-whatsapp"></script>
 </body>
 </html>

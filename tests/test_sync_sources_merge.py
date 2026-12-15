@@ -554,8 +554,8 @@ def test_tela_fontes_e_novidade():
     assert "coverLogoHtml(kind)" in js
     assert "Logo nas capas" in js
     # Assets versionados para esta função.
-    assert "app.js?v=20261214-banner-video-novidades" in html
-    assert "style.css?v=20261214-banner-video-novidades" in html
+    assert "app.js?v=20261215-organizar-buques" in html
+    assert "style.css?v=20261215-tema" in html
     # Mexer numa fonte depois de ler trava o Iniciar até ler de novo.
     assert "markSourcesChanged" in js
     assert "As fontes mudaram depois da leitura" in js

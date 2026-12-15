@@ -7,9 +7,11 @@ avisos de vencimento 5/3/1/0/vencido. O agendador chama
 mensagens simplesmente ficam `queued` (sem erro nem spam).
 
 Segurança e idempotência:
-- a senha temporária do painel NUNCA vai por WhatsApp — a mensagem de
-  boas-vindas leva o endereço e orienta definir/consultar o acesso na
-  área do cliente;
+- a senha temporária do painel não vai na mensagem de boas-vindas —
+  ela leva o endereço e orienta definir/consultar o acesso na área
+  do cliente. Única exceção: painel avulso criado pelo admin com
+  WhatsApp informado por ele, cujo texto fica criptografado na fila
+  e é apagado após o envio;
 - cada mensagem é reivindicada com UPDATE condicional
   (status+attempts), então dois workers não enviam a mesma mensagem;
 - mensagem `sent` nunca é reenviada; falha vira `failed` com o erro
@@ -28,6 +30,7 @@ from sqlalchemy import or_
 
 from . import config, evolution, models, services
 from .models import Account, AuditLog, MessageLog, Panel, Payment, Plan
+from .security import decrypt_secret
 from .tenant_db import utcnow_dt
 
 TZ = ZoneInfo("America/Sao_Paulo")
@@ -440,6 +443,18 @@ def _build_messages(s, msg: MessageLog) -> list:
         return [("text", render_template(
             marco, _context(account, panel)))]
 
+    if marco == "standalone_panel_created":
+        try:
+            payload = json.loads(msg.payload or "{}")
+            text = decrypt_secret(config.DATA_DIR,
+                                  payload.get("text_enc") or "")
+        except Exception:
+            raise ValueError(
+                "Dados de criação do painel avulso indisponíveis.")
+        if not text.strip():
+            raise _Skip("dados de criação já enviados/removidos")
+        return [("text", text)]
+
     if marco in ("channel_alert", "channel_recovered", "channel_swap",
               "channel_all_offline", "channel_source_back",
               "server_alert", "server_recovered"):
@@ -591,14 +606,16 @@ def _retry_wait(attempts: int) -> timedelta:
     return timedelta(minutes=min(60, 2 ** max(1, attempts)))
 
 
-def _candidates(s, now, limit):
+def _candidates(s, now, limit, message_id=None):
     stale = now - timedelta(minutes=STALE_SENDING_MINUTES)
-    rows = (s.query(MessageLog)
-            .filter(MessageLog.channel == "whatsapp",
-                    or_(MessageLog.status == "queued",
-                        MessageLog.status == "failed",
-                        MessageLog.status == "sending"))
-            .order_by(MessageLog.id).limit(limit * 4).all())
+    query = (s.query(MessageLog)
+             .filter(MessageLog.channel == "whatsapp",
+                     or_(MessageLog.status == "queued",
+                         MessageLog.status == "failed",
+                         MessageLog.status == "sending")))
+    if message_id is not None:
+        query = query.filter(MessageLog.id == message_id)
+    rows = query.order_by(MessageLog.id).limit(limit * 4).all()
     out = []
     for row in rows:
         attempts = row.attempts or 0
@@ -647,6 +664,9 @@ def _finish(msg_id, status, error=""):
         row.last_error = (error or "")[:500]
         if status == "sent":
             row.sent_at = utcnow_dt()
+            if row.marco == "standalone_panel_created":
+                # Não reter a senha temporária depois da entrega.
+                row.payload = ""
         if status == "skipped":
             row.detail = ((row.detail or "") +
                           f" [{error}]").strip()[:500] if error \
@@ -701,7 +721,8 @@ def _send_one(cfg, msg_id, sleep=time.sleep) -> str:
     return "sent"
 
 
-def process_queue(limit: int = BATCH_LIMIT, sleep=time.sleep) -> dict:
+def process_queue(limit: int = BATCH_LIMIT, sleep=time.sleep,
+                  message_id=None) -> dict:
     """Envia as mensagens WhatsApp pendentes (mais antigas primeiro).
 
     Sem Evolution configurada (ou envio pausado no admin), não faz
@@ -724,7 +745,8 @@ def process_queue(limit: int = BATCH_LIMIT, sleep=time.sleep) -> dict:
         now = utcnow_dt()
         with models.session() as s:
             candidates = [(row.id, row.status, row.attempts or 0)
-                          for row in _candidates(s, now, limit)]
+                          for row in _candidates(
+                              s, now, limit, message_id=message_id)]
         deadline = time.monotonic() + TIME_BUDGET_SECONDS
         sent_any = False
         for msg_id, old_status, old_attempts in candidates:

@@ -356,6 +356,49 @@ class LocalTarget:
                 "kept": len([i for i in ranked if i in before]),
                 "order_supported": False, "current_orders": {}}
 
+    # -- Sincronia avançada (alvo local de teste) --
+    def advanced_catalog(self, kind):
+        """Catálogo local para a avançada: sem TMDB/ano/adulto no
+        staging, o casamento é pelo nome — mesmo formato do XUI."""
+        if kind == "movie":
+            return [{"id": it["id"], "name": it["name"],
+                     "tmdb_id": None, "year": 0,
+                     "category": it["category"], "adult": False,
+                     "source": it.get("source") or []}
+                    for it in self.list_items("movie", limit=1000000)]
+        from .m3u import series_name_from_title
+        from .normalize import SERIES_EP_RE
+        series = {}
+        for it in self.list_items("series", limit=1000000):
+            name = it.get("series") or series_name_from_title(
+                it["name"]) or it["name"]
+            row = series.setdefault(name, {
+                "id": it["id"], "name": name, "tmdb_id": None,
+                "year": 0, "category": it["category"],
+                "adult": False, "episodes": {}})
+            season, episode = it.get("season") or 0, \
+                it.get("episode") or 0
+            if not season and not episode:
+                m = SERIES_EP_RE.search(it["name"] or "")
+                if m:
+                    season, episode = int(m.group(1)), int(m.group(2))
+            row["episodes"][(season, episode)] = {
+                "id": it["id"], "name": it["name"],
+                "source": it.get("source") or []}
+        return list(series.values())
+
+    def delete_advanced(self, kind, stream_ids, series_ids):
+        ids = sorted({int(i) for i in (stream_ids or [])})
+        if ids:
+            with self.db.conn:
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i:i + 500]
+                    ph = ",".join(["?"] * len(chunk))
+                    self.db.conn.execute(
+                        f"DELETE FROM staging_streams "
+                        f"WHERE id IN ({ph})", chunk)
+        return len(ids)
+
     # -- sincronia do zero + organizar categorias (alvo local: teste) --
     def wipe_kind(self, kind, categories_in_order):
         """Alvo local: apaga os streams do tipo e recria as categorias
@@ -1549,6 +1592,136 @@ class XuiTarget:
             return out
         finally:
             self._release(conn)
+
+    def advanced_catalog(self, kind):
+        """Catálogo para a Sincronia avançada, somente leitura e
+        paginado: filmes com id/nome/TMDB/ano/categoria/adulto e os
+        links atuais (para comparar e, se o cliente quiser, manter o
+        antigo como reserva); séries com os episódios vinculados por
+        temporada/número. Nenhum link sai daqui para tela/log — quem
+        consome é o casamento, em memória."""
+        from .top10 import parse_category_ids
+        conn = self._conn()
+        try:
+            adult_ids = self._adult_category_ids(conn)
+            cat_names = {}
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, category_name "
+                            "FROM streams_categories")
+                cat_names = {int(r["id"]): r["category_name"] or ""
+                             for r in cur.fetchall()}
+
+            def _src(raw):
+                try:
+                    src = json.loads(raw or "[]")
+                    return [src] if isinstance(src, str) else list(src)
+                except Exception:
+                    return [raw] if raw else []
+
+            out, last_id = [], 0
+            if kind == "movie":
+                while True:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT id, stream_display_name AS name,"
+                            " tmdb_id, year, category_id, stream_source"
+                            " FROM streams WHERE type=2 AND id>%s"
+                            " ORDER BY id LIMIT 50000", (last_id,))
+                        rows = cur.fetchall()
+                    if not rows:
+                        break
+                    for r in rows:
+                        last_id = r["id"]
+                        cats = parse_category_ids(r.get("category_id"))
+                        out.append({
+                            "id": int(r["id"]),
+                            "name": r["name"] or "",
+                            "tmdb_id": r.get("tmdb_id"),
+                            "year": r.get("year") or 0,
+                            "category": cat_names.get(
+                                cats[0], "") if cats else "",
+                            "adult": any(c in adult_ids for c in cats),
+                            "source": _src(r.get("stream_source"))})
+                    if len(rows) < 50000:
+                        break
+                return out
+            series = {}
+            while True:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id, title AS name, tmdb_id,"
+                        " category_id, release_date"
+                        " FROM streams_series WHERE id>%s"
+                        " ORDER BY id LIMIT 50000", (last_id,))
+                    rows = cur.fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    last_id = r["id"]
+                    cats = parse_category_ids(r.get("category_id"))
+                    year = 0
+                    raw_year = str(r.get("release_date") or "")
+                    if len(raw_year) >= 4 and raw_year[:4].isdigit():
+                        year = int(raw_year[:4])
+                    row = {
+                        "id": int(r["id"]), "name": r["name"] or "",
+                        "tmdb_id": r.get("tmdb_id"), "year": year,
+                        "category": cat_names.get(cats[0], "")
+                        if cats else "",
+                        "adult": any(c in adult_ids for c in cats),
+                        "episodes": {}}
+                    series[row["id"]] = row
+                    out.append(row)
+                if len(rows) < 50000:
+                    break
+            last_link = 0
+            while True:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT se.id AS link_id, se.series_id,"
+                        " se.season_num, se.episode_num, s.id,"
+                        " s.stream_display_name AS name,"
+                        " s.stream_source"
+                        " FROM streams_episodes se"
+                        " JOIN streams s ON s.id=se.stream_id"
+                        " AND s.type=5 WHERE se.id>%s"
+                        " ORDER BY se.id LIMIT 50000", (last_link,))
+                    rows = cur.fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    last_link = r["link_id"]
+                    owner = series.get(int(r["series_id"]))
+                    if owner is None:
+                        continue
+                    owner["episodes"][
+                        (int(r["season_num"] or 0),
+                         int(r["episode_num"] or 0))] = {
+                        "id": int(r["id"]),
+                        "name": r["name"] or "",
+                        "source": _src(r.get("stream_source"))}
+                if len(rows) < 50000:
+                    break
+            return out
+        finally:
+            self._release(conn)
+
+    def delete_advanced(self, kind, stream_ids, series_ids):
+        """Remove SÓ o que o cliente mandou remover na prévia da
+        avançada (grupo só no banco), reaproveitando a exclusão
+        segura do Verificar links: vínculos, séries vazias e buquês
+        limpos, sem resíduo."""
+        from .catalog_cleanup import _delete_empty_series_xui
+        from .linkcheck import _delete_xui
+        stream_ids = sorted({int(i) for i in stream_ids or []})
+        series_ids = sorted({int(i) for i in series_ids or []})
+        if stream_ids:
+            _delete_xui(self, [], stream_ids)
+        if kind == "series" and series_ids:
+            # Séries cujos episódios saíram já foram limpas pelo
+            # _delete_xui; série sem episódio nenhum sai aqui.
+            _delete_empty_series_xui(self, series_ids)
+        return len(stream_ids)
 
     def _update_fields_batch(self, table, allowed, rows):
         """UPDATE em lote só das colunas informadas (agrupa linhas com o

@@ -640,12 +640,58 @@ async def admin_panel_create_standalone(req: Request,
     code = body.get("code")
     if code is not None and not isinstance(code, str):
         raise HTTPException(400, "Endereço inválido.")
+    phone = body.get("whatsapp")
+    if phone is not None and not isinstance(phone, str):
+        raise HTTPException(400, "Telefone/WhatsApp inválido.")
     expires_at = _standalone_expires_at(body)
     try:
-        return services.create_standalone_panel(
-            adm.username, account_id, code, expires_at)
+        result = services.create_standalone_panel(
+            adm.username, account_id, code, expires_at,
+            whatsapp=phone)
     except services.ServiceError as exc:
         _err(exc)
+    info = result.get("whatsapp") or {}
+    if info.get("queued") and info.get("message_id"):
+        queue_result = {}
+        try:
+            queue_result = whatsapp.process_queue(
+                limit=1, message_id=info["message_id"])
+        except Exception:
+            queue_result = {}
+        with models.session() as s:
+            row = s.get(MessageLog, info["message_id"])
+            status = row.status if row else "failed"
+        destination = info.get("destination") or ""
+        info["status"] = status
+        if status == "sent":
+            info["message"] = (
+                f"Mensagem enviada ao WhatsApp {destination}.")
+        elif status == "failed":
+            info["message"] = (
+                "Painel criado, mas a mensagem não saiu agora para "
+                f"o WhatsApp {destination}. Ela ficou na fila para "
+                "nova tentativa; use os dados abaixo se precisar "
+                "enviar manualmente.")
+        elif not queue_result.get("configured"):
+            info["message"] = (
+                "Painel criado. A mensagem ficou enfileirada para "
+                f"o WhatsApp {destination}, mas ainda não saiu "
+                "porque o envio pela Evolution está pausado ou "
+                "não configurado. Use os dados abaixo se precisar "
+                "enviar manualmente.")
+        elif queue_result.get("daily_limit_reached"):
+            info["message"] = (
+                "Painel criado. A mensagem ficou enfileirada para "
+                f"o WhatsApp {destination} e ainda não saiu por "
+                "causa do limite diário anti-bloqueio. Use os "
+                "dados abaixo se precisar enviar manualmente.")
+        else:
+            info["message"] = (
+                "Mensagem enfileirada para o WhatsApp "
+                f"{destination}; ela ainda não saiu. Use os dados "
+                "abaixo se precisar enviar manualmente.")
+        result["whatsapp"] = info
+    return result
 
 
 @admin_router.put("/api/admin/panels/{panel_id}")

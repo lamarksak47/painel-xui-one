@@ -6,7 +6,7 @@ from datetime import timedelta
 import pytest
 from fastapi.testclient import TestClient
 
-from app import models, services
+from app import evolution, models, services, whatsapp
 from app.main import app
 from app.security import check_password
 from app.tenant_db import utcnow_dt
@@ -172,3 +172,107 @@ def test_criar_avulso_exige_login_admin():
     r = client.post("/api/admin/panels", headers=ADMIN, json={
         "expires_at": future_date()})
     assert r.status_code == 401, r.text
+
+
+def _standalone_messages(panel_id):
+    with models.session() as s:
+        return (s.query(models.MessageLog)
+                .filter_by(panel_id=panel_id, channel="whatsapp",
+                           marco="standalone_panel_created").all())
+
+
+def test_criar_avulso_com_whatsapp_enfileira_e_envia(admin, monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        whatsapp, "evolution_config",
+        lambda: {"url": "http://evolution.teste", "instance": "teste",
+                 "api_key": "chave-teste", "enabled": True,
+                 "delay_seconds": 0, "daily_limit": 0})
+    monkeypatch.setattr(
+        evolution, "send_text",
+        lambda url, instance, key, number, text:
+            sent.append((number, text)))
+    code = f"whats-{_suffix()}"
+    expires = future_date(30)
+    r = admin.post("/api/admin/panels", headers=ADMIN, json={
+        "code": code, "expires_at": expires,
+        "whatsapp": "(73) 99999-1234"})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["whatsapp"]["requested"] is True
+    assert data["whatsapp"]["status"] == "sent"
+    assert "+55 (73) 99999-1234" in data["whatsapp"]["message"]
+    assert len(sent) == 1
+    number, text = sent[0]
+    assert number == "5573999991234"
+    assert data["panel"]["url"] in text
+    assert "Usuário: admin" in text
+    assert data["panel_temp_password"] in text
+    assert expires[8:10] + "/" + expires[5:7] + "/" + expires[:4] in text
+
+    rows = _standalone_messages(data["panel"]["id"])
+    assert len(rows) == 1
+    assert rows[0].status == "sent"
+    assert rows[0].destination == "5573999991234"
+    # Senha só criptografada na fila e apagada depois do envio.
+    assert data["panel_temp_password"] not in (rows[0].payload or "")
+    assert rows[0].payload == ""
+    with models.session() as s:
+        audit = (s.query(models.AuditLog)
+                 .filter_by(action="panel.create_standalone")
+                 .order_by(models.AuditLog.id.desc()).first())
+    assert "final 1234" in audit.detail
+    assert "5573999991234" not in audit.detail
+    assert "99999-1234" not in audit.detail
+
+
+def test_criar_avulso_sem_whatsapp_nao_enfileira(admin):
+    r = admin.post("/api/admin/panels", headers=ADMIN, json={
+        "code": f"sem-whats-{_suffix()}",
+        "expires_at": future_date(30), "whatsapp": ""})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["whatsapp"]["requested"] is False
+    assert data["whatsapp"]["status"] == "not_requested"
+    assert _standalone_messages(data["panel"]["id"]) == []
+
+
+@pytest.mark.parametrize("phone", ["99999-9999", "(00) 99999-9999",
+                                   "(73) 89999-9999", "123"])
+def test_criar_avulso_recusa_whatsapp_invalido_antes_de_criar(admin, phone):
+    code = f"whats-invalido-{_suffix()}"
+    r = admin.post("/api/admin/panels", headers=ADMIN, json={
+        "code": code, "expires_at": future_date(30),
+        "whatsapp": phone})
+    assert r.status_code == 400, r.text
+    assert "Telefone/WhatsApp inválido" in r.json()["detail"]
+    with models.session() as s:
+        assert s.query(models.Panel).filter_by(code=code).first() is None
+
+
+def test_falha_whatsapp_nao_desfaz_painel_avulso(admin, monkeypatch):
+    monkeypatch.setattr(
+        whatsapp, "evolution_config",
+        lambda: {"url": "http://evolution.teste", "instance": "teste",
+                 "api_key": "chave-teste", "enabled": True,
+                 "delay_seconds": 0, "daily_limit": 0})
+
+    def fail(*args):
+        raise evolution.EvolutionError("Evolution fora do ar (teste).")
+
+    monkeypatch.setattr(evolution, "send_text", fail)
+    code = f"whats-falha-{_suffix()}"
+    r = admin.post("/api/admin/panels", headers=ADMIN, json={
+        "code": code, "expires_at": future_date(30),
+        "whatsapp": "73999991234"})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["panel"]["code"] == code
+    assert data["whatsapp"]["status"] == "failed"
+    assert "não saiu agora" in data["whatsapp"]["message"]
+    assert data["panel_temp_password"]
+    with models.session() as s:
+        assert s.query(models.Panel).filter_by(code=code).one()
+    rows = _standalone_messages(data["panel"]["id"])
+    assert len(rows) == 1 and rows[0].status == "failed"
+    assert data["panel_temp_password"] not in (rows[0].payload or "")

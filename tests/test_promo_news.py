@@ -583,8 +583,8 @@ def test_tela_banner_video_e_novidade():
     assert "top10Html(kind)" in js
     assert "Como categorizar" in js
     # Assets versionados para esta função.
-    assert "app.js?v=20261214-banner-video-novidades" in html
-    assert "style.css?v=20261214-banner-video-novidades" in html
+    assert "app.js?v=20261215-organizar-buques" in html
+    assert "style.css?v=20261215-tema" in html
     from app.models import _SEED_RELEASE_NOTES
     nota = [n for n in _SEED_RELEASE_NOTES
             if n[0] == "banner-video-novidades-20261214"]

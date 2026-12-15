@@ -143,12 +143,13 @@ function show(view) {
   state.view = view;
   if (window._srvTimer) { clearInterval(window._srvTimer); window._srvTimer = null; }
   if (window._backupTimer) { clearInterval(window._backupTimer); window._backupTimer = null; }
+  if (window._codeTimer) { clearInterval(window._codeTimer); window._codeTimer = null; }
   document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
   // Indicador de carregamento imediato: a tela aparece na hora e os
   // dados preenchem em seguida, em vez de ficar parada na tela antiga
   // enquanto o servidor responde.
   main.innerHTML = '<div class="panel"><p class="sub">Carregando…</p></div>';
-  ({ conexao: vConexao, servidores: vServidores, filmes: () => vSync('movie'), series: () => vSync('series'), canais: () => vSync('channel'), montar: vMontar, epg: vEpg, tmdb: vTmdb, links: vLinks, linkcheck: vLinkCheck, monitor: vMonitor, serveralerts: vServerAlerts, audience: vAudience, sourcequality: vSourceQuality, credenciais: vCredenciais, capas: vCapas, organizar: vOrganizar, movercanais: vMoverCanais, jogos: vJogos, canaljogos: vCanalJogos, renomear: vRenomear, backup: vBackup, backuptelegram: vBackupTelegram, linhas: vLinhas, faxina: vFaxina, log: vLog, relatorio: vRelatorio }[view])();
+  ({ conexao: vConexao, servidores: vServidores, filmes: () => vSync('movie'), series: () => vSync('series'), canais: () => vSync('channel'), montar: vMontar, epg: vEpg, tmdb: vTmdb, links: vLinks, linkcheck: vLinkCheck, monitor: vMonitor, serveralerts: vServerAlerts, audience: vAudience, sourcequality: vSourceQuality, credenciais: vCredenciais, capas: vCapas, organizar: vOrganizar, organizecanais: vOrganizarCanais, movercanais: vMoverCanais, organizarbuques: vOrganizarBuques, jogos: vJogos, canaljogos: vCanalJogos, renomear: vRenomear, backup: vBackup, backuptelegram: vBackupTelegram, linhas: vLinhas, faxina: vFaxina, log: vLog, relatorio: vRelatorio }[view])();
 }
 
 function stepsHtml(items) {
@@ -193,11 +194,14 @@ async function vConexao() {
   ]);
   const seal = $('#seal-target'); if (seal) seal.textContent = st.target === 'xui' ? 'XUI One (MySQL)' : 'XUI One — conectar abaixo';
   const coverAccess = coverAccessInfo(conn.cover_access);
+  const justConnected = !!window._justConnected;
+  window._justConnected = false;
   main.innerHTML = `
   <div class="view-head"><span class="badge">Primeiro passo</span>
     <h1>Conectar na máquina do XUI One</h1>
     <p>Conecte de forma <strong>manual</strong>, informando o IP e os dados do banco, ou de forma <strong>automática</strong>, gerando um código para colar no SSH da máquina. Ao conectar, o painel lê os buquês, as categorias e os <strong>servidores</strong> do XUI One e libera Servidores, a Sincronia e as Ferramentas.</p></div>
   ${stepsHtml(['Conecte o painel ao banco do XUI One (manual ou automática).', 'Leia o link M3U em Filmes, Séries ou Canais e compare com o banco.', 'Sincronize só quando houver diferença de quantidade — o resto fica igual.'])}
+  ${justConnected ? '<div class="msg show ok" style="margin-bottom:14px">✅ Conectado pela conexão automática. A tela já foi atualizada com a conexão nova, sem precisar recarregar a página.</div>' : ''}
   <div class="stats">
     <div class="stat"><div class="k">Canais no alvo</div><div class="v">${st.counts?.channel ?? '—'}</div><div class="s">ao vivo no banco</div></div>
     <div class="stat"><div class="k">Filmes no alvo</div><div class="v">${st.counts?.movie ?? '—'}</div><div class="s">VODs de filme</div></div>
@@ -259,8 +263,67 @@ async function vConexao() {
     catch (e) { msgBox.className = 'msg show err'; msgBox.textContent = e.message; }
   };
   $('#code-gen').onclick = async () => {
-    const r = await api('/api/connection/code/generate', { method: 'POST' });
-    $('#code-out').innerHTML = `<p>Código: <b style="font-size:20px;letter-spacing:2px">${esc(r.code)}</b> (válido até ${esc(r.expires_at)})</p><p class="sub">No SSH da máquina do XUI One, rode (conecta o banco e instala a chave das capas, sem senha SSH):</p><div class="code-box">${esc(r.command)}</div><p class="sub" style="margin-top:8px">Depois de rodar, volte aqui e confira o selo das capas acima. Já conectado antes? Rodar de novo uma vez só acrescenta o acesso das capas, sem perder nada.</p>`;
+    const genBtn = $('#code-gen');
+    genBtn.disabled = true;
+    let r;
+    try { r = await api('/api/connection/code/generate', { method: 'POST' }); }
+    catch (e) {
+      genBtn.disabled = false;
+      $('#code-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`;
+      return;
+    }
+    // Aguardando conexão: a tela consulta o servidor a cada 4s e,
+    // quando o comando rodar no SSH, atualiza sozinha (selo,
+    // contadores, formulário e capas) sem refresh manual. Enquanto
+    // espera, o formulário manual fica travado para ninguém salvar
+    // dado antigo por cima da conexão nova que está chegando.
+    let remaining = r.seconds_remaining ?? 600;
+    const manualEls = ['#c-host', '#c-port', '#c-db', '#c-user', '#c-pass', '#c-test', '#c-save']
+      .map(s => $(s)).filter(Boolean);
+    manualEls.forEach(el => { el.disabled = true; });
+    const fmtLeft = s => `${Math.floor(s / 60)}:${String(Math.max(0, s) % 60).padStart(2, '0')}`;
+    const renderWaiting = () => {
+      const out = $('#code-out'); if (!out) return;
+      out.innerHTML = `<p>Código: <b style="font-size:20px;letter-spacing:2px">${esc(r.code)}</b></p>
+      <p class="sub">No SSH da máquina do XUI One, rode (conecta o banco e instala a chave das capas, sem senha SSH):</p>
+      <div class="code-box">${esc(r.command)}</div>
+      <div class="msg show warn" style="display:flex;align-items:center;gap:10px;margin-top:12px"><span class="spinner" aria-hidden="true"></span><span><strong>Aguardando conexão…</strong> Rode o comando no SSH e volte aqui: esta tela mostra conectado sozinha, sem atualizar a página. O código vale por mais <strong id="code-left">${fmtLeft(remaining)}</strong>.</span></div>
+      <p class="sub" style="margin-top:8px">Já conectado antes? Rodar de novo uma vez só acrescenta o acesso das capas, sem perder nada. O formulário manual fica travado enquanto aguarda, para não salvar dado antigo por cima da conexão nova.</p>`;
+    };
+    renderWaiting();
+    if (window._codeTimer) clearInterval(window._codeTimer);
+    let tick = 0;
+    const stopWaiting = () => {
+      if (window._codeTimer) { clearInterval(window._codeTimer); window._codeTimer = null; }
+      manualEls.forEach(el => { el.disabled = false; });
+      genBtn.disabled = false;
+    };
+    const expire = () => {
+      stopWaiting();
+      genBtn.textContent = 'Gerar outro código';
+      const out = $('#code-out'); if (!out) return;
+      out.innerHTML = `<div class="msg show err">⏰ O código expirou sem conexão. Gere outro código e rode o comando no SSH dentro do prazo de 10 minutos.</div>`;
+    };
+    window._codeTimer = setInterval(async () => {
+      if (state.view !== 'conexao' || !$('#code-out')) { stopWaiting(); return; }
+      tick += 1;
+      remaining -= 1;
+      const leftEl = $('#code-left');
+      if (leftEl) leftEl.textContent = fmtLeft(remaining);
+      if (remaining <= 0) { expire(); return; }
+      if (tick % 4 !== 0) return; // consulta o servidor a cada 4s
+      try {
+        const s = await api('/api/connection/code/status?code=' + encodeURIComponent(r.code));
+        if (typeof s.seconds_remaining === 'number' && s.state === 'waiting') remaining = s.seconds_remaining;
+        if (s.state === 'connected') {
+          stopWaiting();
+          window._justConnected = true;
+          show('conexao'); // recarrega selo, contadores e formulário novos
+        } else if (s.state === 'expired' || s.state === 'unknown') {
+          expire();
+        }
+      } catch (e) { /* falha passageira de rede: segue aguardando até expirar */ }
+    }, 1000);
   };
   const revokeBtn = $('#key-revoke');
   if (revokeBtn) revokeBtn.onclick = async () => {
@@ -429,7 +492,7 @@ function coverLogoHtml(kind) {
           <p class="sub" id="cl-access-status" style="margin-top:6px">Carregando…</p>
           <div class="actions" style="margin-top:8px"><button type="button" class="btn secondary" id="cl-test">Testar conexão e publicação</button></div>
           <div id="cl-test-out" style="margin-top:8px"></div>
-          <p class="sub" style="margin-top:6px">O teste conecta na sua máquina com o acesso já configurado, grava uma capa de exemplo na pasta que o seu servidor já serve e confirma que ela abre pelo seu domínio — antes de aplicar em qualquer capa, sem trocar capa nenhuma e sem mexer na configuração do seu servidor.</p></div>
+          <p class="sub" style="margin-top:6px">O teste conecta na sua máquina com o acesso já configurado, grava uma capa de exemplo com a sua logo na pasta que o seu servidor já serve, confirma que ela abre pelo seu domínio e mostra o <strong>link direto da imagem de exemplo</strong> para você abrir e conferir — antes de aplicar em qualquer capa, sem trocar capa nenhuma e sem mexer na configuração do seu servidor.</p></div>
         <div class="cl-controls">
           <div class="cl-control-row">
             <div class="field cl-position-field"><label>Canto da capa</label>
@@ -606,17 +669,28 @@ async function initCoverLogo(kind) {
   });
   $('#cl-test').onclick = async () => {
     const box = $('#cl-test-out');
+    // O teste não salva: o domínio digitado (ainda não salvo)
+    // precisa continuar na tela depois, senão o campo esvazia
+    // e parece que o erro foi falta de domínio.
+    const typedUrl = $('#cl-server-url').value.trim();
+    if (!typedUrl) {
+      box.innerHTML = `<div class="msg show err">Informe o <strong>domínio/IP do seu servidor</strong> no campo acima antes de testar — é o endereço público onde as capas vão ficar (ex.: http://123.45.67.89:8080).</div>`;
+      $('#cl-server-url').focus();
+      return;
+    }
     box.innerHTML = '<p class="sub">Testando a publicação no seu servidor…</p>';
     try {
       const r = await api('/api/sync/cover-logo/test', {
         method: 'POST',
-        body: JSON.stringify({ kind, server_url: $('#cl-server-url').value.trim() })
+        body: JSON.stringify({ ...readControls(), server_url: typedUrl })
       });
-      box.innerHTML = `<div class="msg show ok">${esc(r.message)}<br>Pasta das capas: <strong>${esc(r.remote_dir)}</strong> · endereço: <strong>${esc(r.base_url)}</strong></div>`;
+      box.innerHTML = `<div class="msg show ok">${esc(r.message)}<br><a href="${esc(r.example_url)}" target="_blank" rel="noopener"><strong>Ver a capa de exemplo com a sua logo</strong></a><br><span style="word-break:break-all">${esc(r.example_url)}</span></div>`;
       try { applyStatus(await api('/api/sync/cover-logo?kind=' + kind)); } catch (e) { /* mantém a tela */ }
+      if (!$('#cl-server-url').value.trim()) $('#cl-server-url').value = typedUrl;
     } catch (e) {
       box.innerHTML = `<div class="msg show err">${esc(e.message)}</div>`;
       try { applyStatus(await api('/api/sync/cover-logo?kind=' + kind)); } catch (e2) { /* mantém a tela */ }
+      if (!$('#cl-server-url').value.trim()) $('#cl-server-url').value = typedUrl;
     }
   };
   $('#cl-save').onclick = async () => {
@@ -914,7 +988,7 @@ async function vSync(kind) {
   const tgCfg = tg0 || { enabled: {}, central: null, destinations: null };
   let tgEnabled = { ...(tgCfg.enabled || {}) };
   state.sync = state.sync || {};
-  const S = state.sync[kind] = { url: cfg0?.url || '', data: null, mappings: { ...(cfg0?.mappings || {}) }, selected: new Set(cfg0?.selected || []), bouquet: cfg0?.bouquet || '', source: cfg0?.source || 'm3u', adult: { ...(cfg0?.adult || {}) }, adultBouquet: cfg0?.adult_bouquet || '', xuiAdult: {}, mode: cfg0?.mode === 'fresh' ? 'fresh' : 'update', categoryMode: ['platform', 'genre'].includes(cfg0?.category_mode) ? cfg0.category_mode : 'manual' };
+  const S = state.sync[kind] = { url: cfg0?.url || '', data: null, mappings: { ...(cfg0?.mappings || {}) }, selected: new Set(cfg0?.selected || []), bouquet: cfg0?.bouquet || '', source: cfg0?.source || 'm3u', adult: { ...(cfg0?.adult || {}) }, adultBouquet: cfg0?.adult_bouquet || '', xuiAdult: {}, mode: ['fresh', 'advanced'].includes(cfg0?.mode) ? cfg0.mode : 'update', advanced: { keep_old_link: !!(cfg0?.advanced && cfg0.advanced.keep_old_link), new_items: cfg0?.advanced && cfg0.advanced.new_items === 'auto' ? 'auto' : 'ask' }, categoryMode: ['platform', 'genre'].includes(cfg0?.category_mode) ? cfg0.category_mode : 'manual' };
   // Fontes em ordem de prioridade (Filmes/Séries): configuração
   // antiga de fonte única vira a Fonte 1, sem reconfigurar nada.
   S.sources = (Array.isArray(cfg0?.sources) && cfg0.sources.length)
@@ -931,8 +1005,8 @@ async function vSync(kind) {
       ? `<p>Cole o link da <strong>Fonte 1</strong> e, se quiser, adicione mais fontes em ordem de prioridade. Clique em <strong>Ler links</strong> para ver a prévia da mesclagem, escolha categoria por categoria para onde vai cada conteúdo no XUI One, o buquê e o modo, e clique em <strong>Iniciar sincronia</strong>. A configuração fica salva — quem usa uma fonte só continua igual.</p>`
       : `<p>Cole o link da lista M3U e clique em <strong>Ler link</strong>. Depois escolha, categoria por categoria, para onde vai cada conteúdo no XUI One, escolha o buquê e o modo da sincronia e clique em <strong>Iniciar sincronia</strong>. A configuração é feita uma só vez e fica salva — só precisa refazer se o link mudar.</p>`}</div>
   ${stepsHtml(multiSource
-    ? ['Cole os links das fontes em ordem de prioridade e clique em Ler links.', 'Confira a prévia da mesclagem e marque as categorias, escolhendo em cada linha a categoria do XUI One.', 'Escolha o buquê e o modo da sincronia (atualização ou do zero).', 'Salve a configuração e clique em Iniciar sincronia.']
-    : ['Cole o link M3U e clique em Ler link.', 'Marque as categorias e escolha, em cada linha, a categoria do XUI One para onde vai o conteúdo.', 'Escolha o buquê e o modo da sincronia (atualização ou do zero).', 'Salve a configuração e clique em Iniciar sincronia.'])}
+    ? ['Cole os links das fontes em ordem de prioridade e clique em Ler links.', 'Confira a prévia da mesclagem e marque as categorias, escolhendo em cada linha a categoria do XUI One.', 'Escolha o buquê e o modo da sincronia (atualização, do zero ou avançada).', 'Salve a configuração e clique em Iniciar sincronia.']
+    : ['Cole o link M3U e clique em Ler link.', 'Marque as categorias e escolha, em cada linha, a categoria do XUI One para onde vai o conteúdo.', 'Escolha o buquê e o modo da sincronia (atualização, do zero ou avançada).', 'Salve a configuração e clique em Iniciar sincronia.'])}
   <div class="panel"><div class="panel-head"><div class="head-left">
     <span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></span>
     <div><h2>Passo 1 — ${multiSource ? 'Fontes em ordem de prioridade' : 'Ler o link M3U'}</h2><p class="sub">Somente por link, sem enviar arquivo</p></div></div>
@@ -992,8 +1066,18 @@ async function vSync(kind) {
     <div class="chips" id="sync-mode">
       <button type="button" class="chip ${S.mode === 'update' ? 'active' : ''}" data-mode="update">Atualização — manter o que já existe</button>
       <button type="button" class="chip chip-danger ${S.mode === 'fresh' ? 'active' : ''}" data-mode="fresh">Do zero — apagar tudo e refazer</button>
+      <button type="button" class="chip ${S.mode === 'advanced' ? 'active' : ''}" data-mode="advanced">Avançada — troca de fornecedor, só troca o link</button>
     </div>
-    <p class="sub" style="margin-top:6px" id="sync-mode-desc"></p></div>` : ''}
+    <p class="sub" style="margin-top:6px" id="sync-mode-desc"></p>
+    <div id="advanced-opts" hidden>
+      <label class="select-all"><input type="checkbox" id="adv-keep-old"> Manter o link antigo como reserva (o novo vira o principal)</label>
+      <div class="field" style="margin-top:10px"><label>Item novo que o fornecedor adicionar</label>
+      <div class="chips" id="adv-new-items">
+        <button type="button" class="chip" data-adv-new="ask">Perguntar na prévia</button>
+        <button type="button" class="chip" data-adv-new="auto">Entrar direto</button>
+      </div></div>
+      <div id="adv-preview-out" style="margin-top:12px"></div>
+    </div></div>` : ''}
     <div class="actions" style="margin-top:14px"><button class="btn secondary" id="cfg-save">Salvar configuração</button>
     <button class="btn primary" id="sync-run" disabled>Iniciar sincronia</button></div>
     <p class="gate-note" id="gate-note" style="margin-top:12px">${multiSource ? 'Leia os links primeiro para liberar a sincronia.' : 'Leia o link primeiro para liberar a sincronia.'}</p>
@@ -1024,7 +1108,14 @@ async function vSync(kind) {
     const label = kind === 'movie' ? 'filmes' : 'séries';
     document.querySelectorAll('#sync-mode .chip').forEach(x => x.classList.toggle('active', x.dataset.mode === S.mode));
     const run = $('#sync-run');
-    if (S.mode === 'fresh') {
+    const advOpts = $('#advanced-opts');
+    if (advOpts) advOpts.hidden = S.mode !== 'advanced';
+    if (S.mode === 'advanced') {
+      desc.textContent = `Avançada (troca de fornecedor): casa a lista nova com os ${label} que já estão no seu banco e troca só o link — ID, nome, capa, categoria e buquê ficam os mesmos, então o aplicativo do cliente não quebra. Ao iniciar, ela mostra primeiro uma prévia em três grupos (casados, só na lista nova e só no banco) e nada é alterado até você confirmar. Item novo entra na categoria de mesmo nome ou, sem ela, na categoria do gênero; adulto novo sem casamento é descartado e o adulto que já está no banco fica como está. A sincronia automática nunca usa este modo.`;
+      if (run) { run.textContent = 'Gerar prévia da avançada'; run.classList.remove('danger'); }
+      const ko = $('#adv-keep-old'); if (ko) ko.checked = !!S.advanced.keep_old_link;
+      document.querySelectorAll('#adv-new-items .chip').forEach(x => x.classList.toggle('active', x.dataset.advNew === S.advanced.new_items));
+    } else if (S.mode === 'fresh') {
       desc.textContent = `Do zero: apaga TODOS os ${label} do XUI One e TODAS as categorias de ${label}, recria as categorias na ordem da lista e sincroniza tudo de novo. Não pode ser desfeito.`;
       if (run) { run.textContent = 'Iniciar sincronia do zero'; run.classList.add('danger'); }
     } else {
@@ -1196,7 +1287,7 @@ async function vSync(kind) {
     S.xuiAdult = xuiAdult;
     if (!cats.length) { $('#map-wrap').innerHTML = '<div class="empty">Nenhuma categoria desse tipo na lista.</div>'; return; }
     const saved = r.saved_config;
-    if (saved) { S.mappings = { ...(saved.mappings || {}) }; S.selected = new Set(saved.selected || []); S.bouquet = saved.bouquet || S.bouquet; S.adult = { ...(saved.adult || {}) }; if (saved.adult_bouquet !== undefined) S.adultBouquet = saved.adult_bouquet; if (saved.mode) S.mode = saved.mode === 'fresh' ? 'fresh' : 'update'; if (saved.category_mode) S.categoryMode = ['platform', 'genre'].includes(saved.category_mode) ? saved.category_mode : 'manual'; }
+    if (saved) { S.mappings = { ...(saved.mappings || {}) }; S.selected = new Set(saved.selected || []); S.bouquet = saved.bouquet || S.bouquet; S.adult = { ...(saved.adult || {}) }; if (saved.adult_bouquet !== undefined) S.adultBouquet = saved.adult_bouquet; if (saved.mode) S.mode = ['fresh', 'advanced'].includes(saved.mode) ? saved.mode : 'update'; if (saved.advanced) S.advanced = { keep_old_link: !!saved.advanced.keep_old_link, new_items: saved.advanced.new_items === 'auto' ? 'auto' : 'ask' }; if (saved.category_mode) S.categoryMode = ['platform', 'genre'].includes(saved.category_mode) ? saved.category_mode : 'manual'; }
     updateModeUI();
     updateCategoryModeUI();
     if (saved && saved.bouquet) $('#sync-bouquet').value = saved.bouquet;
@@ -1348,6 +1439,7 @@ async function vSync(kind) {
         ${s.mode === 'fresh' && s.wiped ? `<p class="sub" style="margin-top:10px">Do zero: <b>${s.wiped.streams || 0}</b> streams apagados · <b>${s.wiped.series_rows || 0}</b> séries apagadas · <b>${s.wiped.episode_links || 0}</b> vínculos de episódios apagados · <b>${s.wiped.categories_created || 0}</b> categorias recriadas na ordem da lista</p>` : ''}
         ${s.auto_category && s.auto_category.applied ? `<p class="sub" style="margin-top:10px">Categorização automática por ${s.auto_category.mode === 'platform' ? 'plataforma' : 'gênero'}: <b>${s.auto_category.classified || 0}</b> títulos em <b>${s.auto_category.categories_count || 0}</b> categorias (${(s.auto_category.categories || []).map(c => `${esc(c.name)}: ${c.items}`).join(' · ')}) · ${s.auto_category.reserve || 0} na reserva · ${s.auto_category.adult_excluded || 0} adultos fora da automação</p>` : ''}
         ${s.auto_category && s.auto_category.warning ? `<div class="msg show warn" style="margin-top:10px">${esc(s.auto_category.warning)}</div>` : ''}
+        ${s.mode === 'advanced' && s.advanced ? `<p class="sub" style="margin-top:10px">Sincronia avançada: <b>${s.advanced.link_swapped || 0}</b> trocaram só o link (ID e categoria preservados) · <b>${s.advanced.inserted_new || 0}</b> entraram novos · <b>${s.advanced.review_left || 0}</b> ficaram para revisão · <b>${s.advanced.removed_orphans || 0}</b> removidos por sua decisão · <b>${s.advanced.adult_discarded || 0}</b> adulto(s) novo(s) descartado(s)</p>` : ''}
         ${(s.sources || []).length > 1 ? `<p class="sub" style="margin-top:10px">Mesclagem de fontes: ${s.sources.map(x => `Fonte ${x.index} (${x.method === 'api' ? 'API' : 'M3U'}${x.host ? ' · ' + esc(x.host) : ''}): ${x.kept_items} itens entraram, ${x.duplicates_skipped} repetidos ignorados`).join(' · ')}</p>` : ''}
         <p class="sub" style="margin-top:10px">Job ${esc(jobId)} — veja o relatório em Acompanhamento.</p></div>`;
     }
@@ -1365,6 +1457,9 @@ async function vSync(kind) {
       const doneAc = ac.processed || 0, totAc = ac.total || 0;
       const pctAc = totAc ? Math.round(doneAc / totAc * 100) : 0;
       return { html: `<span><b>Categorização automática</b> — identificando títulos no TMDB: <b>${doneAc}</b> / ${totAc} (${pctAc}%)</span>`, pct: pctAc, done: doneAc, tot: totAc };
+    }
+    if (s.phase === 'casamento') {
+      return { html: '<span><b>Casando a lista nova</b> com o catálogo do banco…</span>', pct: 0, done: 0, tot: 0 };
     }
     if (s.phase === 'limpeza') {
       return { html: '<span><b>Apagando</b> todo o conteúdo antigo do XUI…</span>', pct: 0, done: 0, tot: 0 };
@@ -1427,6 +1522,64 @@ async function vSync(kind) {
     currentAddedText = '';
   }
 
+  function renderAdvancedPreview(job, s) {
+    const out = $('#adv-preview-out');
+    const adv = s.advanced || {};
+    const pv = adv.preview || {};
+    const c = pv.counts || {};
+    const label = kind === 'movie' ? 'filmes' : 'séries';
+    const list = (samples, fmt) => (samples || []).length
+      ? '<ul class="sub" style="margin:6px 0 0 18px">' + samples.slice(0, 30).map(x => `<li>${fmt(x)}</li>`).join('') + ((samples.length > 30) ? `<li>… e mais exemplos no relatório</li>` : '') + '</ul>' : '';
+    const layerLabel = { mapeamento: 'seu mapeamento', mesmo_nome: 'categoria de mesmo nome', genero: 'categoria do gênero', recentes: 'Recém adicionados' };
+    let html = `<div class="compare"><h3>Prévia da sincronia avançada — nada foi alterado</h3>`;
+    if (adv.nothing_to_do) {
+      html += `<p class="sub">Sem diferença: quantidade e links iguais aos já casados. Nada para fazer.</p></div>`;
+    } else {
+      html += `<div class="totals" style="margin-bottom:0">
+        <div class="total"><div class="num green">${c.matched || 0}</div><div class="lbl">casados — só trocam o link</div></div>
+        <div class="total"><div class="num blue">${c.new || 0}</div><div class="lbl">só na lista nova</div></div>
+        <div class="total"><div class="num amber">${c.orphans || 0}</div><div class="lbl">só no banco</div></div>
+        <div class="total"><div class="num gray">${c.review || 0}</div><div class="lbl">para revisão</div></div>
+        <div class="total"><div class="num">${c.unchanged || 0}</div><div class="lbl">já iguais</div></div>
+      </div>`;
+      if (kind === 'series') html += `<p class="sub" style="margin-top:8px">Episódios: ${c.episodes_changed || 0} trocam só o link · ${c.episodes_new || 0} episódios novos em séries casadas.</p>`;
+      html += `<p class="sub" style="margin-top:8px"><strong>Casados</strong> mantêm ID, nome, capa, categoria e buquê — só o link muda.</p>` +
+        list(pv.matched_samples, x => `${esc(x.name)} <span class="sub">(${esc(x.category || '')})</span>`);
+      html += `<p class="sub" style="margin-top:10px"><strong>Só na lista nova</strong> — a categoria de destino já vem resolvida:</p>` +
+        list(pv.new_samples, x => `${esc(x.name)} → <strong>${esc(x.dest_category || '')}</strong> <span class="sub">(${esc(layerLabel[x.dest_layer] || x.dest_layer || '')})</span>`);
+      html += `<p class="sub" style="margin-top:10px"><strong>Só no banco</strong> — o fornecedor novo não tem estes ${label}:</p>` +
+        list(pv.orphan_samples, x => `${esc(x.name)} <span class="sub">(${esc(x.category || '')})</span>`);
+      if ((c.review || 0) > 0) html += `<p class="sub" style="margin-top:10px"><strong>Para revisão</strong> — casamento duvidoso, não entra no automático:</p>` +
+        list(pv.review_samples, x => `${esc(x.name)} <span class="sub">(${esc(x.reason || '')})</span>`);
+      html += `<p class="sub" style="margin-top:10px">${adv.adult_discarded || 0} adulto(s) novo(s) sem casamento serão descartados · o adulto que já está no banco fica como está.</p>
+      <label class="select-all" style="margin-top:10px"><input type="checkbox" id="adv-include-new" ${S.advanced.new_items === 'auto' ? 'checked' : ''}> Incluir os ${c.new || 0} só na lista nova</label>
+      <label class="select-all"><input type="checkbox" id="adv-remove-orphans"> Remover os ${c.orphans || 0} só no banco (sem marcar, eles ficam)</label>
+      <label class="select-all"><input type="checkbox" id="adv-keep-old-apply" ${S.advanced.keep_old_link ? 'checked' : ''}> Manter o link antigo como reserva</label>
+      <div class="actions" style="margin-top:12px"><button type="button" class="btn primary" id="adv-apply">Aplicar sincronia avançada</button></div>
+      <div id="adv-apply-out" style="margin-top:10px"></div></div>`;
+    }
+    if (out) out.innerHTML = html;
+    const btn = $('#adv-apply');
+    if (btn) btn.onclick = async () => {
+      const removeOrphans = $('#adv-remove-orphans').checked;
+      if (removeOrphans && !confirm(`Remover os ${c.orphans || 0} ${label} que só estão no banco? Eles saem do XUI e dos buquês. Essa ação não pode ser desfeita.`)) return;
+      btn.disabled = true;
+      try {
+        await saveConfig();
+        const { mappings, selected, adult } = readMappingUI();
+        const sources = readSourcesUI().filter(x => x.url);
+        const abSel = $('#sync-adult-bouquet');
+        const r = await api('/api/sync/advanced/apply', { method: 'POST', body: JSON.stringify({ kind, preview_job_id: job.id, bouquet: $('#sync-bouquet').value, adult_bouquet: abSel ? abSel.value : '', mappings, adult, selected, sources, source: sources[0]?.source || 'm3u', url: sources[0]?.url || '', advanced: S.advanced, include_new: $('#adv-include-new').checked, remove_orphans: removeOrphans, keep_old_link: $('#adv-keep-old-apply').checked }) });
+        $('#sync-out').innerHTML = '<p class="sub">Aplicando a sincronia avançada…</p>';
+        pollSync(r.job_id, 0);
+      } catch (e) {
+        btn.disabled = false;
+        const ao = $('#adv-apply-out'); if (ao) ao.innerHTML = `<div class="msg show err">${esc(e.message)}</div>`;
+      }
+    };
+    return html;
+  }
+
   function pollSync(jobId, total) {
     resetSyncLog();
     // Mata qualquer poll anterior: sem isso, o timer da tela antiga
@@ -1459,11 +1612,17 @@ async function vSync(kind) {
           lg.innerHTML = s.log.slice(-30).reverse().map(e => `<div class="log-line ${cls[e.action] || ''}"><span class="log-tag">${esc(e.action)}</span><span class="log-msg">${esc(e.name)}${e.episodes ? ' (' + (e.episodes === 1 ? '1 ep' : e.episodes + ' eps') + ')' : ''}</span></div>`).join('');
         }
         renderAdded(job, s);
-        if (job.status === 'done' || job.status === 'blocked' || job.status === 'error' || job.status === 'aborted') {
+        if (job.status === 'done' || job.status === 'blocked' || job.status === 'error' || job.status === 'aborted' || job.status === 'preview') {
           clearInterval(timer); window._syncTimer = null;
           $('#sync-run').disabled = false;
           const _st2 = $('#sync-time'); if (_st2) _st2.textContent = syncTimeHtml(job.started_at, _m.done, _m.tot, true);
-          $('#sync-out').innerHTML = renderJobResult(job, s, jobId);
+          if (job.status === 'preview') {
+            $('#sync-out').innerHTML = '<div class="msg show ok">Prévia pronta — nada foi alterado. Confira os grupos no modo Avançada e confirme para aplicar.</div>';
+            renderAdvancedPreview(job, s);
+            const advOpts = $('#advanced-opts'); if (advOpts) advOpts.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          } else {
+            $('#sync-out').innerHTML = renderJobResult(job, s, jobId);
+          }
         }
       } catch (e) {
         pollFails++;
@@ -1480,7 +1639,7 @@ async function vSync(kind) {
     const bouquet = $('#sync-bouquet').value;
     const abSel = $('#sync-adult-bouquet');
     const adultBouquet = abSel ? abSel.value : '';
-    const r = await api('/api/sync/config', { method: 'POST', body: JSON.stringify({ kind, sources, url: sources[0]?.url || '', bouquet, adult_bouquet: adultBouquet, mappings, adult, selected, source: sources[0]?.source || 'm3u', mode: S.mode, category_mode: S.categoryMode }) });
+    const r = await api('/api/sync/config', { method: 'POST', body: JSON.stringify({ kind, sources, url: sources[0]?.url || '', bouquet, adult_bouquet: adultBouquet, mappings, adult, selected, source: sources[0]?.source || 'm3u', mode: S.mode, category_mode: S.categoryMode, advanced: S.advanced }) });
     S.bouquet = bouquet; S.adultBouquet = adultBouquet;
     return r.config;
   }
@@ -1527,7 +1686,13 @@ async function vSync(kind) {
     if (inputs.length) inputs[inputs.length - 1].focus();
   };
   document.querySelectorAll('#sync-mode .chip').forEach(ch => ch.addEventListener('click', () => {
-    S.mode = ch.dataset.mode === 'fresh' ? 'fresh' : 'update';
+    S.mode = ['fresh', 'advanced'].includes(ch.dataset.mode) ? ch.dataset.mode : 'update';
+    updateModeUI();
+  }));
+  const advKeep = $('#adv-keep-old');
+  if (advKeep) advKeep.addEventListener('change', () => { S.advanced.keep_old_link = advKeep.checked; });
+  document.querySelectorAll('#adv-new-items .chip').forEach(ch => ch.addEventListener('click', () => {
+    S.advanced.new_items = ch.dataset.advNew === 'auto' ? 'auto' : 'ask';
     updateModeUI();
   }));
   updateModeUI();
@@ -1644,7 +1809,7 @@ async function vSync(kind) {
         const urlInput = $('#m3u-url'); if (urlInput) urlInput.value = S.url;
         document.querySelectorAll('#sync-source .chip').forEach(x => x.classList.toggle('active', x.dataset.source === S.source));
       }
-      if (r.config.mode) { S.mode = r.config.mode === 'fresh' ? 'fresh' : 'update'; updateModeUI(); }
+      if (r.config.mode) { S.mode = ['fresh', 'advanced'].includes(r.config.mode) ? r.config.mode : 'update'; if (r.config.advanced) S.advanced = { keep_old_link: !!r.config.advanced.keep_old_link, new_items: r.config.advanced.new_items === 'auto' ? 'auto' : 'ask' }; updateModeUI(); }
       if (r.config.category_mode) { S.categoryMode = ['platform', 'genre'].includes(r.config.category_mode) ? r.config.category_mode : 'manual'; updateCategoryModeUI(); }
       if (r.config.adult_bouquet !== undefined) S.adultBouquet = r.config.adult_bouquet;
       $('#sync-bouquet').value = r.config.bouquet || $('#sync-bouquet').value;
@@ -1690,7 +1855,7 @@ async function vSync(kind) {
       const abSel3 = $('#sync-adult-bouquet');
       const sources = readSourcesUI().filter(s => s.url);
       if (!sources.length) { $('#sync-out').innerHTML = `<div class="msg show err">Informe o link da ${multiSource ? 'Fonte 1' : 'lista'} antes de sincronizar.</div>`; $('#sync-run').disabled = false; return; }
-      const r = await api('/api/sync/' + kind, { method: 'POST', body: JSON.stringify({ bouquet: $('#sync-bouquet').value, adult_bouquet: abSel3 ? abSel3.value : '', mappings, adult, selected, sources, source: sources[0].source, url: sources[0].url, mode: S.mode, category_mode: S.categoryMode }) });
+      const r = await api('/api/sync/' + kind, { method: 'POST', body: JSON.stringify({ bouquet: $('#sync-bouquet').value, adult_bouquet: abSel3 ? abSel3.value : '', mappings, adult, selected, sources, source: sources[0].source, url: sources[0].url, mode: S.mode, category_mode: S.categoryMode, advanced: S.advanced }) });
       if (r.status === 'blocked' || r.blocked_by_quantity_gate) {
         $('#sync-out').innerHTML = `<div class="verdict equal">${badge('bloqueado', 'warn')} Sem diferença de quantidade — nada foi alterado.</div>`;
         $('#sync-run').disabled = false;
@@ -2991,6 +3156,279 @@ async function vMoverCanais() {
   } catch (e) { /* sem job anterior */ }
 }
 
+/* ---------------- Organizar buquês ---------------- */
+async function vOrganizarBuques() {
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Ferramenta</span>
+    <h1>Organizar buquês</h1>
+    <p>Move canais de um buquê para outro em massa, do mesmo jeito do Mover canais. Escolha o buquê de origem, marque canais escolhidos, a categoria inteira ou tudo, escolha o buquê de destino e confira a prévia antes de aplicar. Link, nome e categoria do canal não mudam.</p></div>
+  <div class="tool-box"><h3>Origem, destino e modo</h3>
+    <p class="sub"><strong>Mover</strong> tira o canal do buquê de origem e coloca no destino — ideal para canal adulto que subiu no meio dos normais. <strong>Só adicionar</strong> coloca no destino e mantém onde ele já está. Quem já está no destino não duplica.</p>
+    <div class="cover-toolbar">
+      <label>Buquê de origem <select id="bq-source"><option value="0">Todos os canais</option></select></label>
+      <label>Buquê de destino <select id="bq-dest"><option value="">Escolha o destino…</option></select></label>
+      <label class="select-all"><input type="radio" name="bq-mode" value="move" checked> Mover</label>
+      <label class="select-all"><input type="radio" name="bq-mode" value="add"> Só adicionar</label>
+    </div>
+    <div id="bq-warn"></div>
+  </div>
+  <div class="tool-box" style="margin-top:14px"><h3>Canais por categoria</h3>
+    <div class="cover-toolbar">
+      <input class="search" id="bq-search" type="search" placeholder="Buscar categoria ou canal…">
+      <label class="select-all"><input type="checkbox" id="bq-all"> Selecionar tudo</label>
+      <button class="btn secondary" id="bq-clear">Limpar seleção</button>
+      <span class="cover-count" id="bq-count"></span>
+    </div>
+    <div id="bq-cats"><p class="sub">Lendo os buquês do XUI…</p></div>
+    <div class="actions">
+      <button class="btn secondary" id="bq-preview">Verificar prévia</button>
+      <button class="btn hidden" id="bq-apply">Aplicar</button>
+      <button class="btn secondary hidden" id="bq-abort">Abortar</button>
+    </div>
+    <div id="bq-out" style="margin-top:10px"></div>
+    <div class="progress-wrap" id="bq-progress" style="margin-top:12px"><div class="progress-track"><div class="progress-fill" id="bq-fill" style="width:0%"></div></div>
+    <div class="progress-meta" id="bq-meta"></div></div>
+    <div id="bq-report" style="margin-top:12px"></div>
+  </div>`;
+
+  let data = null;
+  let preview = null;
+  const sel = { all: false, cats: new Set(), channels: new Set(), excluded: new Set() };
+  const openCats = new Set();
+  const sourceId = () => Number($('#bq-source').value || 0);
+  const destId = () => Number($('#bq-dest').value || 0);
+  const mode = () => (document.querySelector('input[name="bq-mode"]:checked') || {}).value || 'move';
+  const bouquetName = id => (data.bouquets.find(b => b.id === id) || {}).name || ('Buquê ' + id);
+  const scoped = () => data.channels.filter(ch => !sourceId() || ch.bouquet_ids.includes(sourceId()));
+  const covered = ch => sel.all || sel.channels.has(ch.id) || ch.category_ids.some(c => sel.cats.has(c));
+  const isSelected = ch => covered(ch) && !sel.excluded.has(ch.id);
+  const selectedCount = () => scoped().filter(isSelected).length;
+
+  function warn() {
+    const el = $('#bq-warn');
+    if (mode() === 'move' && !sourceId()) {
+      el.innerHTML = '<div class="msg show warn">Origem <strong>Todos os canais</strong> no modo <strong>Mover</strong>: os canais selecionados saem de <strong>todos os outros buquês</strong> e ficam só no buquê de destino.</div>';
+    } else if (sourceId() && sourceId() === destId()) {
+      el.innerHTML = '<div class="msg show warn">O buquê de destino precisa ser diferente do buquê de origem.</div>';
+    } else el.innerHTML = '';
+  }
+
+  function invalidate() {
+    preview = null;
+    $('#bq-apply').classList.add('hidden');
+    $('#bq-out').innerHTML = '';
+    if (data) $('#bq-count').innerHTML = '<b>' + selectedCount() + '</b> de ' + scoped().length + ' canais selecionados';
+    $('#bq-all').checked = sel.all;
+    warn();
+  }
+
+  function channelRow(ch) {
+    const bqs = ch.bouquet_ids.length ? ch.bouquet_ids.map(bouquetName).join(', ') : 'sem buquê';
+    return '<label class="mv-channel"><input type="checkbox" data-bq-channel="' + ch.id + '"' + (isSelected(ch) ? ' checked' : '') + '><span class="nm">' + esc(ch.name) + '</span><span class="sv">' + esc(bqs) + '</span></label>';
+  }
+
+  function renderCats() {
+    const q = ($('#bq-search').value || '').trim().toLowerCase();
+    const scope = scoped();
+    const cats = data.categories
+      .map(c => ({ ...c, members: scope.filter(ch => ch.category_ids.includes(c.id)) }))
+      .filter(c => c.members.length)
+      .filter(c => !q || c.name.toLowerCase().includes(q)
+        || c.members.some(ch => ch.name.toLowerCase().includes(q)));
+    if (!cats.length) { $('#bq-cats').innerHTML = '<p class="sub">Nenhuma categoria ou canal encontrado nessa origem/busca.</p>'; return; }
+    $('#bq-cats').innerHTML = cats.map(c => {
+      const selectedInCat = c.members.filter(isSelected).length;
+      const allInCat = c.members.length > 0 && selectedInCat === c.members.length;
+      let channelsHtml = '';
+      if (openCats.has(c.id)) {
+        const visible = q && !c.name.toLowerCase().includes(q)
+          ? c.members.filter(ch => ch.name.toLowerCase().includes(q)) : c.members;
+        channelsHtml = '<div class="mv-channels">' + visible.slice(0, 500).map(channelRow).join('')
+          + (visible.length > 500 ? '<p class="sub">Mostrando 500 de ' + visible.length + ' canais — use a busca ou marque a categoria inteira.</p>' : '')
+          + '</div>';
+      }
+      return '<div class="mv-cat"><div class="mv-cat-head">'
+        + '<input type="checkbox" data-bq-cat="' + c.id + '"' + (allInCat ? ' checked' : '') + (selectedInCat > 0 && !allInCat ? ' data-indeterminate="1"' : '') + '>'
+        + '<div><div class="mv-cat-name">' + esc(c.name) + ' <span class="mv-cat-meta">(' + c.members.length + ' canais' + (selectedInCat ? ', ' + selectedInCat + ' selecionados' : '') + ')</span></div></div>'
+        + '<button class="btn secondary" data-bq-open="' + c.id + '">' + (openCats.has(c.id) ? 'Fechar' : 'Abrir canais') + '</button>'
+        + '</div>' + channelsHtml + '</div>';
+    }).join('');
+    document.querySelectorAll('[data-indeterminate]').forEach(el => { el.indeterminate = true; });
+    document.querySelectorAll('[data-bq-cat]').forEach(el => el.addEventListener('change', () => toggleCat(Number(el.dataset.bqCat), el.checked)));
+    document.querySelectorAll('[data-bq-open]').forEach(el => el.addEventListener('click', () => {
+      const id = Number(el.dataset.bqOpen);
+      if (openCats.has(id)) openCats.delete(id); else openCats.add(id);
+      renderCats();
+    }));
+    document.querySelectorAll('[data-bq-channel]').forEach(el => el.addEventListener('change', () => toggleChannel(Number(el.dataset.bqChannel), el.checked)));
+  }
+
+  function toggleCat(catId, checked) {
+    if (checked) {
+      sel.cats.add(catId);
+      scoped().filter(ch => ch.category_ids.includes(catId)).forEach(ch => sel.excluded.delete(ch.id));
+    } else {
+      if (sel.all) {
+        sel.all = false;
+        data.categories.forEach(c => { if (c.id !== catId) sel.cats.add(c.id); });
+      }
+      sel.cats.delete(catId);
+      scoped().filter(ch => ch.category_ids.includes(catId)).forEach(ch => sel.channels.delete(ch.id));
+    }
+    invalidate(); renderCats();
+  }
+
+  function toggleChannel(channelId, checked) {
+    const ch = data.channels.find(c => c.id === channelId);
+    if (checked) {
+      sel.excluded.delete(channelId);
+      if (!covered(ch)) sel.channels.add(channelId);
+    } else {
+      sel.channels.delete(channelId);
+      if (covered(ch)) sel.excluded.add(channelId);
+    }
+    invalidate(); renderCats();
+  }
+
+  function selectionPayload() {
+    return { all: sel.all, category_ids: [...sel.cats], channel_ids: [...sel.channels], excluded_channel_ids: [...sel.excluded] };
+  }
+  function payload() {
+    return { selection: selectionPayload(), source_id: sourceId(), destination_id: destId(), mode: mode() };
+  }
+
+  function renderJob(job) {
+    const s = JSON.parse(job.summary || '{}');
+    const tot = s.total || 0, done = s.processed || 0;
+    const pct = tot ? Math.round(done / tot * 100) : (job.status === 'running' ? 0 : 100);
+    $('#bq-progress').classList.add('show');
+    $('#bq-fill').style.width = pct + '%';
+    $('#bq-meta').innerHTML = '<span><b>' + done + '</b> / ' + tot + ' canais (' + pct + '%)</span><span><b>' + (s.changed || 0) + '</b> alterados</span><span><b>' + (s.skipped || 0) + '</b> já estavam como ficariam</span>';
+    if (job.status !== 'running') {
+      $('#bq-abort').classList.add('hidden');
+      $('#bq-apply').disabled = false;
+      const destName = (s.destination || {}).name || '';
+      $('#bq-report').innerHTML = (job.status === 'aborted' ? '<div class="msg show warn">Organizar buquês abortado — o que já foi alterado fica como está.</div>' : '')
+        + '<div class="msg show ' + (job.status === 'error' ? 'err' : 'ok') + '">Pronto: <b>' + (s.changed || 0) + '</b> canais alterados para o buquê <b>' + esc(destName) + '</b> (' + (s.added || 0) + ' entraram no destino, ' + (s.removed || 0) + ' saíram de outro buquê), <b>' + (s.skipped || 0) + '</b> já estavam como ficariam.</div>'
+        + '<div class="actions" style="margin-top:10px"><button class="btn secondary" id="bq-copy-report">Copiar relatório</button><span class="sub" id="bq-copy-out"></span></div>';
+      const cp = $('#bq-copy-report');
+      if (cp) cp.onclick = async () => {
+        try { await navigator.clipboard.writeText(s.report_text || ''); $('#bq-copy-out').textContent = 'Relatório copiado.'; }
+        catch (e) { $('#bq-copy-out').textContent = 'Não foi possível copiar automaticamente.'; }
+      };
+      loadOverview(false);
+    }
+  }
+
+  function pollJob(jobId) {
+    if (window._bqTimer) { clearInterval(window._bqTimer); window._bqTimer = null; }
+    $('#bq-abort').classList.remove('hidden');
+    $('#bq-abort').onclick = async () => {
+      if (!confirm('Abortar o organizar buquês? Os canais já alterados ficam como estão.')) return;
+      try { await api('/api/jobs/' + jobId + '/abort', { method: 'POST', body: '{}' }); $('#bq-out').innerHTML = '<p class="sub">Abortando…</p>'; }
+      catch (e) { $('#bq-out').innerHTML = '<div class="msg show err">' + esc(e.message) + '</div>'; }
+    };
+    let fails = 0;
+    const timer = setInterval(async () => {
+      try {
+        const job = await api('/api/jobs/' + jobId);
+        fails = 0;
+        renderJob(job);
+        if (job.status !== 'running') { clearInterval(timer); window._bqTimer = null; }
+      } catch (e) {
+        if (++fails >= 5) { clearInterval(timer); window._bqTimer = null; $('#bq-out').innerHTML = '<div class="msg show err">' + esc(e.message) + '</div>'; }
+      }
+    }, 2000);
+    window._bqTimer = timer;
+  }
+
+  async function loadOverview(resetSelection = true) {
+    try {
+      const keepSource = sourceId(), keepDest = destId();
+      data = await api('/api/tools/bouquet-organize/overview');
+      if (resetSelection) {
+        sel.all = false; sel.cats.clear(); sel.channels.clear(); sel.excluded.clear();
+      }
+      $('#bq-source').innerHTML = '<option value="0">Todos os canais (' + data.total_channels + ')</option>'
+        + data.bouquets.map(b => '<option value="' + b.id + '">' + esc(b.name) + ' (' + b.count + ' canais)</option>').join('');
+      $('#bq-dest').innerHTML = '<option value="">Escolha o destino…</option>'
+        + data.bouquets.map(b => '<option value="' + b.id + '">' + esc(b.name) + ' (' + b.count + ' canais)</option>').join('');
+      if (keepSource) $('#bq-source').value = String(keepSource);
+      if (keepDest) $('#bq-dest').value = String(keepDest);
+      invalidate(); renderCats();
+    } catch (e) {
+      $('#bq-cats').innerHTML = '<div class="msg show err">' + esc(e.message) + '</div>';
+    }
+  }
+
+  $('#bq-source').addEventListener('change', () => {
+    sel.all = false; sel.cats.clear(); sel.channels.clear(); sel.excluded.clear();
+    if (data) { invalidate(); renderCats(); }
+  });
+  $('#bq-dest').addEventListener('change', () => { if (data) invalidate(); });
+  document.querySelectorAll('input[name="bq-mode"]').forEach(el => el.addEventListener('change', () => { if (data) invalidate(); }));
+  $('#bq-search').addEventListener('input', () => { if (data) renderCats(); });
+  $('#bq-all').addEventListener('change', e => {
+    sel.all = e.target.checked;
+    if (sel.all) { sel.cats.clear(); sel.channels.clear(); sel.excluded.clear(); }
+    invalidate(); renderCats();
+  });
+  $('#bq-clear').onclick = () => {
+    sel.all = false; sel.cats.clear(); sel.channels.clear(); sel.excluded.clear();
+    invalidate(); renderCats();
+  };
+
+  $('#bq-preview').onclick = async () => {
+    preview = null;
+    $('#bq-apply').classList.add('hidden');
+    if (!destId()) { $('#bq-out').innerHTML = '<div class="msg show warn">Escolha o buquê de destino.</div>'; return; }
+    if (sourceId() && sourceId() === destId()) { $('#bq-out').innerHTML = '<div class="msg show warn">O buquê de destino precisa ser diferente do buquê de origem.</div>'; return; }
+    if (!selectedCount()) { $('#bq-out').innerHTML = '<div class="msg show warn">Selecione pelo menos um canal, uma categoria ou tudo.</div>'; return; }
+    $('#bq-out').innerHTML = '<p class="sub">Verificando…</p>';
+    try {
+      const r = await api('/api/tools/bouquet-organize/preview', { method: 'POST', body: JSON.stringify(payload()) });
+      preview = r;
+      $('#bq-out').innerHTML = '<div class="msg show warn"><b>' + r.total_selected + '</b> canais selecionados de <b>' + esc(r.source.name) + '</b> para <b>' + esc(r.destination.name) + '</b> (' + (r.mode === 'move' ? 'mover' : 'só adicionar') + '): <b>' + r.to_change + '</b> vão mudar, <b>' + r.already_in_destination + '</b> já estão no destino (não duplicam), <b>' + r.unchanged + '</b> já estão como ficariam e serão pulados.<br>'
+        + (r.removed_from.length ? 'Saem de: ' + r.removed_from.map(x => esc(x.name) + ': ' + x.count).join(' · ') + '.<br>' : '')
+        + 'Categorias: ' + r.categories.map(c => esc(c.name) + ' (' + c.count + ')').join(', ') + '.'
+        + (r.warning ? '<br><strong>' + esc(r.warning) + '</strong>' : '')
+        + '</div>'
+        + (r.examples.length ? '<p class="sub">Exemplos: ' + r.examples.map(esc).join(', ') + (r.total_selected > r.examples.length ? '…' : '') + '</p>' : '');
+      if (r.to_change > 0) $('#bq-apply').classList.remove('hidden');
+    } catch (e) { $('#bq-out').innerHTML = '<div class="msg show err">' + esc(e.message) + '</div>'; }
+  };
+
+  $('#bq-apply').onclick = async () => {
+    if (!preview || !preview.to_change) return;
+    const verb = preview.mode === 'move' ? 'Mover' : 'Adicionar';
+    if (!confirm(verb + ' ' + preview.to_change + ' canais de ' + preview.source.name + ' para ' + preview.destination.name + '? '
+      + preview.already_in_destination + ' já estão no destino e não duplicam. Link, nome e categoria não mudam.')) return;
+    $('#bq-apply').disabled = true;
+    $('#bq-out').innerHTML = '<p class="sub">Aplicando em lotes…</p>';
+    try {
+      const r = await api('/api/tools/bouquet-organize/start', { method: 'POST', body: JSON.stringify(payload()) });
+      preview = null;
+      $('#bq-apply').classList.add('hidden');
+      pollJob(r.job_id);
+    } catch (e) {
+      $('#bq-out').innerHTML = '<div class="msg show err">' + esc(e.message) + '</div>';
+      $('#bq-apply').disabled = false;
+    }
+  };
+
+  await loadOverview();
+  // Retoma organizar buquês em andamento ao abrir a tela.
+  try {
+    const r = await api('/api/jobs');
+    const job = (r.jobs || []).find(j => j.kind === 'bouquet-organize');
+    if (job && job.status === 'running') {
+      renderJob(job);
+      $('#bq-out').innerHTML = '<p class="sub">Organizar buquês em andamento — retomando o progresso…</p>';
+      pollJob(job.id);
+    }
+  } catch (e) { /* sem job anterior */ }
+}
+
 /* ---------------- Faxina do catálogo ---------------- */
 /* Varredura somente leitura que aponta duplicados prováveis, sem
    capa/capa quebrada, sem sinopse/nota/ano. Nada apaga sozinho:
@@ -3617,6 +4055,179 @@ async function vOrganizar() {
       const r = await api('/api/tools/categories/order', { method: 'POST', body: JSON.stringify({ kind: type, ids: order.map(c => c.id) }) });
       $('#org-out').innerHTML = `<div class="msg show ok">Ordem salva — ${r.updated} categorias de ${KIND_LABEL[type]} atualizadas no XUI One.</div>`;
     } catch (e) { $('#org-out').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  };
+}
+
+/* ---------------- Organizar canais ---------------- */
+/* Ferramenta: a ordem no aplicativo é a ordem dentro do buquê.
+   Escolhe buquê + categoria e organiza só os canais daquela
+   categoria: arrastar, botões subir/descer/topo/fim, ordem natural
+   (Premiere Clube, 1, 2... 10) ou A a Z. Salvar grava só aquele
+   trecho; as outras categorias ficam onde estavam. */
+async function vOrganizarCanais() {
+  let bouquets = [], categories = [], order = [], undo = null;
+  let bouquetId = null, categoryId = null, categoryName = '';
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Ferramenta</span>
+    <h1>Organizar canais</h1>
+    <p>A ordem dos canais no aplicativo do seu cliente é a ordem dentro do <strong>buquê</strong>. Escolha o buquê e a categoria, e organize só os canais dela — arrastando, com os botões ou de uma vez em <strong>ordem natural</strong> (Premiere Clube, 1, 2, 3... 10). As outras categorias ficam exatamente onde estavam.</p></div>
+  ${stepsHtml(['Escolha o buquê.', 'Escolha a categoria, por exemplo Premiere.', 'Arraste os canais ou use Ordem natural, e clique em Salvar ordem. Se não gostar, Desfazer volta a ordem anterior.'])}
+  <div class="panel"><h3>Buquê e categoria</h3>
+    <div class="form-grid">
+      <div class="field"><label>Buquê</label><select id="oc-bouquet"><option value="">Carregando buquês…</option></select></div>
+      <div class="field"><label>Categoria</label><select id="oc-category" disabled><option value="">Escolha o buquê primeiro</option></select></div>
+    </div>
+    <div id="oc-tools" hidden style="margin-top:14px">
+      <div class="actions" style="margin:0 0 12px">
+        <button class="btn secondary small" id="oc-natural">Ordem natural</button>
+        <button class="btn secondary small" id="oc-az">A a Z</button>
+        <button class="btn primary small" id="oc-save">Salvar ordem</button>
+        <button class="btn secondary small" id="oc-undo" hidden>Desfazer última organização</button>
+      </div>
+      <div class="order-list" id="oc-list"></div>
+    </div>
+    <div id="oc-out" style="margin-top:12px"></div>
+    <div id="oc-empty" style="margin-top:14px"><div class="empty">Escolha o buquê e a categoria para ver os canais dela na ordem atual.</div></div>
+  </div>`;
+
+  const out = html => { $('#oc-out').innerHTML = html; };
+  function renderUndo() {
+    const btn = $('#oc-undo');
+    btn.hidden = !undo;
+    if (undo) btn.textContent = `Desfazer última organização (${undo.category_name || 'categoria'} · ${undo.bouquet_name}${undo.at ? ' · ' + undo.at : ''})`;
+  }
+  function move(from, to) {
+    if (to < 0 || to >= order.length || from === to) return;
+    const [moved] = order.splice(from, 1);
+    order.splice(to, 0, moved);
+    renderList();
+  }
+  function renderList() {
+    const el = $('#oc-list');
+    el.innerHTML = order.map((c, i) => `<div class="order-row" draggable="true" data-idx="${i}">
+      <span class="order-handle" title="Arraste para mover">≡</span>
+      <span class="order-pos">${i + 1}</span>
+      <div class="order-name"><div class="title">${esc(c.name)}</div></div>
+      <span class="order-moves">
+        <button type="button" data-move="top" title="Mover para o topo" ${i === 0 ? 'disabled' : ''}>⤒</button>
+        <button type="button" data-move="up" title="Subir" ${i === 0 ? 'disabled' : ''}>↑</button>
+        <button type="button" data-move="down" title="Descer" ${i === order.length - 1 ? 'disabled' : ''}>↓</button>
+        <button type="button" data-move="bottom" title="Mover para o fim" ${i === order.length - 1 ? 'disabled' : ''}>⤓</button>
+      </span></div>`).join('') || '<div class="empty">Nenhum canal dessa categoria nesse buquê.</div>';
+    el.querySelectorAll('.order-row').forEach(row => {
+      const idx = +row.dataset.idx;
+      row.querySelectorAll('[data-move]').forEach(btn => btn.addEventListener('click', () => {
+        const m = btn.dataset.move;
+        move(idx, m === 'top' ? 0 : m === 'bottom' ? order.length - 1 : m === 'up' ? idx - 1 : idx + 1);
+      }));
+      row.addEventListener('dragstart', e => {
+        e.dataTransfer.setData('text/plain', row.dataset.idx);
+        e.dataTransfer.effectAllowed = 'move';
+        row.classList.add('dragging');
+      });
+      row.addEventListener('dragend', () => row.classList.remove('dragging'));
+      row.addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; row.classList.add('drop-before'); });
+      row.addEventListener('dragleave', () => row.classList.remove('drop-before'));
+      row.addEventListener('drop', e => {
+        e.preventDefault();
+        row.classList.remove('drop-before');
+        const from = +e.dataTransfer.getData('text/plain');
+        if (!isNaN(from)) move(from, idx);
+      });
+    });
+  }
+  function naturalKey(name) {
+    const norm = String(name || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
+    const key = [];
+    norm.split(/(\d+)/).filter(Boolean).forEach(p => {
+      if (/^\d+$/.test(p)) key.push([1, +p, '']);
+      else p.split(/\s+/).filter(Boolean).forEach(w => key.push([0, 0, w]));
+    });
+    return key;
+  }
+  function compareNatural(a, b) {
+    const ka = naturalKey(a.name), kb = naturalKey(b.name);
+    for (let i = 0; i < Math.max(ka.length, kb.length); i++) {
+      if (!ka[i]) return -1;
+      if (!kb[i]) return 1;
+      if (ka[i][0] !== kb[i][0]) return ka[i][0] - kb[i][0];
+      if (ka[i][1] !== kb[i][1]) return ka[i][1] - kb[i][1];
+      const c = ka[i][2].localeCompare(kb[i][2], 'pt-BR');
+      if (c) return c;
+    }
+    return a.id - b.id;
+  }
+  async function loadCategories() {
+    const sel = $('#oc-category');
+    sel.disabled = true;
+    sel.innerHTML = '<option value="">Carregando categorias…</option>';
+    try {
+      const r = await api('/api/tools/organize-channels/channels?bouquet_id=' + bouquetId);
+      categories = r.categories || [];
+      sel.innerHTML = '<option value="">Escolha a categoria</option>' +
+        categories.map(c => `<option value="${c.id}">${esc(c.name)} (${c.count})</option>`).join('');
+      sel.disabled = false;
+    } catch (e) { out(`<div class="msg show err">${esc(e.message)}</div>`); }
+  }
+  async function loadChannels() {
+    $('#oc-empty').hidden = true;
+    $('#oc-tools').hidden = false;
+    $('#oc-list').innerHTML = '<p class="sub">Carregando canais…</p>';
+    out('');
+    try {
+      const r = await api(`/api/tools/organize-channels/channels?bouquet_id=${bouquetId}&category_id=${categoryId}`);
+      order = r.channels || [];
+      renderList();
+    } catch (e) { $('#oc-list').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
+  }
+  try {
+    const r = await api('/api/tools/organize-channels/overview');
+    bouquets = r.bouquets || [];
+    undo = r.undo || null;
+    renderUndo();
+    $('#oc-bouquet').innerHTML = '<option value="">Escolha o buquê</option>' +
+      bouquets.map(b => `<option value="${b.id}">${esc(b.name)} (${b.count} canais)</option>`).join('');
+  } catch (e) {
+    $('#oc-bouquet').innerHTML = '<option value="">Não foi possível ler os buquês</option>';
+    out(`<div class="msg show err">${esc(e.message)}</div>`);
+  }
+  $('#oc-bouquet').onchange = e => {
+    bouquetId = e.target.value ? +e.target.value : null;
+    categoryId = null;
+    $('#oc-tools').hidden = true;
+    $('#oc-empty').hidden = false;
+    if (bouquetId) loadCategories();
+  };
+  $('#oc-category').onchange = e => {
+    categoryId = e.target.value === '' ? null : +e.target.value;
+    const cat = categories.find(c => c.id === categoryId);
+    categoryName = cat ? cat.name : '';
+    if (categoryId !== null) loadChannels();
+  };
+  $('#oc-natural').onclick = () => { order.sort(compareNatural); renderList(); };
+  $('#oc-az').onclick = () => { order.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase(), 'pt-BR')); renderList(); };
+  $('#oc-save').onclick = async () => {
+    if (bouquetId === null || categoryId === null || !order.length) return;
+    out('<p class="sub">Salvando ordem…</p>');
+    try {
+      const r = await api('/api/tools/organize-channels/order', { method: 'POST', body: JSON.stringify({ bouquet_id: bouquetId, category_id: categoryId, category_name: categoryName, ids: order.map(c => c.id) }) });
+      undo = r.undo || undo;
+      renderUndo();
+      out(r.changed
+        ? `<div class="msg show ok">Ordem salva no buquê — ${r.changed} canais mudaram de posição. Confira no aplicativo; se não gostar, use Desfazer.</div>`
+        : '<div class="msg show ok">A ordem já estava assim; nada foi alterado.</div>');
+    } catch (e) { out(`<div class="msg show err">${esc(e.message)}</div>`); }
+  };
+  $('#oc-undo').onclick = async () => {
+    if (!confirm('Desfazer a última organização e voltar a ordem anterior do buquê?')) return;
+    out('<p class="sub">Desfazendo…</p>');
+    try {
+      const r = await api('/api/tools/organize-channels/undo', { method: 'POST', body: '{}' });
+      undo = null;
+      renderUndo();
+      out(`<div class="msg show ok">Organização desfeita — o buquê ${esc(r.bouquet_name)} voltou à ordem anterior.</div>`);
+      if (categoryId !== null) loadChannels();
+    } catch (e) { out(`<div class="msg show err">${esc(e.message)}</div>`); }
   };
 }
 

@@ -329,6 +329,31 @@ class TenantDB:
                 return None
             return row.panel_id
 
+    def code_status(self, code):
+        """Estado de um código DESTE painel para a tela Conexão
+        ficar "aguardando conexão" e atualizar sozinha quando o
+        cliente rodar o comando no SSH, sem refresh manual.
+        waiting (gerado, ainda não usado) | connected (redeem
+        feito) | expired (passou da validade sem usar) | unknown
+        (não existe ou é de outro painel — isolamento: código de
+        outro cliente aqui é indistinguível de inexistente)."""
+        with models.session() as s:
+            row = s.get(ConnectCode, code)
+            if not row or row.panel_id != self.panel_id:
+                return {"state": "unknown", "expires_at": None,
+                        "seconds_remaining": 0}
+            remaining = int((row.expires_at - utcnow_dt())
+                            .total_seconds())
+            if row.used:
+                state = "connected"
+            elif remaining <= 0:
+                state = "expired"
+            else:
+                state = "waiting"
+            return {"state": state,
+                    "expires_at": _iso(row.expires_at),
+                    "seconds_remaining": max(0, remaining)}
+
     def redeem_code(self, code):
         """Consome o código e devolve o panel_id dono dele (ou None).
         O código é único e de uso único: é ele que identifica o painel
