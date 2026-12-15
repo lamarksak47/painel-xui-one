@@ -137,6 +137,7 @@ def tick(now: datetime | None = None):
             panel_api._maybe_start_jogos_auto(now)
             panel_api._maybe_start_canal_jogos_auto(now)
             panel_api._maybe_start_backup_auto(now)
+            panel_api._maybe_start_requests_auto(now)
             panel_api._maybe_start_monitor(now)
             panel_api._maybe_start_server_alerts(now)
             panel_api._maybe_sample_audience(now)

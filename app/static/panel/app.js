@@ -149,7 +149,7 @@ function show(view) {
   // dados preenchem em seguida, em vez de ficar parada na tela antiga
   // enquanto o servidor responde.
   main.innerHTML = '<div class="panel"><p class="sub">Carregando…</p></div>';
-  ({ conexao: vConexao, servidores: vServidores, filmes: () => vSync('movie'), series: () => vSync('series'), canais: () => vSync('channel'), montar: vMontar, epg: vEpg, tmdb: vTmdb, links: vLinks, linkcheck: vLinkCheck, monitor: vMonitor, serveralerts: vServerAlerts, audience: vAudience, sourcequality: vSourceQuality, credenciais: vCredenciais, capas: vCapas, organizar: vOrganizar, organizecanais: vOrganizarCanais, movercanais: vMoverCanais, organizarbuques: vOrganizarBuques, jogos: vJogos, canaljogos: vCanalJogos, renomear: vRenomear, backup: vBackup, backuptelegram: vBackupTelegram, linhas: vLinhas, faxina: vFaxina, log: vLog, relatorio: vRelatorio }[view])();
+  ({ conexao: vConexao, servidores: vServidores, filmes: () => vSync('movie'), series: () => vSync('series'), canais: () => vSync('channel'), montar: vMontar, epg: vEpg, tmdb: vTmdb, links: vLinks, linkcheck: vLinkCheck, monitor: vMonitor, serveralerts: vServerAlerts, audience: vAudience, sourcequality: vSourceQuality, credenciais: vCredenciais, capas: vCapas, organizar: vOrganizar, organizecanais: vOrganizarCanais, movercanais: vMoverCanais, organizarbuques: vOrganizarBuques, jogos: vJogos, canaljogos: vCanalJogos, renomear: vRenomear, backup: vBackup, backuptelegram: vBackupTelegram, linhas: vLinhas, faxina: vFaxina, pedidos: vPedidos, log: vLog, relatorio: vRelatorio }[view])();
 }
 
 function stepsHtml(items) {
@@ -4058,23 +4058,56 @@ async function vOrganizar() {
   };
 }
 
-/* ---------------- Organizar canais ---------------- */
+/* ---------------- Organizar itens ---------------- */
 /* Ferramenta: a ordem no aplicativo é a ordem dentro do buquê.
-   Escolhe buquê + categoria e organiza só os canais daquela
-   categoria: arrastar, botões subir/descer/topo/fim, ordem natural
-   (Premiere Clube, 1, 2... 10) ou A a Z. Salvar grava só aquele
-   trecho; as outras categorias ficam onde estavam. */
+   Passo 1 escolhe o tipo (Canais, Filmes ou Séries); só depois
+   aparecem buquê e categoria daquele tipo. Organiza só os itens
+   daquela categoria: arrastar, botões subir/descer/topo/fim, ordem
+   natural (Premiere Clube, 1, 2... 10) ou A a Z. Salvar grava só
+   aquele trecho; as outras categorias ficam onde estavam. */
 async function vOrganizarCanais() {
-  let bouquets = [], categories = [], order = [], undo = null;
+  const KIND_LABEL = { channel: 'Canais', movie: 'Filmes', series: 'Séries' };
+  const KIND_SINGULAR = { channel: 'canal', movie: 'filme', series: 'série' };
+  const KIND_PLURAL = { channel: 'canais', movie: 'filmes', series: 'séries' };
+  let type = null, bouquets = [], categories = [], order = [], undo = null;
   let bouquetId = null, categoryId = null, categoryName = '';
+  let tab = 'move', moveCategories = [], moveUndo = null, movePreview = null;
   main.innerHTML = `
   <div class="view-head"><span class="badge">Ferramenta</span>
-    <h1>Organizar canais</h1>
-    <p>A ordem dos canais no aplicativo do seu cliente é a ordem dentro do <strong>buquê</strong>. Escolha o buquê e a categoria, e organize só os canais dela — arrastando, com os botões ou de uma vez em <strong>ordem natural</strong> (Premiere Clube, 1, 2, 3... 10). As outras categorias ficam exatamente onde estavam.</p></div>
-  ${stepsHtml(['Escolha o buquê.', 'Escolha a categoria, por exemplo Premiere.', 'Arraste os canais ou use Ordem natural, e clique em Salvar ordem. Se não gostar, Desfazer volta a ordem anterior.'])}
-  <div class="panel"><h3>Buquê e categoria</h3>
+    <h1>Organizar itens</h1>
+    <p>Escolha o tipo e o buquê, marque as categorias e deixe os itens delas <strong>só naquele buquê</strong>: eles entram no selecionado e saem de todos os outros buquês daquele tipo. Na aba Organizar ordem, você arruma a sequência dos itens de uma categoria dentro do buquê, que é a ordem que o cliente vê no aplicativo.</p></div>
+  ${stepsHtml(['Escolha o tipo: Canais, Filmes ou Séries.', 'Escolha o buquê de destino e marque as categorias embaixo.', 'Confira a prévia das entradas e das saídas dos outros buquês e clique em Aplicar. Se não gostar, Desfazer restaura todos os buquês afetados.'])}
+  <div class="panel"><h3>Passo 1 — Escolha o tipo</h3>
+  <div class="chips" id="oc-types">${Object.keys(KIND_LABEL).map(k => `<button type="button" class="chip" data-type="${k}">${KIND_LABEL[k]}</button>`).join('')}</div>
+  <div id="oc-rest" hidden style="margin-top:18px">
+    <h3 id="oc-step2">Passo 2 — Buquê de destino</h3>
     <div class="form-grid">
       <div class="field"><label>Buquê</label><select id="oc-bouquet"><option value="">Carregando buquês…</option></select></div>
+    </div>
+    <div class="chips" id="oc-tabs" style="margin-top:14px">
+      <button type="button" class="chip active" data-tab="move">Deixar só neste buquê</button>
+      <button type="button" class="chip" data-tab="order">Organizar ordem</button>
+    </div>
+    <div id="oc-move" hidden style="margin-top:14px">
+      <h3>Passo 3 — Marque as categorias</h3>
+      <p class="sub" id="oc-move-hint">Exclusivo: os itens das categorias marcadas entram no buquê escolhido e saem de todos os outros buquês deste tipo. Quem já está no buquê não duplica nem muda de posição.</p>
+      <div class="form-grid">
+        <div class="field"><label>Buscar categoria</label><input id="oc-move-search" type="search" placeholder="Digite para filtrar"></div>
+      </div>
+      <div class="actions" style="margin:10px 0">
+        <button class="btn secondary small" id="oc-move-all">Marcar todas</button>
+        <button class="btn secondary small" id="oc-move-none">Desmarcar todas</button>
+      </div>
+      <div class="check-grid" id="oc-move-cats"></div>
+      <div class="actions" style="margin-top:10px">
+        <button class="btn secondary small" id="oc-move-preview">Gerar prévia</button>
+        <button class="btn primary small" id="oc-move-apply" disabled>Aplicar</button>
+        <button class="btn secondary small" id="oc-move-undo" hidden>Desfazer última aplicação</button>
+      </div>
+      <div id="oc-move-out" style="margin-top:12px"></div>
+    </div>
+    <div id="oc-order" hidden style="margin-top:14px">
+    <div class="form-grid">
       <div class="field"><label>Categoria</label><select id="oc-category" disabled><option value="">Escolha o buquê primeiro</option></select></div>
     </div>
     <div id="oc-tools" hidden style="margin-top:14px">
@@ -4086,15 +4119,57 @@ async function vOrganizarCanais() {
       </div>
       <div class="order-list" id="oc-list"></div>
     </div>
+    </div>
     <div id="oc-out" style="margin-top:12px"></div>
-    <div id="oc-empty" style="margin-top:14px"><div class="empty">Escolha o buquê e a categoria para ver os canais dela na ordem atual.</div></div>
-  </div>`;
+    <div id="oc-empty" style="margin-top:14px"><div class="empty">Escolha o buquê para ver as categorias.</div></div>
+  </div>
+  <div id="oc-type-empty" style="margin-top:14px"><div class="empty">Escolha o tipo para ver os buquês e as categorias dele.</div></div></div>`;
 
   const out = html => { $('#oc-out').innerHTML = html; };
   function renderUndo() {
     const btn = $('#oc-undo');
     btn.hidden = !undo;
     if (undo) btn.textContent = `Desfazer última organização (${undo.category_name || 'categoria'} · ${undo.bouquet_name}${undo.at ? ' · ' + undo.at : ''})`;
+  }
+  const moveOut = html => { $('#oc-move-out').innerHTML = html; };
+  function renderMoveUndo() {
+    const btn = $('#oc-move-undo');
+    btn.hidden = !moveUndo;
+    if (moveUndo) btn.textContent = `Desfazer última aplicação (${moveUndo.bouquet_name}${moveUndo.at ? ' · ' + moveUndo.at : ''})`;
+  }
+  function renderTabs() {
+    document.querySelectorAll('#oc-tabs .chip').forEach(x =>
+      x.classList.toggle('active', x.dataset.tab === tab));
+    $('#oc-move').hidden = !(tab === 'move' && bouquetId);
+    $('#oc-order').hidden = !(tab === 'order' && bouquetId);
+    $('#oc-empty').hidden = !!bouquetId;
+  }
+  function markedMoveCategories() {
+    return [...document.querySelectorAll('.oc-move-cat:checked')]
+      .map(x => +x.value);
+  }
+  function renderMoveCategories() {
+    const q = ($('#oc-move-search').value || '').toLowerCase();
+    const checked = new Set(markedMoveCategories());
+    $('#oc-move-cats').innerHTML = moveCategories
+      .filter(c => !q || c.name.toLowerCase().includes(q))
+      .map(c => `<label class="check-item"><input type="checkbox" class="oc-move-cat" value="${c.id}" ${checked.has(c.id) ? 'checked' : ''}> ${esc(c.name)} <span class="sub">(${c.total} ${KIND_PLURAL[type]}, ${c.in_bouquet} já no buquê)</span></label>`)
+      .join('') || '<span class="sub">Nenhuma categoria encontrada.</span>';
+    document.querySelectorAll('.oc-move-cat').forEach(x =>
+      x.addEventListener('change', () => {
+        movePreview = null; $('#oc-move-apply').disabled = true;
+      }));
+  }
+  async function loadMoveCategories() {
+    $('#oc-move-cats').innerHTML = '<p class="sub">Carregando categorias…</p>';
+    moveOut('');
+    try {
+      const r = await api(`/api/tools/organize-channels/bouquet-categories?kind=${type}&bouquet_id=${bouquetId}`);
+      moveCategories = r.categories || [];
+      moveUndo = r.move_undo || null;
+      renderMoveUndo();
+      renderMoveCategories();
+    } catch (e) { moveOut(`<div class="msg show err">${esc(e.message)}</div>`); }
   }
   function move(from, to) {
     if (to < 0 || to >= order.length || from === to) return;
@@ -4113,7 +4188,7 @@ async function vOrganizarCanais() {
         <button type="button" data-move="up" title="Subir" ${i === 0 ? 'disabled' : ''}>↑</button>
         <button type="button" data-move="down" title="Descer" ${i === order.length - 1 ? 'disabled' : ''}>↓</button>
         <button type="button" data-move="bottom" title="Mover para o fim" ${i === order.length - 1 ? 'disabled' : ''}>⤓</button>
-      </span></div>`).join('') || '<div class="empty">Nenhum canal dessa categoria nesse buquê.</div>';
+      </span></div>`).join('') || `<div class="empty">Nenhum ${KIND_SINGULAR[type]} dessa categoria nesse buquê.</div>`;
     el.querySelectorAll('.order-row').forEach(row => {
       const idx = +row.dataset.idx;
       row.querySelectorAll('[data-move]').forEach(btn => btn.addEventListener('click', () => {
@@ -4162,71 +4237,144 @@ async function vOrganizarCanais() {
     sel.disabled = true;
     sel.innerHTML = '<option value="">Carregando categorias…</option>';
     try {
-      const r = await api('/api/tools/organize-channels/channels?bouquet_id=' + bouquetId);
+      const r = await api(`/api/tools/organize-channels/channels?kind=${type}&bouquet_id=${bouquetId}`);
       categories = r.categories || [];
       sel.innerHTML = '<option value="">Escolha a categoria</option>' +
         categories.map(c => `<option value="${c.id}">${esc(c.name)} (${c.count})</option>`).join('');
       sel.disabled = false;
     } catch (e) { out(`<div class="msg show err">${esc(e.message)}</div>`); }
   }
-  async function loadChannels() {
+  async function loadItems() {
     $('#oc-empty').hidden = true;
     $('#oc-tools').hidden = false;
-    $('#oc-list').innerHTML = '<p class="sub">Carregando canais…</p>';
+    $('#oc-list').innerHTML = `<p class="sub">Carregando ${KIND_PLURAL[type]}…</p>`;
     out('');
     try {
-      const r = await api(`/api/tools/organize-channels/channels?bouquet_id=${bouquetId}&category_id=${categoryId}`);
-      order = r.channels || [];
+      const r = await api(`/api/tools/organize-channels/channels?kind=${type}&bouquet_id=${bouquetId}&category_id=${categoryId}`);
+      order = r.items || r.channels || [];
+      undo = r.undo || null;
+      renderUndo();
       renderList();
     } catch (e) { $('#oc-list').innerHTML = `<div class="msg show err">${esc(e.message)}</div>`; }
   }
-  try {
-    const r = await api('/api/tools/organize-channels/overview');
-    bouquets = r.bouquets || [];
-    undo = r.undo || null;
-    renderUndo();
-    $('#oc-bouquet').innerHTML = '<option value="">Escolha o buquê</option>' +
-      bouquets.map(b => `<option value="${b.id}">${esc(b.name)} (${b.count} canais)</option>`).join('');
-  } catch (e) {
-    $('#oc-bouquet').innerHTML = '<option value="">Não foi possível ler os buquês</option>';
-    out(`<div class="msg show err">${esc(e.message)}</div>`);
-  }
-  $('#oc-bouquet').onchange = e => {
-    bouquetId = e.target.value ? +e.target.value : null;
-    categoryId = null;
+  async function loadType(t) {
+    type = t;
+    bouquetId = null; categoryId = null; categoryName = '';
+    categories = []; order = []; undo = null;
+    moveCategories = []; moveUndo = null; movePreview = null;
+    renderUndo(); renderMoveUndo();
+    $('#oc-type-empty').hidden = true;
+    $('#oc-rest').hidden = false;
+    $('#oc-step2').textContent = `Passo 2 — Buquê de destino dos ${KIND_LABEL[type].toLowerCase()}`;
+    renderTabs();
     $('#oc-tools').hidden = true;
     $('#oc-empty').hidden = false;
-    if (bouquetId) loadCategories();
+    $('#oc-empty').innerHTML = `<div class="empty">Escolha o buquê para ver as categorias de ${KIND_PLURAL[type]}.</div>`;
+    $('#oc-category').disabled = true;
+    $('#oc-category').innerHTML = '<option value="">Escolha o buquê primeiro</option>';
+    $('#oc-bouquet').innerHTML = '<option value="">Carregando buquês…</option>';
+    out('');
+    try {
+      const r = await api('/api/tools/organize-channels/overview?kind=' + type);
+      bouquets = r.bouquets || [];
+      $('#oc-bouquet').innerHTML = '<option value="">Escolha o buquê</option>' +
+        bouquets.map(b => `<option value="${b.id}">${esc(b.name)} (${b.count} ${KIND_PLURAL[type]})</option>`).join('');
+    } catch (e) {
+      $('#oc-bouquet').innerHTML = '<option value="">Não foi possível ler os buquês</option>';
+      out(`<div class="msg show err">${esc(e.message)}</div>`);
+    }
+  }
+  document.querySelectorAll('#oc-types .chip').forEach(ch => ch.addEventListener('click', () => {
+    document.querySelectorAll('#oc-types .chip').forEach(x => x.classList.remove('active'));
+    ch.classList.add('active');
+    loadType(ch.dataset.type);
+  }));
+  $('#oc-bouquet').onchange = e => {
+    bouquetId = e.target.value ? +e.target.value : null;
+    categoryId = null; categoryName = ''; undo = null;
+    movePreview = null; $('#oc-move-apply').disabled = true;
+    renderUndo();
+    $('#oc-tools').hidden = true;
+    renderTabs();
+    if (bouquetId) { loadCategories(); loadMoveCategories(); }
+  };
+  document.querySelectorAll('#oc-tabs .chip').forEach(ch =>
+    ch.addEventListener('click', () => { tab = ch.dataset.tab; renderTabs(); }));
+  $('#oc-move-search').addEventListener('input', renderMoveCategories);
+  $('#oc-move-all').onclick = () => {
+    document.querySelectorAll('.oc-move-cat').forEach(x => x.checked = true);
+    movePreview = null; $('#oc-move-apply').disabled = true;
+  };
+  $('#oc-move-none').onclick = () => {
+    document.querySelectorAll('.oc-move-cat').forEach(x => x.checked = false);
+    movePreview = null; $('#oc-move-apply').disabled = true;
+  };
+  $('#oc-move-preview').onclick = async () => {
+    const cats = markedMoveCategories();
+    if (!cats.length) {
+      moveOut('<div class="msg show warn">Marque ao menos uma categoria.</div>'); return;
+    }
+    moveOut('<p class="sub">Gerando prévia…</p>');
+    try {
+      movePreview = await api('/api/tools/organize-channels/move-preview', { method: 'POST', body: JSON.stringify({ kind: type, bouquet_id: bouquetId, category_ids: cats }) });
+      $('#oc-move-apply').disabled = !(movePreview.entering || movePreview.leaving_total);
+      const leaving = (movePreview.leaving_by_bouquet || []).map(b => `${b.count} saem de ${esc(b.name)}`).join('; ');
+      moveOut(`<div class="msg show ${movePreview.leaving_total ? 'warn' : 'ok'}">Prévia exclusiva: ${movePreview.entering} ${KIND_PLURAL[type]} entram no buquê ${esc(movePreview.bouquet.name)}; ${movePreview.already_exclusive} já estavam só nele${leaving ? `; ${leaving}` : '; nenhum sai de outro buquê'}. O buquê fica com ${movePreview.total_after} ${KIND_PLURAL[type]}. Nada foi alterado ainda.</div>`);
+    } catch (e) { moveOut(`<div class="msg show err">${esc(e.message)}</div>`); }
+  };
+  $('#oc-move-apply').onclick = async () => {
+    if (!movePreview) return;
+    moveOut('<p class="sub">Aplicando…</p>');
+    try {
+      const r = await api('/api/tools/organize-channels/move-apply', { method: 'POST', body: JSON.stringify({ kind: type, bouquet_id: bouquetId, category_ids: markedMoveCategories() }) });
+      moveUndo = r.move_undo || moveUndo;
+      renderMoveUndo();
+      movePreview = null; $('#oc-move-apply').disabled = true;
+      moveOut(`<div class="msg show ok">Pronto: ${r.added} ${KIND_PLURAL[type]} entraram no buquê ${esc(r.bouquet_name)}, ${r.leaving_total || 0} saíram de outros buquês. Agora os itens marcados estão só nele. Confira no aplicativo; se não gostar, use Desfazer última aplicação.</div>`);
+      loadMoveCategories(); loadCategories();
+    } catch (e) { moveOut(`<div class="msg show err">${esc(e.message)}</div>`); }
+  };
+  $('#oc-move-undo').onclick = async () => {
+    if (!confirm('Desfazer a última aplicação e restaurar todos os buquês afetados como estavam antes dela?')) return;
+    moveOut('<p class="sub">Desfazendo…</p>');
+    try {
+      const r = await api('/api/tools/organize-channels/move-undo', { method: 'POST', body: JSON.stringify({ kind: type, bouquet_id: bouquetId }) });
+      moveUndo = null; renderMoveUndo();
+      moveOut(`<div class="msg show ok">Aplicação desfeita — todos os buquês afetados voltaram como estavam.</div>`);
+      loadMoveCategories(); loadCategories();
+    } catch (e) { moveOut(`<div class="msg show err">${esc(e.message)}</div>`); }
   };
   $('#oc-category').onchange = e => {
     categoryId = e.target.value === '' ? null : +e.target.value;
     const cat = categories.find(c => c.id === categoryId);
     categoryName = cat ? cat.name : '';
-    if (categoryId !== null) loadChannels();
+    undo = null;
+    renderUndo();
+    if (categoryId !== null) loadItems();
   };
   $('#oc-natural').onclick = () => { order.sort(compareNatural); renderList(); };
   $('#oc-az').onclick = () => { order.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase(), 'pt-BR')); renderList(); };
   $('#oc-save').onclick = async () => {
-    if (bouquetId === null || categoryId === null || !order.length) return;
+    if (!type || bouquetId === null || categoryId === null || !order.length) return;
     out('<p class="sub">Salvando ordem…</p>');
     try {
-      const r = await api('/api/tools/organize-channels/order', { method: 'POST', body: JSON.stringify({ bouquet_id: bouquetId, category_id: categoryId, category_name: categoryName, ids: order.map(c => c.id) }) });
+      const r = await api('/api/tools/organize-channels/order', { method: 'POST', body: JSON.stringify({ kind: type, bouquet_id: bouquetId, category_id: categoryId, category_name: categoryName, ids: order.map(c => c.id) }) });
       undo = r.undo || undo;
       renderUndo();
       out(r.changed
-        ? `<div class="msg show ok">Ordem salva no buquê — ${r.changed} canais mudaram de posição. Confira no aplicativo; se não gostar, use Desfazer.</div>`
+        ? `<div class="msg show ok">Ordem salva no buquê — ${r.changed} ${KIND_PLURAL[type]} mudaram de posição. Confira no aplicativo; se não gostar, use Desfazer.</div>`
         : '<div class="msg show ok">A ordem já estava assim; nada foi alterado.</div>');
     } catch (e) { out(`<div class="msg show err">${esc(e.message)}</div>`); }
   };
   $('#oc-undo').onclick = async () => {
-    if (!confirm('Desfazer a última organização e voltar a ordem anterior do buquê?')) return;
+    if (!confirm('Desfazer a última organização desse tipo, buquê e categoria e voltar a ordem anterior?')) return;
     out('<p class="sub">Desfazendo…</p>');
     try {
-      const r = await api('/api/tools/organize-channels/undo', { method: 'POST', body: '{}' });
+      const r = await api('/api/tools/organize-channels/undo', { method: 'POST', body: JSON.stringify({ kind: type, bouquet_id: bouquetId, category_id: categoryId }) });
       undo = null;
       renderUndo();
       out(`<div class="msg show ok">Organização desfeita — o buquê ${esc(r.bouquet_name)} voltou à ordem anterior.</div>`);
-      if (categoryId !== null) loadChannels();
+      if (categoryId !== null) loadItems();
     } catch (e) { out(`<div class="msg show err">${esc(e.message)}</div>`); }
   };
 }
@@ -5034,3 +5182,173 @@ $('#news-read-all').addEventListener('click', async () => {
     await loadNews();
   } catch { /* tenta de novo ao abrir */ }
 });
+
+/* ---------------- Pedidos ---------------- */
+async function vPedidos() {
+  let data, bouquets = [];
+  try {
+    [data, bouquets] = await Promise.all([
+      api('/api/tools/requests'),
+      api('/api/bouquets').then(r => r.bouquets || []).catch(() => []),
+    ]);
+  } catch (e) {
+    main.innerHTML = `<div class="panel"><div class="msg show err">${esc(e.message)}</div></div>`;
+    return;
+  }
+  const cfg = data.config || {};
+  const fmtDate = iso => iso ? new Date(iso).toLocaleString('pt-BR') : 'nunca';
+  const statusLabel = {
+    exists: 'Já tinha', added: 'Adicionado', waiting: 'Em espera',
+    processing: 'Processando', error: 'Erro ao adicionar',
+  };
+  const kindLabel = k => k === 'series' ? 'Série' : k === 'movie' ? 'Filme' : '—';
+  const sourcesHtml = (data.sources || []).length ? data.sources.map(s => `
+    <div class="tool-box" style="margin:0 0 10px">
+      <strong>Fonte ${s.position}</strong> · ${esc(s.host || 'sem host')}
+      <p class="sub" style="margin:6px 0">
+        ${s.last_ok_at ? `${s.movies} filmes · ${s.series} séries (${s.episodes} episódios) · última leitura ${fmtDate(s.last_ok_at)}` : 'Ainda não lida. Use Testar leitura ou Atualizar fontes agora.'}
+      </p>
+      ${s.last_error ? `<div class="msg show err">Erro na última leitura: ${esc(s.last_error)} O índice anterior foi mantido.</div>` : ''}
+      <div class="actions">
+        <button class="btn secondary" data-req-test="${s.id}">Testar leitura</button>
+        <button class="btn secondary" data-req-del="${s.id}">Remover fonte</button>
+      </div>
+    </div>`).join('')
+    : '<p class="sub">Nenhuma fonte cadastrada ainda. Adicione o link M3U de um fornecedor de VOD abaixo.</p>';
+  const requestsHtml = (data.requests || []).length ? `
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>Pedido</th><th>Tipo</th><th>Status</th><th>Categoria</th><th>Vezes</th><th>Último pedido</th></tr></thead>
+      <tbody>${data.requests.map(r => `<tr>
+        <td>${esc(r.matched_title || r.title)}</td>
+        <td>${kindLabel(r.kind || r.kind_pref)}</td>
+        <td>${esc(statusLabel[r.status] || r.status)}</td>
+        <td>${esc(r.category || '—')}</td>
+        <td>${r.count}</td>
+        <td>${fmtDate(r.updated_at)}</td></tr>`).join('')}
+      </tbody></table></div>`
+    : '<p class="sub">Nenhum pedido ainda. Quando seu cliente pedir pela página pública, ele aparece aqui.</p>';
+  const bouquetOptions = ['', ...bouquets].map(b =>
+    `<option value="${esc(b)}" ${b === cfg.bouquet ? 'selected' : ''}>${b ? esc(b) : '(não adicionar a buquê)'}</option>`).join('');
+  main.innerHTML = `
+  <div class="view-head"><span class="badge">Ferramentas</span>
+    <h1>Pedidos</h1>
+    <p>Seu cliente entra na página pública de pedidos, digita o filme ou a série que quer e o painel responde na hora: se já estiver no seu catálogo, mostra em qual categoria está; se estiver numa das suas fontes, <strong>adiciona automaticamente</strong> na categoria de pedidos e no buquê escolhido; se não estiver em fonte nenhuma, o pedido fica <strong>em espera</strong> e entra sozinho quando aparecer. Conteúdo adulto nunca entra por pedido público.</p></div>
+  ${data.connected ? '' : '<div class="msg show warn">Conecte o painel ao XUI One na tela Conexão para os pedidos poderem ser adicionados.</div>'}
+  <div class="panel">
+    <div class="tool-box">
+      <label class="mv-opt mv-opt-master"><span>Página pública de pedidos ligada</span><span class="mv-switch"><input type="checkbox" id="req-enabled" ${cfg.enabled ? 'checked' : ''}><span class="mv-track"></span></span></label>
+      <div class="field" style="margin-top:14px"><label>Link público para o seu cliente</label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input id="req-public-url" type="text" readonly value="${esc(data.public_url || '')}" style="flex:1;min-width:240px">
+          <button class="btn secondary" id="req-copy" type="button">Copiar link</button>
+        </div>
+        <p class="sub">Com a página desligada, esse link responde que os pedidos estão indisponíveis. O cliente nunca vê suas fontes nem os links delas.</p>
+      </div>
+      <div style="display:flex;gap:14px;flex-wrap:wrap">
+        <div class="field"><label>Atualização diária das fontes</label>
+          <input id="req-auto-time" type="time" value="${esc(cfg.auto_time || '05:30')}">
+          <p class="sub">Todo dia nesse horário o painel baixa as fontes de novo e recheca os pedidos em espera. Precisa ficar a pelo menos 30 minutos das outras automáticas.</p>
+        </div>
+        <div class="field"><label>Buquê de destino</label>
+          <select id="req-bouquet">${bouquetOptions}</select>
+          <p class="sub">Filme pedido entra em <strong>FILMES | PEDIDOS</strong> e série em <strong>SÉRIES | PEDIDOS</strong> (criadas se não existirem), e também neste buquê.</p>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn" id="req-save">Salvar</button>
+        <button class="btn secondary" id="req-refresh">Atualizar fontes agora</button>
+      </div>
+      <div id="req-msg"></div>
+      <div id="req-job"></div>
+    </div>
+    <div class="tool-box">
+      <h3 style="margin-top:0">Fontes de VOD (${(data.sources || []).length} de ${data.max_sources})</h3>
+      <p class="sub">Links M3U dos seus fornecedores. Ficam guardados criptografados e nunca aparecem para o cliente. A primeira fonte que tiver o título é a que adiciona.</p>
+      ${sourcesHtml}
+      <div class="field"><label>Link M3U da nova fonte</label>
+        <input id="req-source-url" type="text" placeholder="https://fornecedor.exemplo/get.php?username=...&amp;password=...&amp;type=m3u_plus">
+      </div>
+      <div class="actions"><button class="btn" id="req-source-add">Adicionar fonte</button></div>
+    </div>
+    <div class="tool-box">
+      <h3 style="margin-top:0">Pedidos recebidos</h3>
+      ${requestsHtml}
+    </div>
+  </div>`;
+  const msg = (cls, text) => {
+    const el = $('#req-msg');
+    if (el) el.innerHTML = `<div class="msg show ${cls}">${esc(text)}</div>`;
+  };
+  const pollJob = async jobId => {
+    const box = $('#req-job');
+    for (let i = 0; i < 600; i++) {
+      let job;
+      try { job = await api('/api/jobs/' + encodeURIComponent(jobId)); }
+      catch { return; }
+      let summary = {};
+      try { summary = JSON.parse(job.summary || '{}'); } catch { summary = {}; }
+      if (job.status === 'running') {
+        if (box) box.innerHTML = `<div class="msg show warn">Atualizando fontes… ${summary.sources_done || 0} de ${summary.sources_total || '…'} lidas. Pode fechar a tela: continua no servidor.</div>`;
+        await new Promise(r => setTimeout(r, 3000));
+        continue;
+      }
+      if (state.view === 'pedidos') await vPedidos();
+      const el = $('#req-job');
+      if (el) el.innerHTML = job.status === 'done'
+        ? `<div class="msg show ok">Fontes atualizadas: ${summary.sources_ok ?? 0} de ${summary.sources_total ?? 0} lidas, ${summary.added ?? 0} pedido(s) adicionado(s).</div>`
+        : `<div class="msg show err">${esc(summary.error || 'A atualização falhou. Veja o Log.')}</div>`;
+      return;
+    }
+  };
+  $('#req-copy').onclick = async () => {
+    const input = $('#req-public-url');
+    try { await navigator.clipboard.writeText(input.value); msg('ok', 'Link copiado.'); }
+    catch { input.select(); document.execCommand('copy'); msg('ok', 'Link copiado.'); }
+  };
+  $('#req-save').onclick = async () => {
+    try {
+      await api('/api/tools/requests/config', { method: 'POST', body: JSON.stringify({
+        enabled: $('#req-enabled').checked,
+        auto_time: $('#req-auto-time').value,
+        bouquet: $('#req-bouquet').value,
+      }) });
+      msg('ok', 'Pedidos salvos.');
+    } catch (e) { if (!e.cancelled) msg('err', e.message); }
+  };
+  $('#req-refresh').onclick = async () => {
+    try {
+      const r = await api('/api/tools/requests/refresh', { method: 'POST', body: '{}' });
+      msg('warn', 'Atualização das fontes iniciada em segundo plano.');
+      pollJob(r.job_id);
+    } catch (e) { if (!e.cancelled) msg('err', e.message); }
+  };
+  $('#req-source-add').onclick = async () => {
+    const url = $('#req-source-url').value.trim();
+    if (!url) { msg('err', 'Cole o link M3U da fonte.'); return; }
+    try {
+      await api('/api/tools/requests/sources', { method: 'POST', body: JSON.stringify({ url }) });
+      await vPedidos();
+      const el = $('#req-msg');
+      if (el) el.innerHTML = '<div class="msg show ok">Fonte adicionada. Use Testar leitura para conferir quantos filmes e séries ela tem.</div>';
+    } catch (e) { if (!e.cancelled) msg('err', e.message); }
+  };
+  document.querySelectorAll('[data-req-test]').forEach(btn => {
+    btn.onclick = async () => {
+      try {
+        const r = await api(`/api/tools/requests/sources/${btn.dataset.reqTest}/test`, { method: 'POST', body: '{}' });
+        msg('warn', 'Lendo a fonte em segundo plano…');
+        pollJob(r.job_id);
+      } catch (e) { if (!e.cancelled) msg('err', e.message); }
+    };
+  });
+  document.querySelectorAll('[data-req-del]').forEach(btn => {
+    btn.onclick = async () => {
+      if (!confirm('Remover esta fonte? O índice dela é apagado; pedidos em espera continuam e podem ser atendidos por outra fonte.')) return;
+      try {
+        await api(`/api/tools/requests/sources/${btn.dataset.reqDel}/delete`, { method: 'POST', body: '{}' });
+        await vPedidos();
+      } catch (e) { if (!e.cancelled) msg('err', e.message); }
+    };
+  });
+  if (data.running_job) pollJob(data.running_job);
+}

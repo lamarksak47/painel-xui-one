@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pedidos — AlpSync</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=20261212-logo">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+    padding:22px 16px;background:#0a0e13;color:#e8eef6;
+    font-family:"Manrope",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    background-image:linear-gradient(rgba(33,48,68,.35) 1px,transparent 1px),
+      linear-gradient(90deg,rgba(33,48,68,.35) 1px,transparent 1px);
+    background-size:44px 44px}
+  .card{width:100%;max-width:520px;background:#111823;border:1px solid #213044;
+    border-radius:20px;padding:28px 26px;box-shadow:0 24px 60px rgba(0,0,0,.5)}
+  .brand{display:flex;align-items:center;gap:12px;margin-bottom:18px}
+  .brand img{width:46px;height:46px;border-radius:12px}
+  .brand b{font-size:19px;display:block}
+  .brand span{color:#94a7bd;font-size:13.5px}
+  h1{font-size:26px;line-height:1.2;margin:0 0 8px;font-weight:800;letter-spacing:-.02em}
+  p{color:#94a7bd;margin:0 0 18px;font-size:15px;line-height:1.55}
+  label{display:block;font-size:13.5px;font-weight:700;margin:0 0 6px}
+  input[type="text"]{width:100%;min-height:54px;border-radius:12px;border:1px solid #213044;
+    background:#0d131d;color:#e8eef6;font:inherit;font-size:17px;padding:12px 14px}
+  input[type="text"]:focus{outline:2px solid #14b8a6;outline-offset:1px}
+  .kinds{display:flex;gap:8px;margin:14px 0 0}
+  .kinds label{flex:1;margin:0}
+  .kinds input{position:absolute;opacity:0}
+  .kinds span{display:block;text-align:center;padding:10px 6px;border:1px solid #213044;
+    border-radius:11px;background:#0d131d;color:#94a7bd;font-weight:700;cursor:pointer}
+  .kinds input:checked + span{background:#14b8a6;border-color:#14b8a6;color:#04211d}
+  .kinds input:focus-visible + span{outline:2px solid #14b8a6;outline-offset:2px}
+  button{width:100%;min-height:54px;margin-top:16px;border:0;border-radius:12px;
+    background:#14b8a6;color:#04211d;font:inherit;font-size:16.5px;font-weight:800;cursor:pointer}
+  button:disabled{opacity:.55;cursor:wait}
+  .result{display:none;margin-top:18px;border-radius:12px;padding:14px 16px;
+    font-size:15.5px;font-weight:600;line-height:1.55}
+  .result.show{display:block}
+  .result.ok{background:#07231a;border:1px solid #14532d;color:#86efac}
+  .result.warn{background:#241b07;border:1px solid #5c430c;color:#fcd34d}
+  .result.err{background:#2a0f0f;border:1px solid #5b2121;color:#fca5a5}
+  .hp{position:absolute;left:-9999px;top:-9999px;height:1px;width:1px;overflow:hidden}
+  .foot{margin-top:18px;color:#647b93;font-size:12.5px;text-align:center}
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <img src="/static/logo-alpsync-simbolo.svg?v=20261212-logo" alt="" aria-hidden="true">
+      <div><b>AlpSync</b><span>Pedidos de filmes e séries</span></div>
+    </div>
+    <h1>Qual filme ou série você quer?</h1>
+    <p>Digite o nome que a gente procura na hora. Se já estiver no catálogo, mostramos em qual categoria está. Se estiver disponível, adicionamos automaticamente. Se ainda não estiver, o pedido fica registrado e entra assim que aparecer.</p>
+    <form id="pedido-form">
+      <label for="titulo">Nome do filme ou da série</label>
+      <input id="titulo" type="text" maxlength="120" autocomplete="off"
+             placeholder="Ex.: Duna Parte Dois (2024)" required>
+      <div class="kinds" role="radiogroup" aria-label="Tipo">
+        <label><input type="radio" name="tipo" value="any" checked><span>Não sei</span></label>
+        <label><input type="radio" name="tipo" value="movie"><span>Filme</span></label>
+        <label><input type="radio" name="tipo" value="series"><span>Série</span></label>
+      </div>
+      <div class="hp" aria-hidden="true">
+        <label>Não preencha este campo
+          <input id="website" type="text" tabindex="-1" autocomplete="off">
+        </label>
+      </div>
+      <button id="enviar" type="submit">Pedir</button>
+    </form>
+    <div id="resultado" class="result" role="status" aria-live="polite"></div>
+    <div class="foot">Um pedido por vez. Conteúdo adulto não entra por esta página.</div>
+  </main>
+<script>
+(function () {
+  var form = document.getElementById('pedido-form');
+  var btn = document.getElementById('enviar');
+  var box = document.getElementById('resultado');
+  function show(cls, text) {
+    box.className = 'result show ' + cls;
+    box.textContent = text;
+  }
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var title = document.getElementById('titulo').value.trim();
+    if (title.length < 2) { show('warn', 'Digite o nome do filme ou da série.'); return; }
+    var kind = (document.querySelector('input[name="tipo"]:checked') || {}).value || 'any';
+    btn.disabled = true;
+    btn.textContent = 'Procurando…';
+    box.className = 'result';
+    fetch('/pedidos/buscar', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: title, kind: kind,
+        website: document.getElementById('website').value
+      })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) throw new Error(j.detail || 'Não foi possível enviar o pedido agora. Tente de novo em alguns minutos.');
+        return j;
+      });
+    }).then(function (j) {
+      var cls = (j.result === 'added' || j.result === 'exists') ? 'ok'
+        : (j.result === 'error' ? 'err' : 'warn');
+      show(cls, j.message || 'Pedido registrado.');
+      if (j.result === 'added' || j.result === 'exists') {
+        document.getElementById('titulo').value = '';
+      }
+    }).catch(function (err) {
+      show('err', err.message);
+    }).finally(function () {
+      btn.disabled = false;
+      btn.textContent = 'Pedir';
+    });
+  });
+})();
+</script>
+</body>
+</html>

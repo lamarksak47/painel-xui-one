@@ -38,6 +38,7 @@ from .panel import catalog_cleanup
 from .panel import advanced_sync
 from .panel import auto_category
 from .panel import cover_logo
+from .panel import pedidos as content_requests
 from .panel import promo_news
 from .panel import source_quality
 from .panel import ssh_key
@@ -49,7 +50,11 @@ from .panel.bouquet_organize import (bouquet_overview, bouquet_preview,
                                      run_bouquet_organize)
 from .panel.move_channels import (move_overview, move_preview,
                                   run_move_channels)
-from .panel.organize_channels import (organize_channels_list,
+from .panel.organize_channels import (bouquet_categories,
+                                      bouquet_move_apply,
+                                      bouquet_move_preview,
+                                      bouquet_move_undo,
+                                      organize_channels_list,
                                       organize_overview, organize_save,
                                       organize_undo)
 from .panel.resellers_cleanup import (resellers_preview, resellers_stats,
@@ -117,6 +122,7 @@ _HEAVY_LABELS = {
     "channel-monitor": "monitor de canais",
     "server-alerts": "alertas de servidor",
     "catalog-cleanup": "faxina do catálogo",
+    "requests-refresh": "atualização das fontes de pedidos",
     "cover-logo": "logo nas capas",
     "top10-movie": "atualização do Top 10 de filmes",
     "top10-series": "atualização do Top 10 de séries",
@@ -311,6 +317,12 @@ def _auto_schedule_entries():
                       f"({canal['channel_name']})"),
             "time": canal["auto_time"], "weekday": -1,
             "enabled": canal["auto_enabled"]})
+    req_cfg = content_requests.load_config(db)
+    entries.append({"key": "requests-auto",
+                    "label": "a atualização diária das fontes "
+                             "de pedidos",
+                    "time": req_cfg["auto_time"], "weekday": -1,
+                    "enabled": req_cfg["enabled"]})
     return entries
 
 
@@ -1242,7 +1254,11 @@ async def reset_panel(req: Request, user=Depends(require_user)):
                       models.TelegramDestination,
                       models.TelegramLinkCode,
                       models.StagingCategory,
-                      models.StagingStream):
+                      models.StagingStream,
+                      models.RequestIndexItem,
+                      models.RequestSource,
+                      models.ContentRequest,
+                      models.PublicRequestHit):
             s.query(model).filter_by(panel_id=panel_id).delete(
                 synchronize_session=False)
         s.add(models.AuditLog(
@@ -4698,73 +4714,143 @@ async def tool_categories_order(req: Request, user=Depends(require_user)):
     return {"ok": True, **result}
 
 
-# ---------------- Organizar canais ----------------
+# ---------------- Organizar itens ----------------
 _ORGANIZE_BACKUP_KEY = "organize_channels_backup"
+_ORGANIZE_KINDS = {
+    "channel": ("canal", "canais"),
+    "movie": ("filme", "filmes"),
+    "series": ("série", "séries"),
+}
 
 
-def _organize_backup_info():
+def _organize_kind(value):
+    kind = str(value or "channel")
+    if kind not in _ORGANIZE_KINDS:
+        raise HTTPException(
+            400, "Tipo inválido (channel, movie ou series).")
+    return kind
+
+
+def _organize_backup_key(kind, bouquet_id, category_id):
+    return f"{kind}:{int(bouquet_id)}:{int(category_id)}"
+
+
+def _organize_backups():
+    """Backups de desfazer por tipo/buquê/categoria. O formato
+    antigo (um backup só, de canais) é lido e convertido."""
     raw = db.get_setting(_ORGANIZE_BACKUP_KEY)
     if not raw:
-        return None
+        return {}
     try:
-        backup = json.loads(raw)
+        data = json.loads(raw)
     except Exception:
-        return None
-    return {"bouquet_name": backup.get("bouquet_name") or "",
-            "category_name": backup.get("category_name") or "",
-            "at": backup.get("at") or ""}
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if "order" in data and "bouquet_id" in data:
+        backup = dict(data)
+        backup.setdefault("kind", "channel")
+        try:
+            key = _organize_backup_key(
+                backup["kind"], backup["bouquet_id"],
+                backup.get("category_id") or 0)
+        except Exception:
+            return {}
+        return {key: backup}
+    return {str(k): v for k, v in data.items()
+            if isinstance(v, dict) and v.get("order")}
+
+
+def _organize_backup_info(kind=None, bouquet_id=None,
+                          category_id=None):
+    backups = _organize_backups()
+    if kind is not None and bouquet_id is not None \
+            and category_id is not None:
+        backup = backups.get(_organize_backup_key(
+            kind, bouquet_id, category_id))
+        if not backup:
+            return None
+        return {"kind": backup.get("kind") or kind,
+                "bouquet_id": backup.get("bouquet_id"),
+                "category_id": backup.get("category_id"),
+                "bouquet_name": backup.get("bouquet_name") or "",
+                "category_name": backup.get("category_name") or "",
+                "at": backup.get("at") or ""}
+    return {
+        key: {"kind": b.get("kind") or "channel",
+              "bouquet_id": b.get("bouquet_id"),
+              "category_id": b.get("category_id"),
+              "bouquet_name": b.get("bouquet_name") or "",
+              "category_name": b.get("category_name") or "",
+              "at": b.get("at") or ""}
+        for key, b in backups.items()}
 
 
 @router.get("/api/tools/organize-channels/overview")
-def tool_organize_channels_overview(user=Depends(require_user)):
-    """Organizar canais: buquês do XUI com a quantidade de canais.
-    Somente leitura."""
+def tool_organize_channels_overview(kind: str = "channel",
+                                    user=Depends(require_user)):
+    """Organizar itens: buquês do XUI com a quantidade de itens do
+    tipo escolhido. Somente leitura."""
+    kind = _organize_kind(kind)
     target, _ = get_target()
     try:
-        out = organize_overview(target)
+        out = organize_overview(target, kind)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, f"Não foi possível ler os buquês: "
                                  f"{_sanitize(exc)}")
-    out["undo"] = _organize_backup_info()
+    out["undo_by_key"] = _organize_backup_info()
     return out
 
 
 @router.get("/api/tools/organize-channels/channels")
 def tool_organize_channels_list(bouquet_id: int,
                                 category_id: int = None,
+                                kind: str = "channel",
                                 user=Depends(require_user)):
-    """Organizar canais: categorias com contagem dentro do buquê e,
-    com category_id, os canais da categoria na ordem atual do
-    buquê. Somente leitura."""
+    """Organizar itens: categorias do tipo com contagem dentro do
+    buquê e, com category_id, os itens da categoria na ordem atual
+    do buquê. Somente leitura."""
+    kind = _organize_kind(kind)
     target, _ = get_target()
     try:
-        return organize_channels_list(target, bouquet_id, category_id)
+        out = organize_channels_list(target, bouquet_id,
+                                     category_id, kind)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(400, f"Não foi possível ler os canais: "
-                                 f"{_sanitize(exc)}")
+        plural = _ORGANIZE_KINDS[kind][1]
+        raise HTTPException(
+            400, f"Não foi possível ler os {plural}: "
+                 f"{_sanitize(exc)}")
+    if category_id is not None:
+        out["undo"] = _organize_backup_info(
+            kind, bouquet_id, category_id)
+    return out
 
 
 @router.post("/api/tools/organize-channels/order")
 async def tool_organize_channels_order(req: Request,
                                        user=Depends(require_user)):
-    """Organizar canais: grava a ordem nova só do trecho da
-    categoria dentro do buquê, guardando a ordem anterior para
-    desfazer. body: {bouquet_id, category_id, category_name, ids}."""
+    """Organizar itens: grava a ordem nova só do trecho da
+    categoria dentro do buquê do tipo, guardando a ordem anterior
+    para desfazer. body: {kind, bouquet_id, category_id,
+    category_name, ids}."""
     body = await req.json()
+    kind = _organize_kind(body.get("kind"))
     try:
         bouquet_id = int(body.get("bouquet_id"))
         category_id = int(body.get("category_id"))
         ids = [int(i) for i in body.get("ids", [])]
     except Exception:
-        raise HTTPException(400, "Buquê, categoria ou lista de "
-                                 "canais inválida.")
+        plural = _ORGANIZE_KINDS[kind][1]
+        raise HTTPException(
+            400, f"Buquê, categoria ou lista de {plural} inválida.")
     target, _ = get_target()
     try:
-        result = organize_save(target, bouquet_id, category_id, ids)
+        result = organize_save(target, bouquet_id, category_id,
+                               ids, kind)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:  # noqa: BLE001
@@ -4772,6 +4858,7 @@ async def tool_organize_channels_order(req: Request,
                                  f"{_sanitize(exc)}")
     if result["changed"]:
         backup = {
+            "kind": kind,
             "bouquet_id": bouquet_id,
             "bouquet_name": result["bouquet_name"],
             "category_id": category_id,
@@ -4780,29 +4867,43 @@ async def tool_organize_channels_order(req: Request,
             "at": datetime.now(ZoneInfo("America/Sao_Paulo"))
                   .strftime("%d/%m/%Y %H:%M"),
         }
-        db.set_setting(_ORGANIZE_BACKUP_KEY, json.dumps(backup))
-        db.log(f"Organizar canais: categoria "
+        backups = _organize_backups()
+        backups[_organize_backup_key(kind, bouquet_id,
+                                     category_id)] = backup
+        db.set_setting(_ORGANIZE_BACKUP_KEY, json.dumps(backups))
+        plural = _ORGANIZE_KINDS[kind][1]
+        db.log(f"Organizar itens ({plural}): categoria "
                f"{backup['category_name'] or category_id} do buquê "
                f"{result['bouquet_name']} reorganizada "
-               f"({result['changed']} canais mudaram de posição)")
-    return {"ok": True, "changed": result["changed"],
-            "undo": _organize_backup_info()}
+               f"({result['changed']} {plural} mudaram de posição)")
+    return {"ok": True, "kind": kind, "changed": result["changed"],
+            "undo": _organize_backup_info(kind, bouquet_id,
+                                          category_id)}
 
 
 @router.post("/api/tools/organize-channels/undo")
 async def tool_organize_channels_undo(req: Request,
                                       user=Depends(require_user)):
-    """Organizar canais: desfaz a última organização, voltando a
-    ordem guardada do buquê."""
-    raw = db.get_setting(_ORGANIZE_BACKUP_KEY)
-    if not raw:
-        raise HTTPException(400, "Não há organização anterior para "
-                                 "desfazer.")
+    """Organizar itens: desfaz a última organização daquele
+    tipo/buquê/categoria, voltando a ordem guardada do buquê."""
     try:
-        backup = json.loads(raw)
+        body = await req.json()
     except Exception:
-        raise HTTPException(400, "Não há organização anterior para "
-                                 "desfazer.")
+        body = {}
+    kind = _organize_kind(body.get("kind"))
+    try:
+        bouquet_id = int(body.get("bouquet_id"))
+        category_id = int(body.get("category_id"))
+    except Exception:
+        raise HTTPException(
+            400, "Informe tipo, buquê e categoria para desfazer.")
+    backups = _organize_backups()
+    key = _organize_backup_key(kind, bouquet_id, category_id)
+    backup = backups.get(key)
+    if not backup:
+        raise HTTPException(
+            400, "Não há organização anterior desse tipo, buquê e "
+                 "categoria para desfazer.")
     target, _ = get_target()
     try:
         result = organize_undo(target, backup)
@@ -4811,10 +4912,181 @@ async def tool_organize_channels_undo(req: Request,
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, f"Não foi possível desfazer: "
                                  f"{_sanitize(exc)}")
-    db.set_setting(_ORGANIZE_BACKUP_KEY, "")
-    db.log(f"Organizar canais: última organização desfeita "
-           f"(buquê {result['bouquet_name']})")
+    backups.pop(key, None)
+    db.set_setting(_ORGANIZE_BACKUP_KEY,
+                   json.dumps(backups) if backups else "")
+    plural = _ORGANIZE_KINDS[kind][1]
+    db.log(f"Organizar itens ({plural}): última organização "
+           f"desfeita (buquê {result['bouquet_name']})")
     return {"ok": True, **result, "undo": None}
+
+
+# ---- Organizar itens: mover categorias para o buquê ----
+_MOVE_BACKUP_KEY = "organize_bouquet_move_backup"
+
+
+def _move_backups():
+    raw = db.get_setting(_MOVE_BACKUP_KEY)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items()
+            if isinstance(v, dict)
+            and v.get("previous_order") is not None}
+
+
+def _move_backup_info(kind, bouquet_id):
+    backup = _move_backups().get(f"{kind}:{int(bouquet_id)}")
+    if not backup:
+        return None
+    return {"kind": kind, "bouquet_id": int(bouquet_id),
+            "bouquet_name": backup.get("bouquet_name") or "",
+            "added": len(backup.get("added_ids") or []),
+            "removed": len(backup.get("removed_ids") or []),
+            "leaving_total": sum(
+                len(v or []) for v in
+                (backup.get("exclusive_removed_ids_by_bouquet")
+                 or {}).values()),
+            "at": backup.get("at") or ""}
+
+
+def _move_body(body):
+    kind = _organize_kind(body.get("kind"))
+    try:
+        bouquet_id = int(body.get("bouquet_id"))
+        category_ids = [int(i) for i in
+                        body.get("category_ids", [])]
+    except Exception:
+        raise HTTPException(400, "Buquê ou categorias inválidas.")
+    return kind, bouquet_id, category_ids
+
+
+@router.get("/api/tools/organize-channels/bouquet-categories")
+def tool_bouquet_categories(bouquet_id: int, kind: str = "channel",
+                            user=Depends(require_user)):
+    """Todas as categorias do tipo com total e quantos já estão
+    no buquê, para marcar e mover para dentro dele."""
+    kind = _organize_kind(kind)
+    target, _ = get_target()
+    try:
+        out = bouquet_categories(target, bouquet_id, kind)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, "Não foi possível ler as "
+                                 f"categorias: {_sanitize(exc)}")
+    out["move_undo"] = _move_backup_info(kind, bouquet_id)
+    return out
+
+
+@router.post("/api/tools/organize-channels/move-preview")
+async def tool_bouquet_move_preview(req: Request,
+                                    user=Depends(require_user)):
+    body = await req.json()
+    kind, bouquet_id, category_ids = _move_body(body)
+    target, _ = get_target()
+    try:
+        return bouquet_move_preview(target, bouquet_id,
+                                    category_ids, kind)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, "Não foi possível gerar a "
+                                 f"prévia: {_sanitize(exc)}")
+
+
+@router.post("/api/tools/organize-channels/move-apply")
+async def tool_bouquet_move_apply(req: Request,
+                                  user=Depends(require_user)):
+    """Deixa os itens das categorias marcadas só no buquê
+    selecionado, removendo dos outros buquês do tipo e guardando
+    o estado anterior de todos os afetados para desfazer."""
+    body = await req.json()
+    kind, bouquet_id, category_ids = _move_body(body)
+    if not category_ids:
+        raise HTTPException(400, "Marque ao menos uma categoria.")
+    target, _ = get_target()
+    try:
+        result = bouquet_move_apply(
+            target, bouquet_id, category_ids, kind)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, "Não foi possível aplicar: "
+                                 f"{_sanitize(exc)}")
+    if result["added"] or result["leaving_total"]:
+        backups = _move_backups()
+        backups[f"{kind}:{bouquet_id}"] = {
+            "kind": kind, "bouquet_id": bouquet_id,
+            "bouquet_name": result["bouquet_name"],
+            "previous_order": result["previous_order"],
+            "previous_orders": result["previous_orders"],
+            "added_ids": result["added_ids"],
+            "removed_ids": [],
+            "exclusive_removed_ids_by_bouquet":
+                result["exclusive_removed_ids_by_bouquet"],
+            "at": datetime.now(ZoneInfo("America/Sao_Paulo"))
+                  .strftime("%d/%m/%Y %H:%M"),
+        }
+        db.set_setting(_MOVE_BACKUP_KEY, json.dumps(backups))
+        plural = _ORGANIZE_KINDS[kind][1]
+        db.log(f"Organizar itens ({plural}): "
+               f"{result['marked_categories']} categorias movidas "
+               f"para o buquê {result['bouquet_name']} de forma "
+               f"exclusiva ({result['added']} entraram, "
+               f"{result['leaving_total']} saíram de outros "
+               "buquês)")
+    return {"ok": True, "kind": kind,
+            "added": result["added"], "already": result["already"],
+            "already_exclusive": result["already_exclusive"],
+            "already_only": result["already_only"],
+            "leaving_total": result["leaving_total"],
+            "leaving_items": result["leaving_items"],
+            "leaving_by_bouquet": result["leaving_by_bouquet"],
+            "bouquet_name": result["bouquet_name"],
+            "move_undo": _move_backup_info(kind, bouquet_id)}
+
+
+@router.post("/api/tools/organize-channels/move-undo")
+async def tool_bouquet_move_undo(req: Request,
+                                 user=Depends(require_user)):
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    kind = _organize_kind(body.get("kind"))
+    try:
+        bouquet_id = int(body.get("bouquet_id"))
+    except Exception:
+        raise HTTPException(400, "Informe tipo e buquê para "
+                                 "desfazer.")
+    backups = _move_backups()
+    key = f"{kind}:{bouquet_id}"
+    backup = backups.get(key)
+    if not backup:
+        raise HTTPException(400, "Não há aplicação anterior "
+                                 "desse tipo e buquê para desfazer.")
+    target, _ = get_target()
+    try:
+        result = bouquet_move_undo(target, backup)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, "Não foi possível desfazer: "
+                                 f"{_sanitize(exc)}")
+    backups.pop(key, None)
+    db.set_setting(_MOVE_BACKUP_KEY,
+                   json.dumps(backups) if backups else "")
+    plural = _ORGANIZE_KINDS[kind][1]
+    db.log(f"Organizar itens ({plural}): última aplicação "
+           "exclusiva desfeita em todos os buquês afetados "
+           f"(destino {result['bouquet_name']})")
+    return {"ok": True, **result, "move_undo": None}
 
 
 # ---------------- Mover canais ----------------
@@ -6143,6 +6415,369 @@ async def tool_backup_apply(req: Request, user=Depends(require_user)):
             applied += 1
     db.log(f"Backup de canal aplicado: {applied} canais ganharam link de backup")
     return {"ok": True, "applied": applied}
+
+
+# ---------------- Pedidos ----------------
+_REQUESTS_AUTO_WAIT_LOCK = threading.Lock()
+_REQUESTS_AUTO_WAITING = set()
+
+
+def _current_panel():
+    panel_id = CURRENT_PANEL_ID.get()
+    if panel_id is None:
+        return None
+    with models.session() as s:
+        return s.get(models.Panel, panel_id)
+
+
+def _requests_overview():
+    panel_id = CURRENT_PANEL_ID.get()
+    panel = _current_panel()
+    cfg = content_requests.load_config(db)
+    target, mode = get_target()
+    running = _running_job("requests-refresh")
+    return {
+        "config": {k: cfg[k] for k in
+                   ("enabled", "auto_time", "bouquet")},
+        "public_url": (services.panel_url(panel.code)
+                       + "/pedidos") if panel else "",
+        "sources": content_requests.list_sources(panel_id),
+        "max_sources": content_requests.MAX_SOURCES,
+        "requests": content_requests.list_requests(panel_id),
+        "connected": mode == "xui",
+        "running_job": running,
+    }
+
+
+def _start_requests_refresh(source_id=None, automatic=False):
+    """Atualiza fontes em segundo plano e depois recheca os
+    pedidos em espera. Devolve o job criado."""
+    panel_id = CURRENT_PANEL_ID.get()
+    panel_code = CURRENT_PANEL_CODE.get()
+    job_id = f"requests-refresh-{secrets.token_hex(4)}"
+    db.save_job(job_id, "requests-refresh", "", "running",
+                {"sources_total": 0, "sources_done": 0,
+                 "automatic": automatic})
+    db.log("Pedidos: atualização das fontes iniciada"
+           + (" (automática)." if automatic else "."),
+           job_id=job_id)
+
+    def _worker():
+        CURRENT_PANEL_ID.set(panel_id)
+        CURRENT_PANEL_CODE.set(panel_code)
+        try:
+            if source_id:
+                results = [content_requests.refresh_source(
+                    panel_id, source_id)]
+            else:
+                def _progress(done, total, _result):
+                    db.save_job(job_id, "requests-refresh", "",
+                                "running",
+                                {"sources_total": total,
+                                 "sources_done": done,
+                                 "automatic": automatic})
+                results = content_requests.refresh_all(
+                    panel_id, progress=_progress)
+            cfg = content_requests.load_config(db)
+            target, mode = get_target()
+            resolved = []
+            if mode == "xui":
+                resolved = content_requests.process_waiting(
+                    panel_id, target, cfg["bouquet"])
+            ok = sum(1 for r in results if r.get("ok"))
+            added = sum(1 for r in resolved
+                        if r.get("result") == "added")
+            lines = [
+                "Atualização das fontes de pedidos",
+                f"Fontes lidas: {ok} de {len(results)}",
+            ]
+            for r in results:
+                if r.get("ok"):
+                    lines.append(
+                        f"- {r.get('host') or 'fonte'}: "
+                        f"{r.get('movies', 0)} filmes, "
+                        f"{r.get('series', 0)} séries")
+                else:
+                    lines.append(
+                        f"- {r.get('host') or 'fonte'}: ERRO "
+                        f"{r.get('last_error') or ''} "
+                        "(índice anterior mantido)")
+            lines.append(f"Pedidos em espera rechecados: "
+                         f"{len(resolved)}; adicionados: {added}")
+            for r in resolved:
+                if r.get("result") in ("added", "exists"):
+                    lines.append(
+                        f"- {r.get('matched_title') or r.get('title')}"
+                        f": {r.get('result')} "
+                        f"({r.get('category') or ''})")
+            db.save_job(job_id, "requests-refresh", "", "done", {
+                "sources_total": len(results),
+                "sources_done": len(results),
+                "sources_ok": ok, "resolved": len(resolved),
+                "added": added, "automatic": automatic,
+                "report_text": "\n".join(lines)})
+            db.log(f"Pedidos: fontes atualizadas ({ok}/"
+                   f"{len(results)}), {added} pedido(s) "
+                   "adicionado(s).", job_id=job_id)
+        except Exception as exc:  # noqa: BLE001
+            message = _sanitize(exc)
+            db.save_job(job_id, "requests-refresh", "", "error",
+                        {"error": message,
+                         "report_text": f"Erro: {message}"})
+            db.log(f"Pedidos ERRO ao atualizar fontes: {message}",
+                   level="error", job_id=job_id)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"job_id": job_id, "status": "running"}
+
+
+def _maybe_start_requests_auto(now=None):
+    """Chamado pelo agendador (por painel): no horário programado,
+    baixa as fontes de pedidos e recheca a espera, sem página
+    aberta. Se outra função pesada estiver rodando, espera a vez
+    numa thread própria, sem empilhar nem travar o agendador."""
+    now = now or datetime.now(ZoneInfo("America/Sao_Paulo"))
+    try:
+        cfg = content_requests.load_config(db)
+        if not cfg["enabled"]:
+            return False
+        today = now.strftime("%Y-%m-%d")
+        if cfg["last_auto_date"] == today:
+            return False
+        if now.strftime("%H:%M") < cfg["auto_time"]:
+            return False
+        panel_id = CURRENT_PANEL_ID.get()
+        if not content_requests.list_sources(panel_id):
+            return False
+        with _REQUESTS_AUTO_WAIT_LOCK:
+            if panel_id in _REQUESTS_AUTO_WAITING:
+                return False
+            busy = bool(_running_heavy_jobs())
+            if busy:
+                _REQUESTS_AUTO_WAITING.add(panel_id)
+        if busy:
+            panel_code = CURRENT_PANEL_CODE.get()
+
+            def _wait_and_start():
+                CURRENT_PANEL_ID.set(panel_id)
+                CURRENT_PANEL_CODE.set(panel_code)
+                try:
+                    if _wait_heavy_clear(
+                            label="atualização das fontes "
+                                  "de pedidos"):
+                        with _REQUESTS_AUTO_WAIT_LOCK:
+                            _REQUESTS_AUTO_WAITING.discard(panel_id)
+                        _maybe_start_requests_auto(now)
+                finally:
+                    with _REQUESTS_AUTO_WAIT_LOCK:
+                        _REQUESTS_AUTO_WAITING.discard(panel_id)
+
+            threading.Thread(target=_wait_and_start,
+                             daemon=True).start()
+            return True
+        cfg["last_auto_date"] = today
+        content_requests.save_config(db, cfg)
+        _start_requests_refresh(automatic=True)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        db.log(f"Pedidos automático ERRO: {_sanitize(exc)}",
+               level="error")
+        return False
+
+
+@router.get("/api/tools/requests")
+def tool_requests(user=Depends(require_user)):
+    return _requests_overview()
+
+
+@router.post("/api/tools/requests/config")
+async def tool_requests_config(req: Request,
+                               user=Depends(require_user)):
+    body = await req.json()
+    current = content_requests.load_config(db)
+    auto_time = str(body.get("auto_time")
+                    or current["auto_time"]).strip()
+    if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", auto_time):
+        raise HTTPException(
+            400, "Horário inválido. Use HH:MM (ex.: 05:30).")
+    enabled = bool(body.get("enabled"))
+    _check_auto_conflict(
+        "requests-auto",
+        "a atualização diária das fontes de pedidos",
+        auto_time, enabled=enabled)
+    cfg = content_requests.save_config(db, {
+        **current, "enabled": enabled, "auto_time": auto_time,
+        "bouquet": str(body.get("bouquet") or "").strip()})
+    db.log("Pedidos: página pública "
+           + ("ligada" if enabled else "desligada")
+           + f", atualização diária às {auto_time}, buquê de "
+             f"destino: {cfg['bouquet'] or '(nenhum)'}.")
+    return _requests_overview()
+
+
+@router.post("/api/tools/requests/sources")
+async def tool_requests_source_add(req: Request,
+                                   user=Depends(require_user)):
+    body = await req.json()
+    try:
+        source = content_requests.add_source(
+            CURRENT_PANEL_ID.get(), body.get("url"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    db.log(f"Pedidos: fonte adicionada ({source['host']}).")
+    return {"source": source, **_requests_overview()}
+
+
+@router.post("/api/tools/requests/sources/{source_id}/delete")
+def tool_requests_source_delete(source_id: int,
+                                user=Depends(require_user)):
+    if not content_requests.delete_source(CURRENT_PANEL_ID.get(),
+                                          source_id):
+        raise HTTPException(404, "Fonte não encontrada.")
+    db.log("Pedidos: fonte removida.")
+    return _requests_overview()
+
+
+@router.post("/api/tools/requests/sources/{source_id}/test")
+async def tool_requests_source_test(source_id: int, req: Request,
+                                    user=Depends(require_user)):
+    """Testa a leitura de uma fonte em segundo plano (baixar M3U
+    grande não pode travar a tela) e atualiza as contagens."""
+    body = {}
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    sources = content_requests.list_sources(CURRENT_PANEL_ID.get())
+    if not any(s["id"] == source_id for s in sources):
+        raise HTTPException(404, "Fonte não encontrada.")
+    _guard_heavy(body, "a atualização das fontes de pedidos",
+                 hard_kinds=("requests-refresh",))
+    return _start_requests_refresh(source_id=source_id)
+
+
+@router.post("/api/tools/requests/refresh")
+async def tool_requests_refresh(req: Request,
+                                user=Depends(require_user)):
+    body = {}
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    if not content_requests.list_sources(CURRENT_PANEL_ID.get()):
+        raise HTTPException(
+            400, "Cadastre pelo menos uma fonte antes de atualizar.")
+    _guard_heavy(body, "a atualização das fontes de pedidos",
+                 hard_kinds=("requests-refresh",))
+    return _start_requests_refresh()
+
+
+def _public_requests_panel(req: Request):
+    """Painel da página pública /pedidos, ou None quando a página
+    não deve responder (outra frente, painel inexistente ou
+    inutilizável)."""
+    if getattr(req.state, "front", None) != "panel":
+        return None
+    panel = _current_panel()
+    if panel is None or not services.panel_is_usable(panel):
+        return None
+    return panel
+
+
+_PEDIDOS_OFF_HTML = (
+    "<!DOCTYPE html><html lang=\"pt-BR\"><head><meta charset="
+    "\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,"
+    " initial-scale=1\"><title>Pedidos</title></head>"
+    "<body style=\"margin:0;min-height:100vh;display:flex;"
+    "align-items:center;justify-content:center;background:#0a0e13;"
+    "color:#e8eef6;font-family:system-ui,sans-serif;padding:20px\">"
+    "<div style=\"max-width:440px;text-align:center\">"
+    "<h1 style=\"font-size:24px\">Pedidos indisponível</h1>"
+    "<p style=\"color:#94a7bd;line-height:1.6\">A página de "
+    "pedidos não está disponível no momento. Fale com o "
+    "responsável pelo seu serviço.</p></div></body></html>")
+
+
+@router.get("/pedidos")
+def public_requests_page(req: Request):
+    panel = _public_requests_panel(req)
+    cfg = content_requests.load_config(db) if panel else {}
+    if panel is None or not cfg.get("enabled"):
+        return Response(_PEDIDOS_OFF_HTML,
+                        media_type="text/html; charset=utf-8")
+    path = os.path.join(os.path.dirname(__file__), "static",
+                        "panel", "pedidos.html")
+    return FileResponse(path, media_type="text/html; charset=utf-8")
+
+
+@router.post("/pedidos/buscar")
+async def public_requests_search(req: Request):
+    panel = _public_requests_panel(req)
+    cfg = content_requests.load_config(db) if panel else {}
+    if panel is None or not cfg.get("enabled"):
+        raise HTTPException(
+            403, "A página de pedidos não está disponível no "
+                 "momento.")
+    body = await req.json()
+    if str(body.get("website") or "").strip():
+        # Honeypot preenchido: robô. Resposta genérica, sem busca.
+        raise HTTPException(
+            400, "Não foi possível enviar o pedido agora. "
+                 "Tente de novo em alguns minutos.")
+    title = str(body.get("title") or "").strip()
+    if len(title) < 2:
+        raise HTTPException(
+            400, "Digite o nome do filme ou da série.")
+    if len(title) > content_requests.MAX_TITLE_LEN:
+        raise HTTPException(400, "Nome muito longo. Digite só "
+                                 "o título.")
+    ip = (req.headers.get("cf-connecting-ip")
+          or (req.headers.get("x-forwarded-for") or "")
+          .split(",")[0].strip()
+          or (req.client.host if req.client else ""))
+    from .security import blind_index
+    refusal = content_requests.check_rate_limit(
+        panel.id, blind_index(ip, "pedidos-ip"))
+    if refusal:
+        raise HTTPException(429, refusal)
+    target, mode = get_target()
+    if mode != "xui":
+        raise HTTPException(
+            503, "Os pedidos estão temporariamente indisponíveis. "
+                 "Tente de novo mais tarde.")
+    try:
+        if _running_heavy_jobs():
+            # Outra função pesada rodando neste painel: registra
+            # em espera e processa quando o caminho liberar.
+            result = content_requests.queue_public_request(
+                panel.id, title, body.get("kind"))
+            if result.get("result") == "waiting":
+                panel_id, panel_code = panel.id, panel.code
+                bouquet = cfg["bouquet"]
+
+                def _later():
+                    CURRENT_PANEL_ID.set(panel_id)
+                    CURRENT_PANEL_CODE.set(panel_code)
+                    if _wait_heavy_clear(
+                            label="pedido da página pública"):
+                        t2, m2 = get_target()
+                        if m2 == "xui":
+                            content_requests.process_waiting(
+                                panel_id, t2, bouquet)
+
+                threading.Thread(target=_later, daemon=True).start()
+            return result
+        return content_requests.handle_public_request(
+            panel.id, title, body.get("kind"), target,
+            cfg["bouquet"])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        db.log(f"Pedidos: erro na página pública: "
+               f"{_sanitize(exc)}", level="error")
+        raise HTTPException(
+            500, "Não foi possível processar o pedido agora. "
+                 "Tente de novo em alguns minutos.")
 
 
 # ---------------- Log / Relatório ----------------

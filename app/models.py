@@ -323,6 +323,103 @@ class ReleaseNoteRead(Base):
     read_at = Column(DateTime, default=utcnow)
 
 
+class RequestSource(Base):
+    """Fonte de VOD da função Pedidos (link M3U do dono do painel).
+
+    O link costuma trazer usuário/senha do fornecedor: fica só
+    criptografado (EncryptedText) e nunca volta para tela, log ou
+    página pública — a tela mostra só o host e as contagens da
+    última leitura. Máximo de 14 por painel (regra da função,
+    aplicada na camada de serviço). Escopo sempre por panel_id."""
+    __tablename__ = "request_sources"
+    id = Column(Integer, primary_key=True)
+    panel_id = Column(ForeignKey("panels.id"), index=True)
+    url = Column(EncryptedText, nullable=False)
+    host = Column(String(255), default="")
+    movies_count = Column(Integer, default=0)
+    series_count = Column(Integer, default=0)
+    episodes_count = Column(Integer, default=0)
+    last_attempt_at = Column(DateTime, nullable=True)
+    last_ok_at = Column(DateTime, nullable=True)
+    last_error = Column(String(300), default="")
+    created_at = Column(DateTime, default=utcnow)
+
+
+class RequestIndexItem(Base):
+    """Índice do catálogo de uma fonte de Pedidos, por painel.
+
+    Só o necessário para casar o pedido e inserir: título, chave
+    normalizada (com e sem ano), tipo, ano, categoria da fonte,
+    capa e o payload de inserção (link do filme ou episódios da
+    série) criptografado. Conteúdo adulto não entra no índice.
+    A atualização diária substitui o índice da fonte inteira;
+    fonte fora do ar mantém o índice anterior."""
+    __tablename__ = "request_index_items"
+    __table_args__ = (UniqueConstraint(
+        "panel_id", "source_id", "kind", "title_key",
+        name="uq_request_index_panel_source_title"),)
+    id = Column(Integer, primary_key=True)
+    panel_id = Column(ForeignKey("panels.id"), index=True)
+    source_id = Column(ForeignKey("request_sources.id"), index=True)
+    kind = Column(String(10), nullable=False)  # movie|series
+    title = Column(String(300), nullable=False)
+    title_key = Column(String(300), nullable=False, index=True)
+    base_key = Column(String(300), nullable=False, index=True)
+    year = Column(Integer, default=0)
+    group_name = Column(String(200), default="")
+    cover = Column(Text, default="")
+    episodes = Column(Integer, default=0)
+    payload = Column(EncryptedText, nullable=False)
+    updated_at = Column(DateTime, default=utcnow)
+
+
+class ContentRequest(Base):
+    """Pedido feito na página pública /pedidos de um painel.
+
+    Um pedido por título (title_key + tipo pedido) por painel:
+    pedido repetido só soma no contador, nunca duplica a fila nem
+    insere duas vezes. Status: processing (buscando/inserindo
+    agora), exists (já estava no catálogo, com a categoria),
+    added (inserido automático a partir de uma fonte), waiting
+    (não achou em fonte nenhuma; rechecando a cada atualização
+    diária) e error (falha ao inserir; volta a ser tentado na
+    atualização diária)."""
+    __tablename__ = "content_requests"
+    __table_args__ = (UniqueConstraint(
+        "panel_id", "title_key", "kind_pref",
+        name="uq_content_request_panel_title"),)
+    id = Column(Integer, primary_key=True)
+    panel_id = Column(ForeignKey("panels.id"), index=True)
+    title = Column(String(200), nullable=False)
+    title_key = Column(String(300), nullable=False, index=True)
+    base_key = Column(String(300), nullable=False, index=True)
+    year = Column(Integer, default=0)
+    kind_pref = Column(String(10), default="any")  # any|movie|series
+    kind = Column(String(10), default="")  # tipo encontrado/inserido
+    status = Column(String(20), default="waiting", index=True)
+    category = Column(String(200), default="")
+    matched_title = Column(String(300), default="")
+    inserted_id = Column(Integer, nullable=True)
+    episodes = Column(Integer, default=0)
+    count = Column(Integer, default=1)
+    last_error = Column(String(300), default="")
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    resolved_at = Column(DateTime, nullable=True)
+
+
+class PublicRequestHit(Base):
+    """Tentativa na página pública /pedidos, para o limite por IP.
+
+    Só o hash do IP (índice cego), nunca o IP em texto puro.
+    Linhas velhas são limpas na gravação (retenção curta)."""
+    __tablename__ = "public_request_hits"
+    id = Column(Integer, primary_key=True)
+    panel_id = Column(ForeignKey("panels.id"), index=True)
+    ip_hash = Column(String(64), nullable=False, index=True)
+    created_at = Column(DateTime, default=utcnow, index=True)
+
+
 class PanelUser(Base):
     __tablename__ = "panel_users"
     __table_args__ = (UniqueConstraint("panel_id", "username"),)
@@ -923,6 +1020,35 @@ _SEED_RELEASE_NOTES = [
      "Salvar grava só aquele trecho do buquê, sem mexer nas "
      "outras categorias, e o botão Desfazer volta a ordem "
      "anterior se você não gostar."),
+    ("organizar-itens-tipos-20261215",
+     "Organizar itens agora tem Canais, Filmes e Séries",
+     "Em Ferramentas > Organizar itens, o Passo 1 agora é "
+     "escolher o tipo: Canais, Filmes ou Séries. Depois de "
+     "selecionar, aparecem o buquê e a categoria daquele tipo "
+     "para organizar só os itens dela na ordem que o seu "
+     "cliente vê no aplicativo, arrastando, com os botões ou "
+     "em Ordem natural. Salvar grava só aquele trecho do "
+     "buquê, sem mexer nas outras categorias, e o Desfazer "
+     "volta a ordem anterior daquele tipo, buquê e categoria."),
+    ("organizar-itens-mover-buque-20261215",
+     "Organizar itens: mover categorias para o buquê",
+     "Em Ferramentas > Organizar itens, escolha o tipo "
+     "(Canais, Filmes ou Séries), escolha o buquê de destino "
+     "e marque as categorias embaixo: os itens delas entram "
+     "no buquê, sem duplicar quem já está. Confira a prévia "
+     "antes de aplicar e, se não gostar, o Desfazer volta o "
+     "buquê como estava. Na aba Organizar ordem você arruma "
+     "a sequência dos itens de uma categoria dentro do buquê."),
+    ("organizar-itens-exclusivo-20261215",
+     "Organizar itens: categorias só no buquê escolhido",
+     "Correção em Ferramentas > Organizar itens: ao marcar "
+     "categorias e aplicar para um buquê, os canais, filmes ou "
+     "séries delas ficam só naquele buquê. Eles entram no "
+     "selecionado e saem de todos os outros buquês do mesmo "
+     "tipo. A prévia mostra quantos entram, quantos já estavam "
+     "só nele e quantos saem de cada outro buquê antes de "
+     "aplicar, e o Desfazer restaura todos os buquês "
+     "afetados."),
     ("organizar-buques-20261215",
      "Nova ferramenta: Organizar buquês",
      "Em Ferramentas > Organizar buquês você move canais de um "
@@ -935,6 +1061,20 @@ _SEED_RELEASE_NOTES = [
      "adulto. No modo Só adicionar, ele entra no destino e "
      "continua onde estava. Quem já está no destino não duplica, "
      "e link, nome e categoria do canal não mudam."),
+    ("pedidos-20261215",
+     "Nova função: Pedidos — seu cliente pede, o painel adiciona",
+     "Em Ferramentas > Pedidos, cadastre até 14 fontes de VOD e "
+     "ligue a página pública de pedidos do seu painel. Seu "
+     "cliente entra no link /pedidos do seu painel, digita o "
+     "filme ou a série que quer e o sistema responde na hora: "
+     "se já estiver no seu catálogo, ele mostra em qual "
+     "categoria está; se estiver numa das suas fontes, adiciona "
+     "automaticamente na categoria de pedidos e no buquê que "
+     "você escolher, sem você precisar fazer nada; se não "
+     "estiver em fonte nenhuma, o pedido fica em espera e entra "
+     "sozinho quando aparecer numa fonte, na atualização "
+     "diária. Conteúdo adulto nunca entra por pedido público, "
+     "e os links das suas fontes nunca aparecem para o cliente."),
 ]
 
 

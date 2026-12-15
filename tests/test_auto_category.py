@@ -993,7 +993,7 @@ def test_tela_categorizacao_e_novidade():
     assert "top10Html(kind)" in js
     assert "coverLogoHtml(kind)" in js
     # Assets versionados para esta função.
-    assert "app.js?v=20261215-organizar-buques" in html
+    assert "app.js?v=20261215-pedidos" in html
     assert "style.css?v=20261215-tema" in html
     from app.models import _SEED_RELEASE_NOTES
     nota = [n for n in _SEED_RELEASE_NOTES
